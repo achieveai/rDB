@@ -765,6 +765,8 @@ pub enum Msg {
     },
     /// A client call.
     Client(Client),
+    /// A write pinned to this process and owner token. Never crosses the peer wire.
+    FencedClient(Client, OwnerToken),
     /// Report this node's state for a partition.
     Inspect {
         /// The partition.
@@ -3096,6 +3098,7 @@ struct Site {
 /// One event waiting to be offered.
 #[derive(Debug)]
 struct Queued {
+    fence: Option<OwnerToken>,
     event: Event,
     /// Scheduled from a kernel effect: a named consumer's decline is a fault.
     routed: bool,
@@ -3445,7 +3448,7 @@ struct Host {
     /// Calls under an identity that already has a waiter in `pending`, in arrival order: each
     /// is sent once the one before it is answered (F-002). At most
     /// [`MAX_QUEUED_PER_IDENTITY`] per identity.
-    queued: BTreeMap<RequestIdentity, VecDeque<Client>>,
+    queued: BTreeMap<RequestIdentity, VecDeque<(Client, Option<OwnerToken>)>>,
     /// Status queries sent and not yet stepped, by their event. Never in `pending`, so never
     /// behind a write (F-014): P1 answers one in the step that takes it.
     statuses: BTreeMap<EventId, (RequestIdentity, Sender<Answer>)>,
@@ -4778,6 +4781,7 @@ impl Host {
                 Ok(())
             }
             Msg::Client(client) => self.client(client),
+            Msg::FencedClient(client, token) => self.client_with_fence(client, Some(token)),
             Msg::Inspect { partition, reply } => {
                 let _ = reply.send(self.status(partition));
                 Ok(())
@@ -4903,7 +4907,7 @@ impl Host {
 
     fn answer_faulted(&self, msg: Msg, fault: &Fault) {
         match msg {
-            Msg::Client(client) => {
+            Msg::Client(client) | Msg::FencedClient(client, _) => {
                 // A status query is about an earlier write, which may have applied before the
                 // fault: its refusal must not say nothing was applied, or the step sends that
                 // write again as a new one (#136). A resend keeps the refusal: `Db::put` sends
@@ -4975,7 +4979,7 @@ impl Host {
             });
         }
         for (identity, queue) in std::mem::take(&mut self.queued) {
-            for client in queue {
+            for (client, _) in queue {
                 tracing::info!(
                     node = self.node.0,
                     request = identity.request.0,
@@ -7180,6 +7184,7 @@ impl Host {
         let id = EventId(self.next_event);
         self.next_event += 1;
         Queued {
+            fence: None,
             event: Event {
                 id,
                 at: self.clock.now(),
@@ -7206,6 +7211,7 @@ impl Host {
     /// Offer one event, as the sim's `Runner::run` does.
     fn process(&mut self, queued: Queued) -> Result<(), Fault> {
         let Queued {
+            fence,
             event,
             routed,
             addressed,
@@ -7262,7 +7268,7 @@ impl Host {
         self.answering = self.statuses.remove(&event.id);
         for module in offers {
             let started = Instant::now();
-            let stepped = match self.offer(module, &event) {
+            let stepped = match self.offer(module, &event, fence) {
                 Ok(effects) => {
                     tracing::trace!(node = self.node.0, module = ?module, event = event_name(&event.kind), effects = effects.len(), "step");
                     self.deliver(&effects)
@@ -7337,7 +7343,12 @@ impl Host {
     }
 
     /// Step `module` with the adopted triple, and T1 and P1 with the step view.
-    fn offer(&mut self, module: ModuleName, event: &Event) -> Result<Vec<Effect>, StepError> {
+    fn offer(
+        &mut self,
+        module: ModuleName,
+        event: &Event,
+        fence: Option<OwnerToken>,
+    ) -> Result<Vec<Effect>, StepError> {
         #[cfg(test)]
         std::thread::sleep(self.step_pause);
         let partition = event.partition;
@@ -7356,6 +7367,31 @@ impl Host {
             return Err(StepError::Host(Fault::from(format!(
                 "{module:?} not stepped: the host clock reads tick 0"
             ))));
+        }
+        if let (
+            ModuleName::Transaction,
+            EventKind::Client(ClientEvent::Submit(request)),
+            Some(token),
+        ) = (module, &event.kind, fence)
+        {
+            if let Some(error) = self.local_fence_refusal(partition, token, now) {
+                let identity = request.identity;
+                // An expired waiter may already have released a different send of this identity.
+                let Entry::Occupied(waiter) = self.pending.entry(identity) else {
+                    return Ok(Vec::new());
+                };
+                if waiter.get().event != event.id {
+                    return Ok(Vec::new());
+                }
+                let pending = waiter.remove();
+                self.note_refusal(partition, identity, error.kind);
+                let _ = pending.reply.send(Answer::Error {
+                    error,
+                    request: None,
+                });
+                self.release_queued(identity).map_err(StepError::Host)?;
+                return Ok(Vec::new());
+            }
         }
         self.stepped_at = now;
         let empty = EmptyView;
@@ -17017,7 +17053,43 @@ impl Host {
 
     // ------------------------------------------------------------------ clients
 
+    fn local_fence_refusal(
+        &self,
+        partition: PartitionId,
+        token: OwnerToken,
+        now: Tick,
+    ) -> Option<ApiError> {
+        let current = self
+            .transaction
+            .kernel(self.node, partition)
+            .map(|kernel| kernel.lineage());
+        let adopted = self.adopted(partition);
+        if adopted.generation == token.generation
+            && adopted.owner_epoch == token.owner_epoch
+            && current == Some(token.lineage(partition))
+            && self.owner_views.owns_at(partition, token, now)
+        {
+            return None;
+        }
+        tracing::info!(target: WRITE_LOG_TARGET, node = self.node.0, partition = partition.0,
+            %token, ?current, "local_write_fence_refused");
+        let mut error = ApiError::from_kernel(&RdbError::NotPrimary {
+            partition,
+            hint: None,
+        });
+        error.no_mutation = true;
+        Some(error)
+    }
+
     fn client(&mut self, client: Client) -> Result<(), Fault> {
+        self.client_with_fence(client, None)
+    }
+
+    fn client_with_fence(
+        &mut self,
+        client: Client,
+        fence: Option<OwnerToken>,
+    ) -> Result<(), Fault> {
         // One waiter per identity (F-002): a call under an identity whose earlier call still
         // waits is sent once that one is answered, never in its place. A compile waits on
         // nothing, so it never queues. Nor does a status query (F-014): P1 answers it in the
@@ -17070,7 +17142,7 @@ impl Host {
                 let _ = client.reply.send(answer);
                 return Ok(());
             }
-            queue.push_back(client);
+            queue.push_back((client, fence));
             tracing::info!(
                 node = self.node.0,
                 request = identity.request.0,
@@ -17143,6 +17215,15 @@ impl Host {
                         error,
                         request: None,
                     },
+                };
+                let answer = match fence
+                    .and_then(|token| self.local_fence_refusal(partition, token, self.clock.now()))
+                {
+                    Some(refused) => Answer::Error {
+                        error: refused,
+                        request: None,
+                    },
+                    None => answer,
                 };
                 // One per write, debug (#158). A refusal is also counted, so info carries its
                 // key's first refusal and one summary per window, not one line per attempt.
@@ -17348,7 +17429,8 @@ impl Host {
             partition,
             correlation: CorrelationId(identity.request.0),
         };
-        let queued = self.queued(site, kind, false, None);
+        let mut queued = self.queued(site, kind, false, None);
+        queued.fence = fence;
         let event = queued.event.id;
         let since = queued.event.at;
         match pending {
@@ -18421,7 +18503,7 @@ impl Host {
             if left == 0 {
                 self.queued.remove(&identity);
             }
-            let Some(next) = next else {
+            let Some((next, fence)) = next else {
                 return Ok(());
             };
             tracing::info!(
@@ -18430,7 +18512,7 @@ impl Host {
                 left,
                 "client_call_dequeued"
             );
-            self.client(next)?;
+            self.client_with_fence(next, fence)?;
         }
     }
 
@@ -19784,6 +19866,7 @@ const fn msg_name(msg: &Msg) -> &'static str {
         Msg::Answered { .. } => "answered",
         Msg::Landed { .. } => "landed",
         Msg::Client(_) => "client",
+        Msg::FencedClient(..) => "fenced_client",
         Msg::Inspect { .. } => "inspect",
         Msg::BootReplan { .. } => "boot_replan",
         Msg::PossibleLossOf { .. } => "possible_loss_of",

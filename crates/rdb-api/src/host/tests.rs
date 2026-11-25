@@ -7954,7 +7954,7 @@ fn a_host_clock_at_tick_zero_steps_no_kernel() {
             revision: Revision(1),
         }),
     };
-    match host.offer(ModuleName::Authority, &event) {
+    match host.offer(ModuleName::Authority, &event, None) {
         Err(StepError::Host(fault)) => assert!(fault.detail.contains("tick 0"), "{fault:?}"),
         Ok(effects) => panic!("A1 stepped at tick 0: {effects:?}"),
         Err(StepError::Module(error)) => panic!("A1 stepped at tick 0 and failed: {error}"),

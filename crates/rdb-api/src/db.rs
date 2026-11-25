@@ -588,7 +588,9 @@ impl std::error::Error for PrefixDeleteError {
 pub struct PutError {
     /// Why.
     pub error: ApiError,
-    /// The request sent, when one was. A resend refused before sending, such as one past
+    /// The request sent, when one was. [`Db::write_local_fenced_in`] always withholds this
+    /// payload because a regular resend would discard its local ownership constraint.
+    /// A resend refused before sending, such as one past
     /// [`MAX_TXN_DEADLINE`], hands back the request it was given, unchanged: nothing was sent.
     pub request: Option<Box<TxnRequest>>,
 }
@@ -5050,6 +5052,76 @@ impl Db {
         self.finished(identity.request, answer)
     }
 
+    /// Apply one conditional change on the locally hosted owner under exactly `token`.
+    /// Compile and admission stay on the same node. A timeout after submit is ambiguous.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_in`]. A missing local owner or stale token refuses the write.
+    /// Resolve an ambiguous result at the application before issuing a fresh fenced write.
+    pub fn write_local_fenced_in(
+        &self,
+        group: AffinityId,
+        object: &[u8],
+        change: Change,
+        expect: Option<Expected>,
+        token: OwnerToken,
+    ) -> Result<Option<PutOk>, PutError> {
+        let identity = self.write_identity()?;
+        let partition = self.partition_for(group);
+        let sender = lock(&self.nodes)
+            .iter()
+            .find(|node| {
+                node.restarting.is_none() && node.owner_views.still_owner(partition, token)
+            })
+            .map(NodeHandle::sender);
+        let answer = (|| {
+            self.removed_write_refusal()?;
+            let dispatch = |partition, call, wait| {
+                let (reply, rx) = mpsc::channel();
+                let client = Client {
+                    partition,
+                    call,
+                    reply,
+                };
+                if sender
+                    .as_ref()
+                    .is_none_or(|tx| tx.send(Msg::FencedClient(client, token)).is_err())
+                {
+                    let mut error = ApiError::from_kernel(&RdbError::NotPrimary {
+                        partition,
+                        hint: None,
+                    });
+                    error.no_mutation = true;
+                    return Some(Answer::Error {
+                        error,
+                        request: None,
+                    });
+                }
+                rx.recv_timeout(wait).ok()
+            };
+            let puts = vec![PutOp {
+                group,
+                object: Bytes::copy_from_slice(object),
+                change,
+                expect,
+            }];
+            let Some(mut request) = self.compile_by(identity, puts, self.timeouts.put, dispatch)?
+            else {
+                return Ok(None);
+            };
+            self.attach_ack_floor(identity, &mut request);
+            self.send_by(ClientCall::Resend { request }, self.timeouts.put, dispatch)
+                .map(Some)
+        })();
+        // Record an ambiguous dispatch as a pin before concealing the unfenced resend payload.
+        self.finished(identity.request, answer)
+            .map_err(|mut refused| {
+                refused.request = None;
+                refused
+            })
+    }
+
     /// [`Self::write`] under the app's request id `request`, which this client may have used
     /// already, so an app can keep the id before it sends and ask [`Self::status`] after a
     /// crash (A-R194). A fresh compile, so a changed payload under a used id meets the dedup
@@ -5140,6 +5212,16 @@ impl Db {
         puts: Vec<PutOp>,
         deadline: Duration,
     ) -> Result<Option<TxnRequest>, PutError> {
+        self.compile_by(identity, puts, deadline, |p, c, w| self.call(p, c, w))
+    }
+
+    fn compile_by(
+        &self,
+        identity: RequestIdentity,
+        puts: Vec<PutOp>,
+        deadline: Duration,
+        dispatch: impl FnOnce(PartitionId, ClientCall, Duration) -> Option<Answer>,
+    ) -> Result<Option<TxnRequest>, PutError> {
         // A request over a limit is refused here, before it reaches the owner's thread: nothing
         // is compiled or sent, and its request id is used up (M9 S5).
         if let Some(error) = write_refusal(&puts, identity) {
@@ -5172,7 +5254,7 @@ impl Db {
         };
         // The compile waits the put timeout, never the deadline: a deadline of 0 must reach the
         // kernel, which refuses it, not time out here (S1 guard 4).
-        match self.call(partition, call, self.timeouts.put) {
+        match dispatch(partition, call, self.timeouts.put) {
             Some(Answer::Compiled(request)) => Ok(Some(request)),
             Some(Answer::Unchanged) => Ok(None),
             Some(Answer::Error { error, .. }) => refused(error),
@@ -5196,6 +5278,11 @@ impl Db {
         mut request: TxnRequest,
         wait: Duration,
     ) -> Result<PutOk, PutError> {
+        self.attach_ack_floor(identity, &mut request);
+        self.send(ClientCall::Resend { request }, wait)
+    }
+
+    fn attach_ack_floor(&self, identity: RequestIdentity, request: &mut TxnRequest) {
         // The ack floor rides the first send and every resend of it unchanged; it is not part
         // of the request's digest (A-R252). Only this `Db`'s own write ids in flight carry one.
         let carried = lock(&self.ack_floor).carried(identity.request.0, Instant::now());
@@ -5203,7 +5290,6 @@ impl Db {
             request.acked_below = Some(carried.acked_below);
             request.pinned = carried.pinned;
         }
-        self.send(ClientCall::Resend { request }, wait)
     }
 
     /// Send `request` again, unchanged: same identity, same payload.
@@ -5261,6 +5347,15 @@ impl Db {
 
     /// Send a write and wait `wait` for its answer.
     fn send(&self, call: ClientCall, wait: Duration) -> Result<PutOk, PutError> {
+        self.send_by(call, wait, |p, c, w| self.call(p, c, w))
+    }
+
+    fn send_by(
+        &self,
+        call: ClientCall,
+        wait: Duration,
+        dispatch: impl FnOnce(PartitionId, ClientCall, Duration) -> Option<Answer>,
+    ) -> Result<PutOk, PutError> {
         self.removed_write_refusal()?;
         let sent = match &call {
             ClientCall::Resend { request } => Some(request.clone()),
@@ -5274,7 +5369,7 @@ impl Db {
             ClientCall::Resend { request } => self.partition_for(request.affinity),
             _ => PARTITION,
         };
-        let answered = match self.call(partition, call, wait) {
+        let answered = match dispatch(partition, call, wait) {
             Some(Answer::Txn { result, request }) => Ok(PutOk {
                 request: identity,
                 partition: result.partition,

@@ -6789,3 +6789,50 @@ fn own200_the_reopen_heal_logs_into_the_openers_test_file() {
         "a heal line in this test's file: {names:?}"
     );
 }
+
+#[config_log::retcd_test]
+fn local_fenced_write_preserves_cas_and_durability_and_cannot_forward() {
+    let rt = runtime();
+    let store: Arc<dyn ConfigStore> = Arc::new(config_testkit::MemStore::new());
+    let dir = config_testkit::fs::temp_dir();
+    let mut owner = ready_db(&rt, dir.path(), &store);
+    let mut app = open_app(&rt, &store, owner.links(), ClientId(2));
+    let held = owner.ownership(owner.partition_for(GROUP)).unwrap().token;
+    let write = |db: &Db, expect, value: &[u8]| {
+        db.write_local_fenced_in(GROUP, b"local-cas", byte_doc(value), Some(expect), held)
+    };
+    let accepted = write(&owner, Expected::Absent, b"first").unwrap().unwrap();
+    assert_eq!(
+        (accepted.generation, accepted.owner_epoch),
+        (held.generation, held.owner_epoch)
+    );
+    owner
+        .wait_durable(
+            GROUP,
+            (accepted.generation, accepted.seq),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let first = app.get_in(GROUP, b"local-cas").unwrap();
+    let version = first.value.as_ref().unwrap().0;
+    let remote = write(&app, Expected::Version(version), b"remote").unwrap_err();
+    assert_eq!(remote.error.kind, ErrorKind::NotPrimary);
+    assert!(remote.error.no_mutation && remote.request.is_none());
+    let stale = write(&owner, Expected::Absent, b"stale").unwrap_err();
+    assert_eq!(stale.error.kind, ErrorKind::ConditionFailed);
+    assert!(stale.error.no_mutation && stale.request.is_none());
+    assert_eq!(
+        owner.get_in(GROUP, b"local-cas").unwrap().value,
+        first.value
+    );
+    let committed = write(&owner, Expected::Version(version), b"second")
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.seq.0, accepted.seq.0 + 1);
+    assert_eq!(
+        app.get_in(GROUP, b"local-cas").unwrap().value,
+        Some((version + 1, Bytes::from_static(b"second")))
+    );
+    app.shutdown();
+    owner.shutdown();
+}
