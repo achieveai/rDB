@@ -1887,7 +1887,11 @@ fn local_fenced_write_rechecks_the_queued_submit_and_noop_compile() {
     let dir = config_testkit::fs::temp_dir();
     let mut trio = Trio::new(dir.path(), Trio::fast);
     trio.bootstrap();
-    trio.ready();
+    trio.admits_for(100);
+    let hold = trio.clock.hold();
+    // The trio takes its mailbox after its last drain. Finish any resulting authority
+    // events before this test takes control of the published ownership view.
+    trio.nodes[0].0.drain();
     let held = token(&trio);
     let head = trio.head();
     let other_epoch = OwnerToken {
@@ -1902,10 +1906,10 @@ fn local_fenced_write_rechecks_the_queued_submit_and_noop_compile() {
     let live = host.authority_views[&P1];
     let noop = || compile_change(100, Change::Clear);
     assert!(matches!(
-        enqueue(host, noop(), held).recv().unwrap(),
+        enqueue(host, noop(), held).try_recv().unwrap(),
         Answer::Unchanged
     ));
-    assert_refused(enqueue(host, noop(), other_epoch).recv().unwrap());
+    assert_refused(enqueue(host, noop(), other_epoch).try_recv().unwrap());
     let change = || Change::Doc(Delta(vec![Op::Replace(Value::Bytes(vec![7]))]));
     let now = host.clock.now();
     for (n, (token, horizon)) in [
@@ -1918,11 +1922,12 @@ fn local_fenced_write_rechecks_the_queued_submit_and_noop_compile() {
     {
         let Answer::Compiled(request) =
             enqueue(host, compile_change(101 + n as u64, change()), held)
-                .recv()
+                .try_recv()
                 .unwrap()
         else {
             panic!("live compile failed")
         };
+        assert!(host.queue.is_empty(), "no authority update ahead of Submit");
         let reply = enqueue(host, ClientCall::Resend { request }, held);
         assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
         let changed = live_view(token, horizon);
@@ -1934,13 +1939,18 @@ fn local_fenced_write_rechecks_the_queued_submit_and_noop_compile() {
             "test setup: token {token}, horizon {horizon:?}"
         );
         host.drain();
-        assert_refused(reply.recv().unwrap());
+        assert_refused(
+            reply
+                .try_recv()
+                .expect("the admission step must refuse before replication"),
+        );
         host.owner_views.publish(live, host.clock, now, false);
     }
+    drop(hold);
     assert_eq!(trio.head(), head);
     let host = &mut trio.nodes[0].0;
     let Answer::Compiled(request) = enqueue(host, compile_change(105, change()), held)
-        .recv()
+        .try_recv()
         .unwrap()
     else {
         panic!("live compile failed")
