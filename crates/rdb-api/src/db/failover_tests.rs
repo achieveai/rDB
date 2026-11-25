@@ -2505,6 +2505,100 @@ fn own81_x2_promoted_away_owner_returns_as_a_promotable_regular_copy() {
     println!("own81_x2 first={first:?} second={second:?}");
 }
 
+/// An embedded client that had no reason to call the data plane still remembers
+/// the original owner. After a restart and a second takeover, that original
+/// node is reachable as a follower. An app-only open confirms the new owner
+/// can read the durable value. A retry on the existing client must get it too.
+#[config_log::retcd_test]
+fn embedded_read_recovers_after_a_rejoin_and_second_takeover() {
+    let mut rig = rig(1, Some(failover()));
+    let first_owner = rig.owner(1);
+    assert_eq!(first_owner, NodeId(1));
+    rig.procs[0].db.shutdown();
+    rig.procs[0].net.shutdown();
+    until(
+        "partition 1 has a second serving owner",
+        lifetimes(20),
+        || {
+            let record = rig.record(1);
+            record.owner != first_owner && record.lifecycle == PartitionLifecycle::Serving
+        },
+    );
+    let second_owner = rig.owner(1);
+    let second_index = (second_owner.0 - 1) as usize;
+
+    rig.restart(0, Some(failover()));
+    until("the returning node is regular again", lifetimes(20), || {
+        let members = rig.members(1);
+        members.len() == 3
+            && members.iter().any(|member| {
+                member.node == first_owner
+                    && member.role == rdb_core::contracts::ids::ReplicaRole::RegularSecondary
+            })
+    });
+    rig.wait_for_owner_grants();
+    let (writer, writer_net, _links) = rig.app(&ALL_NODES);
+    let group = group_of(&writer, 1);
+    let written = put_lands(&writer, group, lifetimes(5));
+    let through = (written.generation, written.seq);
+    writer
+        .wait_durable(group, through, lifetimes(5))
+        .expect("all three copies confirm the write");
+    writer_net.shutdown();
+    drop(writer);
+
+    rig.procs[second_index].db.shutdown();
+    rig.procs[second_index].net.shutdown();
+    until(
+        "partition 1 serves on the third owner",
+        lifetimes(20),
+        || {
+            let record = rig.record(1);
+            record.owner != second_owner && record.lifecycle == PartitionLifecycle::Serving
+        },
+    );
+    let third_owner = rig.owner(1);
+    assert_ne!(
+        third_owner, first_owner,
+        "the tied survivor with the higher node ID wins"
+    );
+    let local = &rig.procs[(third_owner.0 - 1) as usize].db;
+    until(
+        "the third owner's local admission sees the new route",
+        lifetimes(10),
+        || {
+            local.route(group).is_ok_and(|route| {
+                route.owner == third_owner && local.still_owner(route.partition, route.token)
+            })
+        },
+    );
+
+    let (probe, _probe_net, _links) = rig.app(&[third_owner]);
+    let expected = probe
+        .get_in(group, b"after")
+        .expect("a fresh client reads the third owner");
+    assert_eq!(
+        expected.value.as_ref().map(|(_, value)| value.as_ref()),
+        Some(&b"1"[..])
+    );
+    let first_read = local.get_in(group, b"after");
+    let actual = match first_read {
+        Ok(found) => found,
+        Err(refused) => {
+            tracing::info!(
+                code = ?refused.kind,
+                dispatch_owner = ?local.owner_of(PARTITION),
+                actual_owner = third_owner.0,
+                "embedded_read_after_takeover_refused"
+            );
+            local.get_in(group, b"after").unwrap_or_else(|retry| {
+                panic!("embedded retry failed: {retry}; first refusal was {refused}")
+            })
+        }
+    };
+    assert_eq!(actual, expected);
+}
+
 /// `G + eps + delta` on `budgets`, plus one: how far a held planner clock is moved past the
 /// moment node 1 stopped for node 1's grant expiry to be proven on it, whenever its last renewal
 /// was.

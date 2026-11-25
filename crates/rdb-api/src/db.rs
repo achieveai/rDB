@@ -914,8 +914,8 @@ const BARRIER_ANSWER_MARGIN: Duration = Duration::from_secs(1);
 struct Route {
     /// The node calls go to, per partition: index `p - 1`, one entry at N=1.
     owners: Vec<std::sync::atomic::AtomicU32>,
-    /// What a `NOT_PRIMARY` answer, an owner that cannot be reached, or one that does not answer
-    /// in time re-reads `partitions/1` with. `None`: the owner is fixed.
+    /// The store and runtime used to refresh the owner after a routing refusal or a lost reply.
+    /// `None`: the owner is fixed.
     refresh: Option<(Arc<dyn ConfigStore>, Handle)>,
     /// When `refresh` last read each partition's record, by partition number. A read within
     /// [`OWNER_REREAD_GAP`] of it is not made: the call goes on with the owner that read named
@@ -1131,13 +1131,22 @@ const fn refusal_kind(answer: &Answer) -> Option<ErrorKind> {
     }
 }
 
-/// Whether a refusal of this kind makes the route re-read `partitions/1`. `NOT_PRIMARY` names
-/// another owner (A-R226 h2). `LEASE_EXPIRED` is an owner that lost its grant and may have been
-/// promoted away by a process that told nobody here: an owner cut from rEtcd says only that,
-/// for as long as the cut lasts, so a route that waits for `NOT_PRIMARY` never leaves it
-/// (A-R399, tester-final D2). The re-read is bounded by [`OWNER_REREAD_GAP`] either way.
-const fn rereads_owner(kind: ErrorKind) -> bool {
-    matches!(kind, ErrorKind::NotPrimary | ErrorKind::LeaseExpired)
+/// Whether a refusal suggests the owner changed. A former owner that has rejoined as a copy
+/// can still answer a client on its old route, rejecting a publication read as unavailable.
+/// Refresh for the next call, while keeping the original refusal for the caller (A-R226 h2,
+/// A-R399). An unavailable write error does not imply a route change. The refresh remains
+/// subject to [`OWNER_REREAD_GAP`], even when the owner has not published its view yet.
+const fn rereads_owner(answer: &Answer) -> bool {
+    matches!(
+        refusal_kind(answer),
+        Some(ErrorKind::NotPrimary | ErrorKind::LeaseExpired)
+    ) || matches!(
+        answer,
+        Answer::Read {
+            outcome: ReadServiceOutcome::Rejected(ErrorKind::Unavailable),
+            ..
+        }
+    )
 }
 
 /// The node `partitions/{partition}` names as owner and its instance.
@@ -4358,7 +4367,7 @@ impl Db {
         };
         match answer.recv_timeout(deadline.map_or(wait, left)) {
             Ok(answer) => {
-                if refusal_kind(&answer).is_some_and(rereads_owner) {
+                if rereads_owner(&answer) {
                     refresh();
                 }
                 Some(answer)
@@ -4385,10 +4394,9 @@ impl Db {
         }
     }
 
-    /// After a `NOT_PRIMARY` or `LEASE_EXPIRED` answer, a send the owner could not take (A-R287
-    /// P1), or a call the owner did not answer in time (a silent owner, #80 S3), read the
-    /// owner `partition`'s record names now, so the next call, or the caller's retry that
-    /// `RefreshRoute` asks for, goes there (ruling A-R226 h2). Waits at most the read timeout.
+    /// Read the owner `partition`'s record names now for the next call (ruling A-R226 h2).
+    /// The caller requests this after a qualifying refusal, a send the owner could not take
+    /// (A-R287 P1), or an unanswered call (#80 S3). Waits at most the read timeout.
     fn refresh_owner(&self, partition: PartitionId) {
         self.refresh_owners(&[partition]);
     }
