@@ -134,34 +134,41 @@ access = ["read", "write"]
    `certs/node-N.pem` and `certs/node-N.key`. Its control client directory
    needs `ca.pem`, `client.pem` and `client.key` from `certs/control/`.
    Configure forwarding credentials separately.
-   Start the three Gateway services. Each opens its own declared rDB member.
-   Keep its rDB directory, Gateway projection database and workspace
-   directories on the same host across restarts.
+   Start all three Gateways before waiting for readiness. Each opens its own
+   declared rDB member. Keep its rDB directory, Gateway projection database
+   and workspace directories on the same host across restarts.
 
-## Verify a service stop and return
+## Verify the first write and service return
 
-Set `RDB_GENERATION` and `RDB_SEQUENCE` from a confirmed Gateway write.
-Check all three copies directly from the operator machine.
+Before creating the test sandbox, run this from the operator machine.
 
 ```bash
-rdb_dev admin replica-status --minimum "$RDB_GENERATION" "$RDB_SEQUENCE" \
+rdb_dev admin replica-status \
   --control "$RDB_CONTROL" --control-tls certs/control \
-  --nodes "$RDB_PEERS" --cert-dir certs --app observer
+  --nodes "$RDB_PEERS" --cert-dir certs --app observer --log-dir ./observer-logs
 ```
 
 Use an operator credential restricted to reading `routes/0` and `partitions/1`
 for shared deployments. Pass its credential directory to `--control-tls`.
 The example uses the isolated pilot's bootstrap control credentials and the
-separate data app certificate for `observer`. Wait for `verified` with
-three members. For placement and positions before a confirmed write, omit
-`--minimum` and its two values. [Replica-status details](local-cluster.md#check-each-live-replicas-durable-position)
+separate data app certificate for `observer`. Wait for `observed` with three
+regular members. An HTTP `/health` response can arrive before the data path
+is ready. [Replica-status details](local-cluster.md#check-each-live-replicas-durable-position)
 
-1. Read a known workspace file through a non-owner Gateway. Check its bytes and
-   the forwarding log. Record the sandbox and mount IDs.
+Follow the Gateway guide to create a test sandbox and write a known workspace
+file. Record its sandbox ID, mount ID and expected SHA-256. Run the observer
+again with `--minimum GENERATION SEQUENCE` immediately after `replica-status`.
+Use the generation and durable sequence from a confirmed write. Wait for
+`verified` with all three members.
+
+1. Pick a Gateway whose node ID differs from the current owner reported by
+   the observer. Run the authenticated exact-file readiness check
+   (`pilots/rdb/check-ready.py`) against that individual ingress. It verifies
+   the expected cluster, instance and bytes through the owner.
 2. In an isolated pilot, gracefully stop the owner's Gateway. You can also
    stop that machine's control voter in the same drill. Keep the two surviving
-   machines online. Use a surviving ingress to read the same file and confirm
-   a new ordinary file write after the new owner takes over.
+   machines online. Use the same ingress to read the file and
+   confirm a new ordinary file write after takeover.
 3. Start the stopped voter first, if needed, then its Gateway on the original
    directories. Check the recovered file bytes. Use a known confirmed position
    in the **current** generation to verify all three copies again. Admit each
@@ -181,3 +188,9 @@ control cut. The limit per data archive is **256 MiB** by default and **512 MiB*
 with the matching larger-archive option on capture and restore. Check the
 measured cut size before a maintenance window.
 [Paired backup and fresh restore](../runbooks/backup-restore.md#restore-a-signed-control-backup-paired-with-sbx-data)
+
+The Gateway's opt-in file-chunk cleanup validates the workspace under a
+three-member write pause. Each cut is limited to **16 chunks** and **8 MiB**
+of unused file data. The result counts logically removed bytes. Physical
+space recovery depends on background compaction. See `pilots/rdb/backup.md`
+in the matching Gateway checkout.
