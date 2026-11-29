@@ -43,6 +43,7 @@ use std::thread::JoinHandle;
 
 use config_core::ClusterIdentity;
 use config_log::layer::{JsonFields, JsonlLayer};
+use config_log::{SizeRotatingFile, SizeRotation};
 use serde_json::Value;
 use tracing::span::{Attributes, Id};
 use tracing::Subscriber;
@@ -134,24 +135,28 @@ pub fn init(
     log_dir: &Path,
     identity: &ClusterIdentity,
     extra_fields: &[(String, String)],
+    rotation: Option<SizeRotation>,
 ) -> Result<LogGuard, LogSetupError> {
+    let directive = std::env::var("RUST_LOG").unwrap_or_else(|_| DEFAULT_FILTER.to_string());
+    let filter = EnvFilter::try_new(&directive)
+        .map_err(|e| LogSetupError::Filter(directive.clone(), e.to_string()))?;
+
     std::fs::create_dir_all(log_dir).map_err(|source| LogSetupError::Io {
         path: log_dir.to_path_buf(),
         source,
     })?;
-    let file_path = log_dir.join(format!("{}.jsonl", identity.node_id));
-    let file = File::options()
-        .create(true)
-        .append(true)
-        .open(&file_path)
-        .map_err(|source| LogSetupError::Io {
-            path: file_path.clone(),
-            source,
-        })?;
-
-    let directive = std::env::var("RUST_LOG").unwrap_or_else(|_| DEFAULT_FILTER.to_string());
-    let filter = EnvFilter::try_new(&directive)
-        .map_err(|e| LogSetupError::Filter(directive.clone(), e.to_string()))?;
+    let name = format!("{}.jsonl", identity.node_id);
+    let path = log_dir.join(&name);
+    let file = match rotation {
+        Some(rotation) => SizeRotatingFile::open(log_dir, &name, rotation)
+            .map(|file| Box::new(file) as Box<dyn Write + Send>),
+        None => File::options()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map(|file| Box::new(file) as Box<dyn Write + Send>),
+    }
+    .map_err(|source| LogSetupError::Io { path, source })?;
 
     let mirror = open_mirror(log_dir, extra_fields)?;
     let (writer, guard) =
@@ -364,7 +369,7 @@ fn open_mirror(
 
 /// Writes every line to the process file, and to the per-test file when there is one.
 struct Tee {
-    file: File,
+    file: Box<dyn Write + Send>,
     mirror: Option<File>,
 }
 

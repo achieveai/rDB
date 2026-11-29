@@ -31,8 +31,24 @@ Everything else goes to the log file.
 | `--health-listen <ADDR>` | Serve `GET /health` as plaintext HTTP here. Loopback addresses only; anything else is refused at validation. |
 | `--log-field k=v` | Constant field added to every log line. Repeatable. Only the first `=` splits. |
 | `--log-dir <DIR>` | Directory for this node's JSONL log. Default `logs`. |
+| `--log-max-mb <MIB>` | Positive size limit per process JSONL file. Default 256 MiB. |
+| `--log-files <COUNT>` | Files kept including the active one. Default 8, minimum 2. |
 
 `RUST_LOG` overrides the log filter; nothing else is read from the environment.
+
+On Linux the daemon rolls `<node>.jsonl` to `.jsonl.1`, `.jsonl.2`, and so on.
+The default file budget is 2 GiB per voter, or 6 GiB across three voters. A small
+pilot can use `--log-max-mb 8 --log-files 4` on each voter for a 96 MiB total
+file budget, at the cost of retaining less diagnostic history. A record larger
+than one file limit is kept whole. Stop the previous daemon before reopening its
+logs with the new version. Existing oversized files age out through rotation.
+If the filesystem refuses rotation, the daemon reports the error on stderr and
+continues appending. The Windows default still appends to a single file for its
+existing PowerShell log follower. Passing a rotation flag opts in on Windows.
+These settings
+cover process diagnostics and leave the database's Raft log, snapshots, and
+watch retention policies as configured. The test-only routed JSONL mirror keeps
+its existing behavior.
 
 ## Configuration file
 

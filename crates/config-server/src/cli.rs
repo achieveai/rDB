@@ -99,6 +99,14 @@ pub struct Cli {
     /// Directory for this node's JSONL log file.
     #[arg(long, value_name = "DIR", default_value = "logs")]
     pub log_dir: PathBuf,
+
+    /// Rotate the process JSONL at this size in MiB (default 256 while rotation is enabled).
+    #[arg(long, value_name = "MIB")]
+    pub log_max_mb: Option<u64>,
+
+    /// Total process JSONL files to keep, including the active file (default 8, minimum 2).
+    #[arg(long, value_name = "COUNT")]
+    pub log_files: Option<usize>,
 }
 
 /// Backup and restore subcommands (M5, TA-47, ADR-0024).

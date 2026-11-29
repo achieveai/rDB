@@ -352,7 +352,22 @@ fn start(cli: Cli) -> Result<ExitCode, Fatal> {
 
     // Declared first so it drops last: after `shutdown_complete`, on every return path, so the
     // log file holds every line when the process exits (E2E-09).
-    let log_guard = logging::init(&cli.log_dir, &cfg.identity, &log_fields)
+    // Windows' Get-Content -Wait follower expects a stable file. Keep that default
+    // until its operator path supports reopen by name.
+    let rotation = if cfg!(windows) && cli.log_max_mb.is_none() && cli.log_files.is_none() {
+        None
+    } else {
+        let rotation = config_log::SizeRotation::from_flags(cli.log_max_mb, cli.log_files)
+            .map_err(|e| Fatal::rejected("invalid_log_rotation", e))?
+            .ok_or_else(|| {
+                Fatal::rejected(
+                    "invalid_log_rotation",
+                    "--log-max-mb must be greater than zero",
+                )
+            })?;
+        Some(rotation)
+    };
+    let log_guard = logging::init(&cli.log_dir, &cfg.identity, &log_fields, rotation)
         .map_err(|e| Fatal::rejected("logging_unavailable", e))?;
     let span = logging::process_span(&cfg.identity);
     let _entered = span.enter();
