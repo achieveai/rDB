@@ -65,7 +65,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use rdb_core::contracts::ids::{BootId, NodeId};
+use rdb_core::contracts::ids::{BootId, NodeId, PartitionId};
 use rdb_core::contracts::time::Tick;
 use rdb_core::contracts::transport::LinkFault;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -259,7 +259,7 @@ pub enum LinkState {
 /// A proxied call's waiter.
 enum Waiter {
     Answer(mpsc::Sender<Answer>),
-    Status(mpsc::Sender<NodeStatus>),
+    Status(mpsc::Sender<NodeStatus>, Option<mpsc::Sender<BootId>>),
 }
 
 /// One live connection.
@@ -306,10 +306,10 @@ impl Conn {
         if self.faults.muted() {
             return;
         }
-        let body = wire::encode(frame);
+        let message = envelope(frame);
         let sent = lock(&self.tx)
             .as_ref()
-            .is_some_and(|tx| tx.send(Envelope { body: body.into() }).is_ok());
+            .is_some_and(|tx| tx.send(message).is_ok());
         if !sent {
             tracing::debug!(peer = %self.peer, conn = self.id, "net_write_after_close");
         }
@@ -326,6 +326,22 @@ impl Conn {
             self.write(&frame);
         }
         tracing::info!(peer = %self.peer, released, "net_hold_released_out");
+    }
+
+    fn inspect(
+        &self,
+        to: NodeId,
+        partition: PartitionId,
+        reply: mpsc::Sender<NodeStatus>,
+        confirmed: Option<mpsc::Sender<BootId>>,
+    ) {
+        let correlation = self.correlation();
+        lock(&self.pending).insert(correlation, Waiter::Status(reply, confirmed));
+        self.out(Frame::Msg(WireMsg::Inspect {
+            to,
+            partition,
+            reply: correlation,
+        }));
     }
 
     fn correlation(&self) -> u64 {
@@ -677,8 +693,8 @@ impl Net {
             .and_then(|route| route.conn.as_ref().map(|conn| conn.id))
     }
 
-    pub(crate) fn is_node(&self, node: NodeId) -> bool {
-        self.shared.label == Label::Node(node)
+    pub(crate) fn is_node_boot(&self, node: NodeId, boot: BootId) -> bool {
+        self.shared.label == Label::Node(node) && self.shared.boot == boot
     }
 
     /// The boot of a declared member on this exact, currently active data-node connection.
@@ -692,6 +708,28 @@ impl Net {
         (route.conn.as_ref()?.id == connection)
             .then_some(route.boot)
             .flatten()
+    }
+
+    /// A status response and its boot receipt come from the same authenticated link and call.
+    /// An older peer can answer the status request but cannot supply the receipt.
+    pub(crate) fn confirmed_startup_status(
+        &self,
+        owner: NodeId,
+        partition: PartitionId,
+        within: Duration,
+    ) -> Option<NodeStatus> {
+        let (reply, status) = mpsc::channel();
+        let (confirmed, boot) = mpsc::channel();
+        {
+            let routes = lock(&self.shared.routes);
+            routes
+                .get(&owner)?
+                .conn
+                .as_ref()?
+                .inspect(owner, partition, reply, Some(confirmed));
+        }
+        let status = status.recv_timeout(within).ok()?;
+        (boot.try_recv().ok()? == self.shared.boot).then_some(status)
     }
 
     /// How each node's link stands.
@@ -845,13 +883,7 @@ impl Net {
                 let Some(conn) = &route.conn else {
                     return Err(LinkFault::Unreachable);
                 };
-                let correlation = conn.correlation();
-                lock(&conn.pending).insert(correlation, Waiter::Status(reply));
-                conn.out(Frame::Msg(WireMsg::Inspect {
-                    to,
-                    partition,
-                    reply: correlation,
-                }));
+                conn.inspect(to, partition, reply, None);
                 Ok(())
             }
         }
@@ -907,7 +939,7 @@ impl Net {
         );
         let (tx, rx) = mpsc::channel();
         let correlation = conn.correlation();
-        lock(&conn.pending).insert(correlation, Waiter::Status(tx));
+        lock(&conn.pending).insert(correlation, Waiter::Status(tx, None));
         let handled = handle(
             &self.shared,
             &conn,
@@ -1236,7 +1268,7 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                 let frame = match next {
                     None => return "the peer closed the link".to_owned(),
                     Some(Err(status)) => return format!("link error: {status}"),
-                    Some(Ok(envelope)) => match wire::decode(&envelope.body) {
+                    Some(Ok(envelope)) => match decode_envelope(&envelope) {
                         Ok(frame) => frame,
                         Err(error) => return error.to_string(),
                     },
@@ -1343,9 +1375,13 @@ fn handle(
                 (Waiter::Answer(tx), WireReply::Answer(answer)) => {
                     let _ = tx.send(answer.land());
                 }
-                (Waiter::Status(tx), WireReply::Status(status)) => {
+                (Waiter::Status(tx, confirmed), WireReply::Status(status)) => {
+                    let boot = status.confirmed_peer_boot;
                     match NodeStatus::try_from(*status) {
                         Ok(status) => {
+                            if let (Some(sender), Some(boot)) = (confirmed, boot) {
+                                let _ = sender.send(boot);
+                            }
                             let _ = tx.send(status);
                         }
                         // The waiter is dropped, so the caller's channel closes now; the link
@@ -1671,12 +1707,14 @@ fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg, peer_inspection
             reply,
         } => {
             let (tx, rx) = mpsc::channel();
+            let (confirmation_tx, confirmation_rx) = mpsc::channel();
             let inspection = match (&conn.peer, peer_inspection) {
                 (Label::Node(peer), Some(received)) => Msg::InspectPeer {
                     partition,
                     peer: *peer,
                     connection: conn.id,
                     received,
+                    confirmed: confirmation_tx,
                     reply: tx,
                 },
                 _ => Msg::Inspect {
@@ -1696,7 +1734,11 @@ fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg, peer_inspection
             shared.rt.spawn_blocking(move || {
                 let _entered = span.enter();
                 let reply_frame = match rx.recv() {
-                    Ok(status) => WireReply::Status(Box::new(wire::WireNodeStatus::from(&status))),
+                    Ok(status) => {
+                        let mut wire_status = wire::WireNodeStatus::from(&status);
+                        wire_status.confirmed_peer_boot = confirmation_rx.try_recv().ok();
+                        WireReply::Status(Box::new(wire_status))
+                    }
                     Err(_) => WireReply::Dropped,
                 };
                 conn.out(Frame::Reply {
@@ -1723,6 +1765,7 @@ fn undecodable_call(to: NodeId, error: &str) -> ApiError {
         ),
         retry_after: None,
         too_large: None,
+        fenced_status_id: None,
         owner_fault: false,
     }
 }
@@ -1762,7 +1805,26 @@ fn own_hello(shared: &Shared) -> Hello {
 fn envelope(frame: &Frame) -> Envelope {
     Envelope {
         body: wire::encode(frame).into(),
+        confirmed_peer_boot: match frame {
+            Frame::Reply {
+                reply: WireReply::Status(status),
+                ..
+            } => status.confirmed_peer_boot.map(|boot| boot.0),
+            _ => None,
+        },
     }
+}
+
+fn decode_envelope(message: &Envelope) -> Result<Frame, wire::WireError> {
+    let mut frame = wire::decode(&message.body)?;
+    if let Frame::Reply {
+        reply: WireReply::Status(status),
+        ..
+    } = &mut frame
+    {
+        status.confirmed_peer_boot = message.confirmed_peer_boot.map(BootId);
+    }
+    Ok(frame)
 }
 
 /// Dial node `node` at `address` for as long as this process runs, bringing the link up

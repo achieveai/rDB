@@ -84,11 +84,9 @@ mod unix {
                     }
                     Ok(Ok(false)) => {}
                     Ok(Err(error)) => {
-                        self.history_reclaim.settled.insert(identity, floor);
                         tracing::warn!(%error, "history_reclaim_failed");
                     }
                     Err(_) => {
-                        self.history_reclaim.settled.insert(identity, floor);
                         tracing::warn!("history_reclaim_panicked");
                     }
                 }
@@ -230,21 +228,26 @@ mod unix {
             Namespace::History,
             &floor.0.to_be_bytes(),
         );
-        let files = db.live_files().map_err(|e| e.to_string())?;
-        let mut total = memtable;
-        let mut expired: u64 = 0;
-        for file in files
-            .iter()
-            .filter(|file| file.column_family_name == CF_HISTORY)
-        {
-            total = total.saturating_add(file.size as u64);
-            if file.num_entries > file.num_deletions
-                && file.start_key.as_ref().is_some_and(|key| key >= &start)
-                && file.end_key.as_ref().is_some_and(|key| key < &end)
+        let history_bytes = || -> Result<(u64, u64), String> {
+            let files = db.live_files().map_err(|e| e.to_string())?;
+            let mut total = 0u64;
+            let mut expired = 0u64;
+            for file in files
+                .into_iter()
+                .filter(|file| file.column_family_name == CF_HISTORY)
             {
-                expired = expired.saturating_add(file.size as u64);
+                total = total.saturating_add(file.size as u64);
+                if file.num_entries > file.num_deletions
+                    && file.start_key.as_ref().is_some_and(|key| key >= &start)
+                    && file.end_key.as_ref().is_some_and(|key| key < &end)
+                {
+                    expired = expired.saturating_add(file.size as u64);
+                }
             }
-        }
+            Ok((total, expired))
+        };
+        let (before, expired) = history_bytes()?;
+        let total = before.saturating_add(memtable);
         if expired < MIN_EXPIRED_TABLE_BYTES {
             tracing::debug!(
                 node_store = %path.display(),
@@ -279,14 +282,21 @@ mod unix {
         options.set_bottommost_level_compaction(BottommostLevelCompaction::ForceOptimized);
         // RocksDB flushes the overlapping memtable before its compaction. This is
         // intentionally a single nonexclusive job on this background worker.
-        db.compact_range_cf_opt(cf, Some(start), Some(end), &options);
-        let after: u64 = db
-            .live_files()
-            .map_err(|e| e.to_string())?
-            .iter()
-            .filter(|file| file.column_family_name == CF_HISTORY)
-            .map(|file| file.size as u64)
-            .sum();
+        db.compact_range_cf_opt(cf, Some(&start), Some(&end), &options);
+        // The binding discards CompactRange's status. Automatic compaction may also
+        // replace files concurrently, so check remaining eligible bytes directly.
+        let (after, remaining) = history_bytes()?;
+        if remaining >= MIN_EXPIRED_TABLE_BYTES {
+            tracing::warn!(
+                node_store = %path.display(),
+                partition = partition.0,
+                generation = generation.0,
+                floor = floor.0,
+                remaining_expired_bytes = remaining,
+                "history_reclaim_expired_tables_remain"
+            );
+            return Ok(false);
+        }
         tracing::info!(
             node_store = %path.display(),
             partition = partition.0,
@@ -294,11 +304,126 @@ mod unix {
             floor = floor.0,
             estimated_input = total,
             expired_file_bytes = expired,
-            before_sst_bytes = total.saturating_sub(memtable),
+            before_sst_bytes = before,
             after_sst_bytes = after,
             millis = began.elapsed().as_millis() as u64,
             "history_reclaim_completed"
         );
         Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::{StorageOptions, TrimFloor};
+        use rdb_core::contracts::{
+            authority::Lineage,
+            digest::Digest,
+            ids::{ConfigVersion, OwnerEpoch},
+        };
+        use rdb_sim::storage::history::canonical_history;
+
+        #[config_log::retcd_test]
+        fn refused_compaction_with_expired_files_stays_pending() {
+            use rocksdb::{ColumnFamilyDescriptor, DBCompressionType, Options};
+
+            let dir = config_testkit::fs::temp_dir();
+            let mut options = Options::default();
+            options.create_if_missing(true);
+            options.create_missing_column_families(true);
+            options.set_compression_type(DBCompressionType::None);
+            options.set_disable_auto_compactions(true);
+            let identity = (PartitionId(7), Generation(3));
+            let key = encode_key(
+                identity.0,
+                identity.1,
+                Namespace::History,
+                &1u64.to_be_bytes(),
+            );
+            {
+                let history_cf = ColumnFamilyDescriptor::new(CF_HISTORY, options.clone());
+                let db = DB::open_cf_descriptors(&options, dir.path(), [history_cf]).unwrap();
+                let history = db.cf_handle(CF_HISTORY).unwrap();
+                db.put_cf(history, &key, vec![1; 2 << 20]).unwrap();
+                db.flush_cf(history).unwrap();
+                db.delete_range_cf(
+                    history,
+                    key,
+                    encode_key(
+                        identity.0,
+                        identity.1,
+                        Namespace::History,
+                        &2u64.to_be_bytes(),
+                    ),
+                )
+                .unwrap();
+            }
+            // RocksDB refuses manual compaction on a read-only handle. The C binding
+            // discards that error, so the remaining expired SST is our observable signal.
+            let db = DB::open_cf_for_read_only(&options, dir.path(), [CF_HISTORY], false).unwrap();
+            assert!(db
+                .live_files()
+                .unwrap()
+                .iter()
+                .any(|f| f.column_family_name == CF_HISTORY
+                    && f.size as u64 >= MIN_EXPIRED_TABLE_BYTES
+                    && f.num_entries > f.num_deletions));
+            let sequence = db.latest_sequence_number();
+            assert!(!run(
+                &db,
+                dir.path(),
+                identity,
+                Seq(2),
+                (sequence, sequence),
+                0,
+                u64::MAX
+            )
+            .unwrap());
+        }
+
+        #[config_log::retcd_test]
+        fn failed_cleanup_retries_the_same_durable_floor_after_backoff() {
+            let dir = config_testkit::fs::temp_dir();
+            let options = StorageOptions {
+                history_reclaim_max_sst_bytes: Some(u64::MAX),
+                ..Default::default()
+            };
+            let mut engine = RocksEngine::open_with(dir.path(), options).unwrap();
+            let lineage = Lineage {
+                partition: PartitionId(1),
+                generation: Generation(1),
+                owner_epoch: OwnerEpoch(1),
+            };
+            let identity = (lineage.partition, lineage.generation);
+            let floor = TrimFloor {
+                seq: Seq(2),
+                root_base: Seq::ZERO,
+                root_digest: Digest::ROOT,
+            };
+            for batch in canonical_history(lineage, ConfigVersion(1), 2)
+                .unwrap()
+                .batches
+            {
+                engine.commit(batch).unwrap();
+            }
+            engine
+                .stage_trim_history(identity.0, identity.1, floor)
+                .unwrap();
+            engine.sync_wal_through(Vec::new()).unwrap();
+
+            let failed = std::thread::spawn(|| Err("transient disk error".to_owned()));
+            engine.history_reclaim.attempt = Some((identity, floor.seq, failed));
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while engine.history_reclaim.attempt.is_some() {
+                assert!(Instant::now() < deadline, "timed out collecting failed job");
+                engine.reclaim_history_idle(Tick::ZERO, &[identity]);
+                std::thread::yield_now();
+            }
+            engine.reclaim_history_idle(Tick(CHECK_MILLIS - 1), &[identity]);
+            assert!(engine.history_reclaim.attempt.is_none());
+            engine.reclaim_history_idle(Tick(CHECK_MILLIS), &[identity]);
+            let (retried, through, _) = engine.history_reclaim.attempt.as_ref().expect("retry");
+            assert_eq!((*retried, *through), (identity, floor.seq));
+        }
     }
 }

@@ -598,6 +598,18 @@ pub struct PutError {
     pub request: Option<Box<TxnRequest>>,
 }
 
+impl PutError {
+    /// The request ID to pass to [`Db::status_in`] with the original group. A fenced
+    /// submission with an uncertain outcome supplies its ID but no replayable request.
+    #[must_use]
+    pub fn status_request_id(&self) -> Option<RequestId> {
+        self.request
+            .as_ref()
+            .map(|request| request.identity.request)
+            .or(self.error.fenced_status_id)
+    }
+}
+
 impl std::fmt::Display for PutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.error.fmt(f)
@@ -5072,7 +5084,8 @@ impl Db {
     /// # Errors
     ///
     /// As [`Self::write_in`]. A missing local owner or stale token refuses the write.
-    /// Resolve an ambiguous result at the application before issuing a fresh fenced write.
+    /// For an ambiguous submission, use [`PutError::status_request_id`] and [`Self::status_in`]
+    /// to query its outcome. An unknown or expired status does not prove the write was lost.
     pub fn write_local_fenced_in(
         &self,
         group: AffinityId,
@@ -5131,7 +5144,10 @@ impl Db {
         // Record an ambiguous dispatch as a pin before concealing the unfenced resend payload.
         self.finished(identity.request, answer)
             .map_err(|mut refused| {
-                refused.request = None;
+                let sent = refused.request.take();
+                if !refused.error.no_mutation {
+                    refused.error.fenced_status_id = sent.map(|request| request.identity.request);
+                }
                 refused
             })
     }
@@ -6468,8 +6484,8 @@ impl Db {
     /// The initial heal found this node excluded by a new owner of the same database.
     /// Read placement again before asking the caller to reopen as a follower on the same
     /// storage with a fresh boot. A caller may use this during private startup only, after
-    /// verifying that every data member runs this implementation. Older owners can answer
-    /// Inspect without recording the old boot before the reply. It is safe to decline a
+    /// verifying that every data member runs this implementation. The serving owner's
+    /// status reply must confirm this node's current boot as eligible for a fresh-boot rejoin. It is safe to decline a
     /// restart and keep the failed startup visible. Perform at most one orderly reopen.
     #[must_use]
     pub fn startup_rejoin_wanted(&self) -> bool {
@@ -6486,29 +6502,30 @@ impl Db {
         else {
             return false;
         };
-        let local = {
+        let (local, local_boot) = {
             let nodes = lock(&self.nodes);
             let [node] = nodes.as_slice() else {
                 return false;
             };
-            node.node
+            (node.node, node.boot)
         };
-        if partition != PARTITION
-            || self.partition_count() != 1
-            || self.removed()
-            || !self.links.net().is_some_and(|net| net.is_node(local))
-        {
+        let Some(net) = self
+            .links
+            .net()
+            .filter(|net| net.is_node_boot(local, local_boot))
+        else {
+            return false;
+        };
+        if partition != PARTITION || self.partition_count() != 1 || self.removed() {
             return false;
         }
-        // First confirm the owner has adopted this placement. Its second Inspect is sent
-        // only after that answer, so it cannot have been received before that placement
-        // landed. A compatible serving owner records this node's current boot before
-        // answering that second inspection.
         let deadline = Instant::now() + Duration::from_secs(3);
         let look = || {
-            let status = self
-                .look_by(partition, owner, self.timeouts.read, Some(deadline))
-                .ok()?;
+            let within = self
+                .timeouts
+                .read
+                .min(deadline.saturating_duration_since(Instant::now()));
+            let status = net.confirmed_startup_status(owner, partition, within)?;
             let held = status.holds?;
             (status.node == owner
                 && status.admits == Some(true)
@@ -6521,7 +6538,7 @@ impl Db {
                 status.config_version,
             ))
         };
-        let before = loop {
+        let (boot, generation, owner_epoch, config_version) = loop {
             if Instant::now() >= deadline {
                 return false;
             }
@@ -6531,11 +6548,6 @@ impl Db {
             std::thread::sleep(
                 Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
             );
-        };
-        let Some((boot, generation, owner_epoch, config_version)) =
-            look().filter(|after| *after == before)
-        else {
-            return false;
         };
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -7642,6 +7654,7 @@ impl Db {
                 ),
                 retry_after: None,
                 too_large: None,
+                fenced_status_id: None,
                 owner_fault: false,
             });
         }
@@ -9073,6 +9086,7 @@ pub(crate) fn refused_read(kind: ErrorKind) -> ApiError {
                 detail: "the read was refused".to_owned(),
                 retry_after: None,
                 too_large: None,
+                fenced_status_id: None,
                 owner_fault: false,
             }
         }
@@ -9099,6 +9113,7 @@ pub(crate) fn refused_read(kind: ErrorKind) -> ApiError {
         detail: "the read was refused".to_owned(),
         retry_after: None,
         too_large: None,
+        fenced_status_id: None,
         owner_fault: false,
     }
 }
@@ -9918,6 +9933,7 @@ fn rebuild_error(retry: RetryRule, no_mutation: bool, detail: String) -> ApiErro
         detail: format!("{detail}; {}", error::REBUILD_STEP),
         retry_after: None,
         too_large: None,
+        fenced_status_id: None,
         owner_fault: false,
     }
 }
@@ -10873,6 +10889,50 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime")
+    }
+
+    #[test]
+    fn ambiguous_fenced_write_can_be_settled_by_status_without_a_resend() {
+        let dir = config_testkit::fs::temp_dir();
+        let rt = runtime();
+        let store = Arc::new(config_testkit::MemStore::new());
+        let mut db = rt
+            .block_on(Db::open_with(
+                config(dir.path()),
+                store,
+                rt.handle().clone(),
+                fast_pause(),
+            ))
+            .expect("open");
+        db.wait_ready(crate::host::test_patience(Duration::from_secs(10)))
+            .expect("ready");
+        let seed = db.put(b"fenced", b"old", None).expect("seed");
+        let token = db.ownership(seed.partition).expect("local owner").token;
+        db.links().hold(NodeId(1), NodeId(2));
+        db.links().hold(NodeId(1), NodeId(3));
+        let unknown = db
+            .write_local_fenced_in(GROUP, b"fenced", byte_doc(b"new"), None, token)
+            .expect_err("secondaries cannot acknowledge the write");
+        assert_eq!(unknown.error.kind, ErrorKind::UnknownOutcome);
+        assert!(unknown.request.is_none());
+        let id = unknown.status_request_id().expect("status-only request ID");
+        assert_ne!(id, seed.request);
+        assert!(lock(&db.ack_floor).pins().contains(&id.0));
+        assert!(unknown.to_string().contains("Db::status_in"));
+
+        db.links().heal_all();
+        let seq = Seq(seed.seq.0 + 1);
+        publishes(&db, seq, "fenced write publishes after the heal");
+        let status = db
+            .status_in(GROUP, id, Some(seed.generation))
+            .expect("status");
+        assert!(matches!(status, TxnStatus::Resolved(result) if result.seq == seq));
+        assert_eq!(
+            db.get(b"fenced").expect("read").value.unwrap().1.as_ref(),
+            b"new"
+        );
+        assert!(!lock(&db.ack_floor).pins().contains(&id.0));
+        db.shutdown();
     }
 
     /// The tester's row (a): the public `Db` path for a write whose outcome is unknown, and
@@ -15492,6 +15552,7 @@ mod tests {
             detail: "lease expired for partition 1".to_owned(),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         });
         assert!(

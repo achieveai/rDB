@@ -1655,6 +1655,7 @@ impl From<WireApiError> for ApiError {
             kind: error.kind,
             retry: error.retry,
             no_mutation: error.no_mutation,
+            fenced_status_id: None,
             owner_fault: ApiError::fault_from_wire(error.retry, &error.detail),
             detail: error.detail,
             retry_after: error.retry_after_millis.map(Duration::from_millis),
@@ -2265,6 +2266,9 @@ pub struct WirePossibleLoss {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(missing_docs)]
 pub struct WireNodeStatus {
+    /// Optional protobuf envelope metadata. The positional v14 postcard layout stays intact.
+    #[serde(skip)]
+    pub(crate) confirmed_peer_boot: Option<BootId>,
     pub node: NodeId,
     pub boot: BootId,
     pub fault: Option<String>,
@@ -2379,6 +2383,7 @@ const ROLES: [&str; 3] = ["primary", "secondary", "none"];
 impl From<&NodeStatus> for WireNodeStatus {
     fn from(status: &NodeStatus) -> Self {
         Self {
+            confirmed_peer_boot: None,
             node: status.node,
             boot: status.boot,
             fault: status.fault.clone(),

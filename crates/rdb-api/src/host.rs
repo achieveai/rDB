@@ -786,6 +786,8 @@ pub enum Msg {
         connection: u64,
         /// Receipt on this host, before any transport or mailbox hold.
         received: Instant,
+        /// Receives this peer's boot before the status reply only if its next boot can rejoin.
+        confirmed: Sender<BootId>,
         /// Where the regular status answer goes.
         reply: Sender<NodeStatus>,
     },
@@ -4810,10 +4812,15 @@ impl Host {
                 peer,
                 connection,
                 received,
+                confirmed,
                 reply,
             } => {
                 let status = self.status(partition);
-                self.observe_startup_peer(partition, peer, connection, received, &status);
+                if let Some(boot) =
+                    self.observe_startup_peer(partition, peer, connection, received, &status)
+                {
+                    let _ = confirmed.send(boot);
+                }
                 let _ = reply.send(status);
                 Ok(())
             }
@@ -9471,7 +9478,7 @@ impl Host {
         connection: u64,
         received: Instant,
         status: &NodeStatus,
-    ) {
+    ) -> Option<BootId> {
         if self.partition_count != 1
             || partition != crate::admin::PARTITION
             || self.startup_placement_at.is_none_or(|at| received <= at)
@@ -9489,16 +9496,22 @@ impl Host {
                 .get(&partition)
                 .is_some_and(|mv| mv.abandoned.is_none())
         {
-            return;
+            return None;
         }
-        let Some(boot) = self
+        let boot = self
             .links
             .net()
-            .and_then(|net| net.live_peer_boot(peer, connection))
-        else {
-            return;
-        };
+            .and_then(|net| net.live_peer_boot(peer, connection))?;
         self.record_left_out_boots(partition, Some((peer, boot)));
+        // A previous drop may already have recorded an earlier real boot. In either case
+        // a boot newer than the authenticated one will pass readd_candidate's restart test.
+        self.left_out
+            .get(&partition)?
+            .iter()
+            .any(|left| {
+                left.node == peer && left.boot != crate::admin::UNLINKED_BOOT && left.boot <= boot
+            })
+            .then_some(boot)
     }
 
     fn record_left_out_boots(
@@ -13964,6 +13977,7 @@ impl Host {
             ),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         })
     }

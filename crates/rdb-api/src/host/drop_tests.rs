@@ -9502,14 +9502,17 @@ fn startup_inspect_records_only_the_live_boot_for_the_current_excluded_seat() {
     let after_placement = placement_at + Duration::from_nanos(1);
     let inspect = |host: &mut Host, connection, received| {
         let (reply, receiver) = mpsc::channel();
+        let (confirmed, boot_receipt) = mpsc::channel();
         host.handle(Msg::InspectPeer {
             partition: P1,
             peer,
             connection,
             received,
+            confirmed,
             reply,
         });
         assert_eq!(receiver.try_recv().expect("status").admits, Some(true));
+        boot_receipt.try_recv().ok()
     };
 
     let (reply, receiver) = mpsc::channel();
@@ -9526,20 +9529,20 @@ fn startup_inspect_records_only_the_live_boot_for_the_current_excluded_seat() {
         "ordinary observer is read-only"
     );
 
-    inspect(host, first, before_placement);
+    assert_eq!(inspect(host, first, before_placement), None);
     assert!(!host.left_out.contains_key(&P1), "old placement receipt");
 
     let (current, _current_out) = net.link_up_unsocketed(peer, boot);
-    inspect(host, first, after_placement);
+    assert_eq!(inspect(host, first, after_placement), None);
     assert!(!host.left_out.contains_key(&P1), "superseded connection");
 
     let declared = Arc::clone(&host.nodes);
     host.nodes = Arc::from([NodeId(1), NodeId(2), NodeId(4)]);
-    inspect(host, current, after_placement);
+    assert_eq!(inspect(host, current, after_placement), None);
     assert!(!host.left_out.contains_key(&P1), "outside original seats");
 
     host.nodes = declared;
-    inspect(host, current, after_placement);
+    assert_eq!(inspect(host, current, after_placement), Some(boot));
     let recorded = &host.left_out[&P1];
     assert_eq!(recorded.len(), 1);
     assert_eq!((recorded[0].node, recorded[0].boot), (peer, boot));
@@ -9556,12 +9559,12 @@ fn startup_inspect_records_only_the_live_boot_for_the_current_excluded_seat() {
 
     // A scan that already recorded this boot leaves the same value in either order.
     host.restore_left_out(P1);
-    inspect(host, current, after_placement);
+    assert_eq!(inspect(host, current, after_placement), Some(boot));
     assert_eq!(host.left_out[&P1][0].boot, boot);
 
     host.left_out.remove(&P1);
     net.set_members(&BTreeSet::from([NodeId(1), NodeId(2)]), 1);
-    inspect(host, current, after_placement);
+    assert_eq!(inspect(host, current, after_placement), None);
     assert!(!host.left_out.contains_key(&P1), "removed member");
 }
 

@@ -3601,7 +3601,7 @@ fn a_link_that_replaces_a_live_one_comes_up_and_the_routes_still_answer() {
         .expect("recorded: no shutdown ran");
     super::install(&shared, NodeId(2), &first, boot);
     let (waiter, answer) = mpsc::channel();
-    super::lock(&first.pending).insert(1, super::Waiter::Status(waiter));
+    super::lock(&first.pending).insert(1, super::Waiter::Status(waiter, None));
 
     // The second handshake, still live beside the first. On its own thread, so a lock that is
     // never let go fails the row at `PATIENCE` instead of hanging it.
@@ -4444,6 +4444,56 @@ fn shutdown_rig() -> (tokio::runtime::Runtime, Arc<Net>) {
         .expect("runtime");
     let net = Net::unsocketed(NodeId(1), BootId(11), &[NodeId(2)], rt.handle().clone());
     (rt, net)
+}
+
+/// A v14 status with no protobuf receipt, or one for another boot, must never authorize
+/// the caller's one startup reopen. The ordinary positional status remains readable.
+#[test]
+fn startup_rejoin_requires_a_receipt_for_the_callers_boot() {
+    use prost::Message;
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyEnvelope {
+        #[prost(bytes = "bytes", tag = "1")]
+        body: Bytes,
+    }
+
+    let (_rt, net) = shutdown_rig();
+    let (id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
+    let conn = super::lock(&net.shared.conns)[&id].clone();
+    for (receipt, allowed) in [
+        (None, false),
+        (Some(BootId(10)), false),
+        (Some(BootId(11)), true),
+    ] {
+        std::thread::scope(|scope| {
+            let inspect =
+                scope.spawn(|| net.confirmed_startup_status(NodeId(2), PartitionId(1), PATIENCE));
+            let request = outgoing.blocking_recv().expect("status request");
+            let Frame::Msg(WireMsg::Inspect {
+                reply: correlation, ..
+            }) = wire::decode(&request.body).expect("legacy request")
+            else {
+                panic!("expected an ordinary inspection");
+            };
+            let mut status = wire::WireNodeStatus::from(&status());
+            let legacy = Frame::Reply {
+                correlation,
+                reply: WireReply::Status(Box::new(status.clone())),
+            };
+            status.confirmed_peer_boot = receipt;
+            let envelope = super::envelope(&Frame::Reply {
+                correlation,
+                reply: WireReply::Status(Box::new(status)),
+            });
+            let bytes = envelope.encode_to_vec();
+            let old = LegacyEnvelope::decode(bytes.as_slice()).expect("old protobuf reader");
+            assert_eq!(wire::decode(&old.body).unwrap(), legacy);
+            let response = super::Envelope::decode(bytes.as_slice()).expect("new protobuf reader");
+            let received = super::decode_envelope(&response).expect("new reader");
+            super::handle(&net.shared, &conn, received, None).expect("status delivered");
+            assert_eq!(inspect.join().unwrap().is_some(), allowed);
+        });
+    }
 }
 
 /// Node 2's link on `net` is gone: no route up, no connection left, and the link's stream
