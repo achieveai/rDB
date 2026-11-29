@@ -3621,6 +3621,7 @@ dependencies = [
  "rdb-sim",
  "rdb-value",
  "rocksdb",
+ "rustix",
  "serde_json",
  "thiserror 2.0.20",
  "tracing",

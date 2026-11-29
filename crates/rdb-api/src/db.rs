@@ -313,6 +313,9 @@ pub struct DbConfig {
     ///   `None` is RocksDB's own, 64 MiB.
     /// - `storage.block_cache_bytes`: the block cache of each node's store, one cache that
     ///   every column family reads through (A-R315). `None` is 64 MiB per node.
+    /// - `storage.history_reclaim_max_sst_bytes`: opt-in, Unix-only background
+    ///   reclamation of logically trimmed History. See the embedding guide for
+    ///   disk headroom and the estimated input limit.
     pub storage: StorageOptions,
     /// Whether each write tells the owner which of this open's earlier writes the app already
     /// has its answer for (the client ack floor, M10 S2, rulings A-R252 and A-R267). `true` by
@@ -2933,6 +2936,7 @@ impl Db {
                     &rt,
                     budgets,
                     boot,
+                    found.instance,
                     heals,
                     &config.local,
                     config.failover.is_some(),
@@ -3629,6 +3633,7 @@ impl Db {
         rt: &Handle,
         budgets: Budgets,
         boot: BootId,
+        instance: [u8; INSTANCE_LEN],
         heals: BTreeMap<NodeId, OwnerHeal>,
         local: &[NodeId],
         failover: bool,
@@ -3669,6 +3674,7 @@ impl Db {
             );
             ctxs.push(admin::HealCtx {
                 store: Arc::clone(store),
+                instance,
                 boot,
                 budgets,
                 clock: self.clock,
@@ -6457,6 +6463,103 @@ impl Db {
         };
         let faulted = statuses.iter().any(|status| status.fault.is_some());
         restart::restart_due(stopped_since, faulted, now, || self.owns_no_partition())
+    }
+
+    /// The initial heal found this node excluded by a new owner of the same database.
+    /// Read placement again before asking the caller to reopen as a follower on the same
+    /// storage with a fresh boot. A caller may use this during private startup only, after
+    /// verifying that every data member runs this implementation. Older owners can answer
+    /// Inspect without recording the old boot before the reply. It is safe to decline a
+    /// restart and keep the failed startup visible. Perform at most one orderly reopen.
+    #[must_use]
+    pub fn startup_rejoin_wanted(&self) -> bool {
+        let HealState::Failed(admin::HealError::StartupOwnerMoved {
+            partition,
+            owner,
+            revision,
+        }) = self.heal_state()
+        else {
+            return false;
+        };
+        let (Some(instance), Some(PromoteStore(store, rt, _))) =
+            (self.opened.instance, self.opened.control.clone())
+        else {
+            return false;
+        };
+        let local = {
+            let nodes = lock(&self.nodes);
+            let [node] = nodes.as_slice() else {
+                return false;
+            };
+            node.node
+        };
+        if partition != PARTITION
+            || self.partition_count() != 1
+            || self.removed()
+            || !self.links.net().is_some_and(|net| net.is_node(local))
+        {
+            return false;
+        }
+        // First confirm the owner has adopted this placement. Its second Inspect is sent
+        // only after that answer, so it cannot have been received before that placement
+        // landed. A compatible serving owner records this node's current boot before
+        // answering that second inspection.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let look = || {
+            let status = self
+                .look_by(partition, owner, self.timeouts.read, Some(deadline))
+                .ok()?;
+            let held = status.holds?;
+            (status.node == owner
+                && status.admits == Some(true)
+                && !held.is_restored()
+                && status.pinned.iter().all(|member| member.node != local))
+            .then_some((
+                status.boot,
+                held.generation,
+                held.owner_epoch,
+                status.config_version,
+            ))
+        };
+        let before = loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if let Some(answer) = look() {
+                break answer;
+            }
+            std::thread::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        };
+        let Some((boot, generation, owner_epoch, config_version)) =
+            look().filter(|after| *after == before)
+        else {
+            return false;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        restart::check_within(&rt, self.timeouts.read.min(left), async move {
+            let placement = store
+                .get(config_core::GetRequest {
+                    key: Bytes::from(ControlKey::Partition(partition).encode()),
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(placement.record.is_some_and(|found| {
+                found.mod_revision >= revision
+                    && admin::startup_handoff_owner(&found.value, instance, local) == Some(owner)
+                    && PartitionRecord::decode(&found.value).is_some_and(|record| {
+                        record.generation == generation
+                            && owner_epoch == Some(record.owner_epoch)
+                            && config_version == Some(record.config_version)
+                    })
+                    && PartitionRoot::decode(&found.value)
+                        .is_some_and(|root| root.owner_boot == boot)
+            }))
+        })
     }
 
     /// [`Self::restart_wanted`]'s control read: whether no `partitions/` record names one of

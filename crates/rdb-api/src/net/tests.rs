@@ -1309,7 +1309,10 @@ async fn a_peer_message_crosses_processes_and_a_call_is_answered_on_its_link() {
                     assert!(matches!(call, ClientCall::Get { .. }), "{call:?}");
                     reply.send(answered.clone()).expect("caller waits");
                 }
-                Msg::Inspect { reply, .. } => reply.send(status()).expect("caller waits"),
+                Msg::InspectPeer { peer, reply, .. } => {
+                    assert_eq!(peer, NodeId(2));
+                    reply.send(status()).expect("caller waits");
+                }
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -3908,7 +3911,8 @@ async fn a_link_held_on_one_end_past_the_silence_limit_delivers_what_it_held() {
             .recv_timeout(PATIENCE)
             .expect("the held Inspect arrives")
         {
-            Msg::Inspect { reply, .. } => {
+            Msg::InspectPeer { peer, reply, .. } => {
+                assert_eq!(peer, NodeId(2));
                 reply.send(status()).expect("caller waits");
                 return;
             }
@@ -3984,21 +3988,21 @@ fn a_future_or_duplicate_clock_echo_is_not_a_round() {
     // Probe 1 is out and echoed, agreeing.
     conn.probe_sent
         .store(1, std::sync::atomic::Ordering::Relaxed);
-    super::handle(&shared, &conn, echo(1, 0)).expect("handled");
+    super::handle(&shared, &conn, echo(1, 0), None).expect("handled");
     assert_eq!(guard.verdict_of(NodeId(2)), agree);
     assert!(answered_at() > long_ago, "a matched echo is liveness");
 
     // Its duplicate, 5 s ahead, and an echo of probe 2, never sent: neither counts.
     *super::lock(&conn.answered_at) = long_ago;
-    super::handle(&shared, &conn, echo(1, 5_000)).expect("handled");
-    super::handle(&shared, &conn, echo(2, 5_000)).expect("handled");
+    super::handle(&shared, &conn, echo(1, 5_000), None).expect("handled");
+    super::handle(&shared, &conn, echo(2, 5_000), None).expect("handled");
     assert_eq!(guard.verdict_of(NodeId(2)), agree, "no Breach recorded");
     assert_eq!(answered_at(), long_ago, "no liveness either");
 
     // Probe 2 goes out; its echo is a round again.
     conn.probe_sent
         .store(2, std::sync::atomic::Ordering::Relaxed);
-    super::handle(&shared, &conn, echo(2, 5_000)).expect("handled");
+    super::handle(&shared, &conn, echo(2, 5_000), None).expect("handled");
     assert_eq!(
         guard.verdict_of(NodeId(2)),
         Some(crate::clock::Verdict::Breach)

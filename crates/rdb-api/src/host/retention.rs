@@ -109,7 +109,7 @@ impl Host {
         }
         self.retention
             .retain(|partition, _| newest.contains_key(partition));
-        for partition in newest.into_keys() {
+        for &partition in newest.keys() {
             if let Err(reason) = self.retention_round(partition, now) {
                 tracing::error!(
                     node = self.node.0,
@@ -118,6 +118,28 @@ impl Host {
                     "history_retention_failed"
                 );
             }
+        }
+        let reclaim_enabled = self
+            .engine
+            .storage_options()
+            .history_reclaim_max_sst_bytes
+            .is_some();
+        if reclaim_enabled && self.syncing.is_none() && self.engine.wal_synced_through_latest() {
+            let eligible = newest
+                .into_iter()
+                .filter(|&(partition, generation)| {
+                    self.retention_hold(partition, generation).is_none()
+                        && self.transfer_pin(partition).is_none()
+                        && !self.recovery_mode(partition)
+                        && !self.recoveries.get(&partition).is_some_and(|state| {
+                            !matches!(
+                                state.phase(),
+                                RecoveryPhase::Idle | RecoveryPhase::Committed
+                            )
+                        })
+                })
+                .collect::<Vec<_>>();
+            self.engine.reclaim_history_idle(now, &eligible);
         }
     }
 

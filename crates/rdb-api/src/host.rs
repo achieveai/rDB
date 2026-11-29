@@ -774,6 +774,21 @@ pub enum Msg {
         /// Where the answer goes.
         reply: Sender<NodeStatus>,
     },
+    /// An ordinary status request from the currently authenticated data-node link. The
+    /// transport supplies its local connection id and when it received the request.
+    /// This local-only message has the same response as `Inspect`.
+    InspectPeer {
+        /// The partition.
+        partition: PartitionId,
+        /// The peer the connection's certificate named.
+        peer: NodeId,
+        /// The connection that received the request.
+        connection: u64,
+        /// Receipt on this host, before any transport or mailbox hold.
+        received: Instant,
+        /// Where the regular status answer goes.
+        reply: Sender<NodeStatus>,
+    },
     /// #202: answer this node's state for `partition` and whether it is re-planning it at a
     /// restarted copy's new boot ([`Host::boot_replan_pending`]), read together on the node's
     /// thread, so a recovery that finished since a look cannot pass for a pending block (PR
@@ -3461,6 +3476,9 @@ struct Host {
     /// started on. An `admin rebuild` out of a quarantine with no commit here plans from it.
     fences: BTreeMap<PartitionId, FencingProof>,
     committed: BTreeMap<PartitionId, Box<RecoveryResult>>,
+    /// When this single-partition host last committed or landed a placement. An Inspect
+    /// retained before it may answer status but cannot record a left-out boot for it.
+    startup_placement_at: Option<Instant>,
     landed: BTreeSet<(PartitionId, Generation)>,
     /// D7: per lineage, the one post-commit sync a peer asked of a generation this node has
     /// not landed. Answered right after the landing's inherit, so the proof is of a generation
@@ -3868,6 +3886,7 @@ impl Host {
             plans: BTreeMap::new(),
             fences: BTreeMap::new(),
             committed: BTreeMap::new(),
+            startup_placement_at: None,
             landed: BTreeSet::new(),
             deferred_syncs: BTreeMap::new(),
             barriers: BTreeMap::new(),
@@ -4786,6 +4805,18 @@ impl Host {
                 let _ = reply.send(self.status(partition));
                 Ok(())
             }
+            Msg::InspectPeer {
+                partition,
+                peer,
+                connection,
+                received,
+                reply,
+            } => {
+                let status = self.status(partition);
+                self.observe_startup_peer(partition, peer, connection, received, &status);
+                let _ = reply.send(status);
+                Ok(())
+            }
             Msg::BootReplan { partition, reply } => {
                 let _ = reply.send((self.status(partition), self.boot_replan_pending(partition)));
                 Ok(())
@@ -4925,7 +4956,10 @@ impl Host {
                     request: None,
                 });
             }
-            Msg::Inspect { partition, reply } => {
+            Msg::Inspect { partition, reply }
+            | Msg::InspectPeer {
+                partition, reply, ..
+            } => {
                 let _ = reply.send(self.status(partition));
             }
             // Review r3/r4 (thread 4654331877): the seam's own reply carries the fault, so the
@@ -8004,6 +8038,7 @@ impl Host {
             );
         }
         self.note_left_out(partition, result);
+        self.note_startup_placement(partition, result);
         self.committed.insert(partition, Box::new(result.clone()));
         // Issue #61 rev 5b: a copy pinned as a regular member again is back in the re-plan's
         // inventory, so no offer hold stands for it.
@@ -9411,16 +9446,82 @@ impl Host {
     /// node up now waits for its next restart, which the runbook says to do after the owner
     /// is up.
     fn restore_left_out(&mut self, partition: PartitionId) {
+        self.record_left_out_boots(partition, None);
+    }
+
+    fn note_startup_placement(&mut self, partition: PartitionId, result: &RecoveryResult) {
+        if self.partition_count == 1
+            && partition == crate::admin::PARTITION
+            && self.committed.get(&partition).is_none_or(|before| {
+                before.new_generation != result.new_generation
+                    || before.committed.revision != result.committed.revision
+            })
+        {
+            self.startup_placement_at = Some(Instant::now());
+        }
+    }
+
+    /// Record just the current authenticated boot of an eligible, excluded peer. This
+    /// advances the existing periodic observation before replying to the peer's status
+    /// request. Re-admission still requires the normal fresh boot and recovery.
+    fn observe_startup_peer(
+        &mut self,
+        partition: PartitionId,
+        peer: NodeId,
+        connection: u64,
+        received: Instant,
+        status: &NodeStatus,
+    ) {
+        if self.partition_count != 1
+            || partition != crate::admin::PARTITION
+            || self.startup_placement_at.is_none_or(|at| received <= at)
+            || status.admits != Some(true)
+            || !self.is_pinned_primary(partition)
+            || status.pinned.iter().any(|member| member.node == peer)
+            || !crate::admin::placed(&self.nodes, partition, BOOT)
+                .iter()
+                .any(|seat| seat.node == peer)
+            || self.rejoins.contains_key(&partition)
+            || self.rebuild_asks.contains_key(&partition)
+            || self.rebuild_asks.values().any(|ask| ask.node == peer)
+            || self
+                .moves
+                .get(&partition)
+                .is_some_and(|mv| mv.abandoned.is_none())
+        {
+            return;
+        }
+        let Some(boot) = self
+            .links
+            .net()
+            .and_then(|net| net.live_peer_boot(peer, connection))
+        else {
+            return;
+        };
+        self.record_left_out_boots(partition, Some((peer, boot)));
+    }
+
+    fn record_left_out_boots(
+        &mut self,
+        partition: PartitionId,
+        observed: Option<(NodeId, BootId)>,
+    ) {
+        let links = &self.links;
+        let live_boot = |node| match observed {
+            Some((peer, boot)) => (peer == node).then_some(boot),
+            None => links.boot_of(node),
+        };
         for left in self.left_out.get_mut(&partition).into_iter().flatten() {
             if left.boot != crate::admin::UNLINKED_BOOT {
                 continue;
             }
-            if let Some(live) = self.links.boot_of(left.node) {
+            if let Some(live) = live_boot(left.node) {
                 tracing::info!(
                     node = self.node.0,
                     partition = partition.0,
                     left_out = left.node.0,
                     boot = live.0,
+                    startup_inspection = observed.is_some(),
                     "left_out_boot_recorded"
                 );
                 left.boot = live;
@@ -9448,7 +9549,7 @@ impl Host {
             if taken {
                 continue;
             }
-            let Some(live) = self.links.boot_of(seat.node) else {
+            let Some(live) = live_boot(seat.node) else {
                 continue;
             };
             tracing::info!(
@@ -9457,6 +9558,7 @@ impl Host {
                 left_out = seat.node.0,
                 copy = seat.copy.0,
                 boot = live.0,
+                startup_inspection = observed.is_some(),
                 "left_out_restored"
             );
             left_out.push(Member {
@@ -9520,6 +9622,9 @@ impl Host {
                 left_out = left.node.0,
                 copy = left.copy.0,
                 boot = left.boot.0,
+                generation = committed.new_generation.0,
+                owner_boot = self.boot.0,
+                placement_revision = committed.committed.revision.0,
                 action = %format!("restart node {} to bring it back", left.node.0),
                 "copy_left_out_until_restart"
             );
@@ -13265,6 +13370,7 @@ impl Host {
         }
         self.answer_deferred_syncs(partition, result.new_generation);
         self.acquire_after_link(&result, site);
+        self.note_startup_placement(partition, &result);
         self.committed.insert(partition, result.clone());
         self.committed_correlation
             .insert(partition, (site.correlation, owner_live_readd));
@@ -14367,6 +14473,46 @@ impl Host {
                 },
             )
             .map_err(|refused| format!("engine:{}", refused.reason()))?;
+        if self
+            .engine
+            .storage_options()
+            .history_reclaim_max_sst_bytes
+            .is_some()
+        {
+            // Publication views read User data at a recorded application position.
+            // Refresh only the same position of the same current or still-sealed
+            // lineage. Logical trim changes no User data, and the position proves
+            // no newer application state has reached that lineage. A previous
+            // view behind a live lineage's applied position retains its old pin.
+            for (&handle, view) in &mut self.bound {
+                let held = view.generation();
+                if rdb_core::publication::kernel::is_publication_snapshot(handle, partition)
+                    && (held == generation || self.engine.sealed_by(partition, held).is_some())
+                    && view.at().0 == self.engine.buffered_applied(partition, held).0
+                    && view.fault().is_none()
+                {
+                    *view = self
+                        .engine
+                        .snapshot(partition, held, handle)
+                        .map_err(|fault| format!("trimmed_published_view:{fault:?}"))?;
+                }
+            }
+            // These are the host's private step views, cached by applied sequence.
+            // Trimming changes History without advancing that sequence. Recreate
+            // only views still at their exact applied position so the cache does
+            // not indefinitely pin the pre-trim RocksDB versions. Transfer and
+            // other externally held snapshots remain untouched.
+            for (&partition, ((generation, applied), view)) in &mut self.views {
+                if self.engine.buffered_applied(partition, *generation) == *applied
+                    && view.fault().is_none()
+                {
+                    *view = self
+                        .engine
+                        .snapshot(partition, *generation, STEP_VIEW)
+                        .map_err(|fault| format!("trimmed_step_view:{fault:?}"))?;
+                }
+            }
+        }
         for kept in [
             self.dormant_ladders.get_mut(&partition),
             self.inventory_ladders.get_mut(&partition),
@@ -19867,7 +20013,7 @@ const fn msg_name(msg: &Msg) -> &'static str {
         Msg::Landed { .. } => "landed",
         Msg::Client(_) => "client",
         Msg::FencedClient(..) => "fenced_client",
-        Msg::Inspect { .. } => "inspect",
+        Msg::Inspect { .. } | Msg::InspectPeer { .. } => "inspect",
         Msg::BootReplan { .. } => "boot_replan",
         Msg::PossibleLossOf { .. } => "possible_loss_of",
         Msg::PeerBooted { .. } => "peer_booted",

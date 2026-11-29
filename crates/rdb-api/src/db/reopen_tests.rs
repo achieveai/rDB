@@ -1594,6 +1594,7 @@ fn m10_cut_a_heal_over_a_grant_naming_this_opens_boot_clears_nothing_and_sends_n
 
     let (owner, mailbox) = std::sync::mpsc::channel();
     let healed = rt.block_on(crate::admin::heal(crate::admin::HealCtx {
+        instance: root.instance,
         os_boot: crate::os_boot::OsBoot::Unknown,
         links_since: Default::default(),
         live_readd: false,
@@ -1704,6 +1705,7 @@ fn m10_r191b_a_heal_over_a_grant_still_in_use_says_when_and_what_to_do_in_words(
     let budgets = rdb_core::contracts::event::Budgets::SPEC_DEFAULTS;
     let (owner, _mailbox) = std::sync::mpsc::channel();
     let healed = rt.block_on(crate::admin::heal(crate::admin::HealCtx {
+        instance: root.instance,
         os_boot: crate::os_boot::OsBoot::Unknown,
         links_since: Default::default(),
         live_readd: false,
@@ -4140,7 +4142,7 @@ fn m10_s2_a_restarted_node_keeps_the_write_buffer_this_db_was_opened_with() {
                     write_buffer_bytes: Some(ASKED),
                     memtable_budget_bytes: None,
                     block_cache_bytes: None,
-                    sync_stuck_millis: None,
+                    ..StorageOptions::default()
                 },
                 ..config(dir.path())
             },
@@ -6835,4 +6837,162 @@ fn local_fenced_write_preserves_cas_and_durability_and_cannot_forward() {
     );
     app.shutdown();
     owner.shutdown();
+}
+
+/// Feed real writes through the normal three-copy open, age the rDB floor while
+/// cleanup is off, then reopen with it enabled. Foreground calls and independent
+/// filesystem table observations run while the background worker does the work.
+#[cfg(unix)]
+#[config_log::retcd_test]
+fn history_reclaim_resumes_a_durable_floor_and_serves_foreground() {
+    use std::os::unix::fs::MetadataExt;
+
+    let rt = runtime();
+    let store: Arc<dyn ConfigStore> = Arc::new(config_testkit::MemStore::new());
+    let directory = config_testkit::fs::temp_dir();
+    let patience = crate::host::test_patience(Duration::from_secs(45));
+    let open = |keep: Option<Duration>, budget: Option<u64>| {
+        let config = DbConfig {
+            history_keep: keep,
+            storage: StorageOptions {
+                write_buffer_bytes: Some(8 << 20),
+                memtable_budget_bytes: Some(16 << 20),
+                history_reclaim_max_sst_bytes: budget,
+                ..StorageOptions::default()
+            },
+            ..config(directory.path())
+        };
+        let db = rt
+            .block_on(Db::open_with(
+                config,
+                store.clone(),
+                rt.handle().clone(),
+                fast(),
+            ))
+            .expect("open three copies");
+        db.wait_ready(patience).expect("ordinary writes ready");
+        db
+    };
+    let history_bytes = || -> Option<Vec<u64>> {
+        use rocksdb::{Options, DB};
+        (1..=3)
+            .map(|node| {
+                let path = directory.path().join("nodes").join(node.to_string());
+                let options = Options::default();
+                let names = DB::list_cf(&options, &path).ok()?;
+                let db = DB::open_cf_for_read_only(&options, &path, &names, false).ok()?;
+                db.live_files()
+                    .ok()?
+                    .iter()
+                    .filter(|file| file.column_family_name == "history")
+                    .map(|file| {
+                        std::fs::metadata(path.join(file.name.trim_start_matches('/')))
+                            .ok()
+                            .map(|meta| meta.blocks() * 512)
+                    })
+                    .sum()
+            })
+            .collect()
+    };
+
+    let mut seed = open(None, None);
+    let mut state = 0x31a3cc36ad1bf172_u64;
+    let mut value = vec![0_u8; 256 << 10];
+    for _ in 0..340 {
+        for bytes in value.chunks_exact_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            bytes.copy_from_slice(&state.to_le_bytes());
+        }
+        put_through_pauses(&seed, b"stable", &value, "fixture replacement");
+    }
+    seed.shutdown();
+    drop(seed);
+
+    let mut control = open(Some(Duration::ZERO), None);
+    let until = Instant::now() + patience;
+    while !control.node_status().iter().all(|node| {
+        node.lengths
+            .as_ref()
+            .is_some_and(|lengths| lengths.history_floor >= 320)
+    }) {
+        assert!(
+            Instant::now() < until,
+            "all three logical History floors must advance"
+        );
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let before = history_bytes().expect("independent SST allocations after logical trim");
+    assert!(before.iter().all(|&bytes| bytes > 12 << 20), "{before:?}");
+    control.shutdown();
+    drop(control);
+
+    let start = Instant::now();
+    let mut product = open(Some(Duration::ZERO), Some(256 << 20));
+    let until = Instant::now() + patience * 2;
+    let mut reads = Vec::new();
+    let after = loop {
+        let began = Instant::now();
+        let read = product
+            .get(b"stable")
+            .expect("foreground read while reclaim runs");
+        assert_eq!(read.value.unwrap().1.as_ref(), value.as_slice());
+        reads.push(began.elapsed().as_micros() as u64);
+        if let Some(after) = history_bytes().filter(|after| {
+            before
+                .iter()
+                .zip(after)
+                .all(|(before, after)| before.saturating_sub(*after) > 8 << 20)
+        }) {
+            break after;
+        }
+        assert!(
+            Instant::now() < until,
+            "all three physical History allocations must shrink, before={before:?}, now={:?}",
+            history_bytes()
+        );
+        std::thread::sleep(Duration::from_millis(80));
+    };
+    let final_write = product
+        .put(b"reclaim-control", b"after", None)
+        .expect("fresh write");
+    product
+        .wait_durable(GROUP, (final_write.generation, final_write.seq), patience)
+        .expect("ordinary durability barrier");
+    let seen = product.node_status();
+    assert_eq!(seen.len(), 3);
+    assert!(seen.iter().all(|node| node.fault.is_none()));
+    assert_eq!(
+        product
+            .get(b"reclaim-control")
+            .unwrap()
+            .value
+            .unwrap()
+            .1
+            .as_ref(),
+        b"after"
+    );
+    product.shutdown();
+    for node in 1..=3 {
+        let path = directory.path().join("nodes").join(node.to_string());
+        let engine = RocksEngine::open_read_only(path).expect("independent member");
+        assert!(
+            engine
+                .durable(final_write.partition, final_write.generation)
+                .0
+                >= final_write.seq.0
+        );
+    }
+    reads.sort_unstable();
+    println!(
+        "history_reclaim_before={before:?} after={after:?} elapsed_ms={} foreground_reads={} p50_us={} p99_us={} max_us={} fresh_generation={} fresh_sequence={}",
+        start.elapsed().as_millis(),
+        reads.len(),
+        reads[reads.len() / 2],
+        reads[reads.len() * 99 / 100],
+        reads[reads.len() - 1],
+        final_write.generation.0,
+        final_write.seq.0,
+    );
 }

@@ -20,6 +20,7 @@
 #![deny(missing_docs)]
 
 mod engine;
+mod history_reclaim;
 mod inherit;
 mod install;
 pub mod keys;

@@ -15,6 +15,7 @@ use crate::net::{certs, wire::Label, Net, NetConfig, PROTOCOL_VERSION};
 use crate::planner::Failover;
 use crate::test_store::{ClockOnPut, CutCalls, HoldAt, PrefixCut, PutHold};
 use rdb_core::authority::partition::PartitionLifecycle;
+use rdb_core::contracts::ids::ReplicaRole;
 
 /// One node process.
 struct Proc {
@@ -113,6 +114,126 @@ fn rig_with(partitions: u32, failovers: [Option<Failover>; 3]) -> Rig {
     rig.wait_ready();
     rig.wait_for_owner_grants();
     rig
+}
+
+/// A populated, closed store starts on three real peer links. The former owner's startup
+/// reads its old pins, then a promotion commits while that startup is still waiting for the
+/// reply to its own expired-grant deletion. Its supervisor can reopen the same store as a
+/// follower exactly once. No running primary is cut or killed by this test.
+#[config_log::retcd_test]
+fn startup_owner_handoff_rejoins_the_same_store_as_a_regular_follower() {
+    let (key, value) = (b"startup-owner-handoff", b"same durable value");
+    let mut former_store = None;
+    let mut rig = opened_parts(
+        1,
+        [None; 3],
+        &|db| {
+            let group = group_of(db, 1);
+            let put = db.put_in(group, key, value, None).expect("seed write");
+            db.wait_durable(group, (put.generation, put.seq), lifetimes(2))
+                .expect("the seed is durable on all three original copies");
+        },
+        &mut |node, store| {
+            if node != NodeId(1) {
+                return store;
+            }
+            let gate = crate::test_store::CallGate::new(store);
+            gate.arm_delete_reply(&ControlKey::Grant(node).encode());
+            former_store = Some(Arc::clone(&gate));
+            gate
+        },
+    );
+    let gate = former_store.expect("the former owner's startup is gated");
+    let release = crate::test_store::ReleaseOnUnwind::default();
+    release.watch(&gate);
+    until(
+        "the former owner read its old pins and cleared the old grant",
+        lifetimes(5),
+        || gate.parked() == 1,
+    );
+    let former_boot = rig.procs[0].boot;
+    let promoted = rig.procs[2]
+        .db
+        .promote_partition(PARTITION, NodeId(3), Some(NodeId(1)))
+        .expect("the new owner commits its two-copy placement");
+    assert_eq!(rig.owner(1), NodeId(3));
+    assert_eq!(rig.members(1).len(), 2);
+    gate.release();
+    until(
+        "fresh authority permits the former owner's startup reopen",
+        lifetimes(5),
+        || rig.procs[0].db.startup_rejoin_wanted(),
+    );
+    assert!(rig.procs[0].db.ownership(PARTITION).is_none());
+    assert_eq!(
+        rig.procs[0].db.restart_wanted(),
+        None,
+        "default supervisor does not opt in"
+    );
+    rig.restart_unready(0, None);
+    let follower_boot = rig.procs[0].boot;
+    assert!(follower_boot > former_boot);
+    assert_eq!(rig.procs[0].db.heal_state(), HealState::NotNeeded);
+    assert_eq!(rig.procs[0].db.restart_wanted(), None);
+    let (app, _net, _links) = rig.app(&ALL_NODES);
+    until(
+        "the new owner readmits the returned boot as regular",
+        lifetimes(8),
+        || {
+            let record = rig.record(1);
+            if record.owner != NodeId(3) || record.generation <= promoted.generation {
+                return false;
+            }
+            app.fresh_looks(&ALL_NODES, Duration::from_millis(100))
+                .get(&NodeId(3))
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(|owner| {
+                    owner.admits == Some(true)
+                        && owner
+                            .pinned
+                            .iter()
+                            .filter(|m| m.role.may_qualify_ack())
+                            .count()
+                            == 3
+                        && owner.pinned.iter().any(|member| {
+                            member.node == NodeId(1)
+                                && member.boot == follower_boot
+                                && member.role == ReplicaRole::RegularSecondary
+                        })
+                })
+        },
+    );
+    let group = group_of(&app, 1);
+    let read = app
+        .get_in(group, key)
+        .expect("read the seed through the new owner");
+    assert_eq!(
+        read.value.as_ref().map(|(_, bytes)| bytes.as_ref()),
+        Some(&value[..])
+    );
+    let marker = app
+        .put_in(group, b"readmitted", b"marker", None)
+        .expect("write a fresh position");
+    app.wait_durable(group, (marker.generation, marker.seq), lifetimes(2))
+        .expect("the new position is durable on all three regular members");
+    until(
+        "three direct live peers report the new generation's durable point",
+        lifetimes(3),
+        || {
+            let fresh = app.fresh_looks(&ALL_NODES, Duration::from_millis(100));
+            fresh.len() == 3
+                && fresh.into_iter().all(|(node, status)| {
+                    status.is_ok_and(|status| {
+                        status.node == node
+                            && status.holds.is_some_and(|holding| {
+                                holding.generation == marker.generation
+                                    && !holding.is_restored()
+                                    && holding.durable >= marker.seq.0
+                            })
+                    })
+                })
+        },
+    );
 }
 
 /// [`rig_with`] up to every process open, before any is ready: no node has recovered its

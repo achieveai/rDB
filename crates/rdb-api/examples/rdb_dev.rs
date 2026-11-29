@@ -5,6 +5,7 @@
 //!                                           [--hold 1-2,1-3] [--put-timeout-ms N]
 //!                                           [--dedup-cap N] [--dedup-retention-ms N]
 //!                                           [--history-keep-ms N]
+//!                                           [--history-reclaim-max-sst-bytes N]
 //!                                           [--control host:port[,host:port...]] [--requests F]
 //!                                           [--control-tls T]
 //!                                           [--abort-after-commit] [--pause-before-sync N=MS]
@@ -615,6 +616,7 @@ struct Args {
     /// `--history-keep-ms N`: how long each node keeps its History, shortened so a trim and a
     /// snapshot rebuild can be reached by hand (issue #61). Unset keeps the 30-minute default.
     history_keep: Option<Duration>,
+    history_reclaim_max_sst_bytes: Option<u64>,
     /// `--control E`: an external rEtcd's client endpoints. The run then starts no voters and
     /// never removes `--dir`, so a later run can reopen it.
     control: Option<Vec<String>>,
@@ -673,6 +675,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         dedup_cap: None,
         dedup_retention: None,
         history_keep: None,
+        history_reclaim_max_sst_bytes: None,
         control: None,
         control_tls: None,
         requests: None,
@@ -755,6 +758,18 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("--history-keep-ms takes a number, not {text:?}"))?;
                 parsed.history_keep = Some(Duration::from_millis(millis));
             }
+            "--history-reclaim-max-sst-bytes" => {
+                let text = value("--history-reclaim-max-sst-bytes")?;
+                let bytes = text.parse::<u64>().ok().filter(|bytes| *bytes > 0);
+                parsed.history_reclaim_max_sst_bytes = Some(bytes.ok_or_else(|| {
+                    format!(
+                        "--history-reclaim-max-sst-bytes takes a positive byte limit, not {text:?}"
+                    )
+                })?);
+                if !cfg!(unix) {
+                    return Err("background History reclaim is supported only on Unix".into());
+                }
+            }
             "--hold" => {
                 for pair in value("--hold")?.split(',') {
                     parsed.hold.push(parse_pair(pair)?);
@@ -815,6 +830,10 @@ fn app_only_check(args: &Args) -> Result<(), String> {
         ("--dedup-cap", args.dedup_cap.is_some()),
         ("--dedup-retention-ms", args.dedup_retention.is_some()),
         ("--history-keep-ms", args.history_keep.is_some()),
+        (
+            "--history-reclaim-max-sst-bytes",
+            args.history_reclaim_max_sst_bytes.is_some(),
+        ),
         ("--abort-after-commit", args.abort_after_commit),
         ("--pause-before-sync", !args.pause_before_sync.is_empty()),
     ];
@@ -1077,7 +1096,10 @@ where
         links,
         client: rdb_api::db::DEFAULT_CLIENT,
         boot: None,
-        storage: rdb_api::StorageOptions::default(),
+        storage: rdb_api::StorageOptions {
+            history_reclaim_max_sst_bytes: args.history_reclaim_max_sst_bytes,
+            ..rdb_api::StorageOptions::default()
+        },
         addresses: None,
     };
     // Before the voters start (PC-2): a refused option starts nothing.

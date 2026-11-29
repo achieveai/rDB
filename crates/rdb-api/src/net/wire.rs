@@ -456,6 +456,7 @@ pub fn outbound(to: NodeId, msg: Msg) -> Result<Outbound, Box<(WireError, Msg)>>
         | Msg::ReplanNote { .. }
         | Msg::Inject { .. }
         | Msg::HealLeftOut { .. }
+        | Msg::InspectPeer { .. }
         | Msg::PeerBooted { .. }
         | Msg::BootReplan { .. }
         | Msg::PossibleLossOf { .. }
@@ -495,6 +496,7 @@ const fn local_name(msg: &Msg) -> &'static str {
         Msg::ReplanNote { .. } => "ReplanNote",
         Msg::Inject { .. } => "Inject",
         Msg::HealLeftOut { .. } => "HealLeftOut",
+        Msg::InspectPeer { .. } => "InspectPeer",
         Msg::PeerBooted { .. } => "PeerBooted",
         Msg::BootReplan { .. } => "BootReplan",
         Msg::PossibleLossOf { .. } => "PossibleLossOf",

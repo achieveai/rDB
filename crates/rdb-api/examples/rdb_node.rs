@@ -178,6 +178,7 @@ struct Args {
     /// `--log-files`; `None` is `SizeRotation::DEFAULT`'s.
     log_files: Option<usize>,
     ready_secs: Option<u64>,
+    history_reclaim_max_sst_bytes: Option<u64>,
     /// `--gen-certs`: certificates for nodes 1 to this (M11 WS A); `None` is 3.
     nodes: Option<u32>,
     /// `--admin-apps`: the apps that may move or rebuild a copy (A-R479); `None` is none
@@ -227,7 +228,7 @@ const USAGE: &str = "usage:
            [--admin-apps a,b] [--partitions P]
            [--clock-offset-ms M] [--clock-step-file F] [--unreachable-drop-after-ms M]
            [--failover] [--failover-silent-ms M] [--failover-max-concurrent K]
-           [--live-readd] [--app-addr A]
+           [--live-readd] [--app-addr A] [--history-reclaim-max-sst-bytes N]
   every form: [--log-max-mb M] [--log-files N] (default 256 MiB x 8 files; M = 0 never rotates)
   --faults F: a file of lines, each one of
            hold N | hold all | drop-request N | drop-reply N | cut-control | mute
@@ -374,6 +375,15 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                         .map_err(|_| "--ready-secs takes whole seconds".to_owned())?,
                 );
             }
+            "--history-reclaim-max-sst-bytes" => {
+                let bytes = value("--history-reclaim-max-sst-bytes")?
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0);
+                args.history_reclaim_max_sst_bytes = Some(bytes.ok_or_else(|| {
+                    "--history-reclaim-max-sst-bytes takes a positive byte limit".to_owned()
+                })?);
+            }
             "--clock-offset-ms" => {
                 args.clock_offset_ms = value("--clock-offset-ms")?
                     .parse()
@@ -427,6 +437,14 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    if args.history_reclaim_max_sst_bytes.is_some() {
+        if !cfg!(unix) {
+            return Err("--history-reclaim-max-sst-bytes requires Unix".into());
+        }
+        if args.node.is_none() || args.form || args.declare || args.gen_certs {
+            return Err("--history-reclaim-max-sst-bytes requires --node".into());
         }
     }
     failover_refusal(&args)?;
@@ -1335,7 +1353,10 @@ fn serve_on_ready(
         links: Some(Arc::clone(&links)),
         client: DEFAULT_CLIENT,
         boot: Some(boot),
-        storage: rdb_api::StorageOptions::default(),
+        storage: rdb_api::StorageOptions {
+            history_reclaim_max_sst_bytes: args.history_reclaim_max_sst_bytes,
+            ..rdb_api::StorageOptions::default()
+        },
         failover: failover(args),
         // #80 S1b ruling 2: checked against the records by the open too, as an embedded node is.
         addresses: Some(rdb_api::NodeAddresses {
@@ -1487,6 +1508,27 @@ mod tests {
 
     fn parsed(argv: &[&str]) -> Result<super::Args, String> {
         parse(argv.iter().map(|a| (*a).to_owned()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_reclaim_opt_in_applies_to_data_nodes_only() {
+        let flag = "--history-reclaim-max-sst-bytes";
+        assert_eq!(
+            parsed(&["--node", "1"])
+                .unwrap()
+                .history_reclaim_max_sst_bytes,
+            None
+        );
+        assert_eq!(
+            parsed(&["--node", "1", flag, "536870912"])
+                .unwrap()
+                .history_reclaim_max_sst_bytes,
+            Some(536870912)
+        );
+        assert!(parsed(&["--node", "1", flag, "0"]).is_err());
+        assert!(parsed(&["--form", flag, "536870912"]).is_err());
+        assert!(parsed(&["--declare", flag, "536870912"]).is_err());
     }
 
     /// #80 S3 T1: `--failover` states its write-outage bound in one line, the values of
