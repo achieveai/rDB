@@ -2940,10 +2940,18 @@ fn seed_two_copy_partition(db: &Db) {
 #[config_log::retcd_test]
 fn i172_a_killed_owner_restarted_takes_back_its_lone_partition() {
     const METHOD: &str = "i172_a_killed_owner_restarted_takes_back_its_lone_partition";
-    let mut rig = opened_parts(
+    let grant_cut = PrefixCut::new(
+        Arc::new(config_testkit::MemStore::new()),
+        &ControlKey::Grant(NodeId(1)).encode(),
+        CutCalls::Writes,
+    );
+    grant_cut.lift();
+    let mut rig = opened_on(
+        grant_cut.clone(),
         3,
         [Some(failover()); 3],
         &seed_two_copy_partition,
+        Timeouts::default(),
         &mut |_, control| control,
     );
     rig.wait_ready();
@@ -2993,9 +3001,30 @@ fn i172_a_killed_owner_restarted_takes_back_its_lone_partition() {
     );
     let old_boot = rig.procs[0].boot;
 
-    rig.restart(0, Some(failover()));
+    // Keep the old grant frozen until the heal observes it. A fast planner can
+    // otherwise clear it first and the healthy restart has no reason to wait.
+    let previous_waits = logged(METHOD, "heal_grant_frozen_waiting").len();
+    grant_cut.recut();
+    rig.restart_unready(0, Some(failover()));
     let boot = rig.procs[0].boot;
     assert!(boot > old_boot, "a new boot: {old_boot:?} -> {boot:?}");
+    let waiting = logged_at_least_within(
+        METHOD,
+        "heal_grant_frozen_waiting",
+        previous_waits + 1,
+        lifetimes(5),
+    );
+    assert!(
+        waiting
+            .iter()
+            .any(|line| line["node"] == 1 && line["boot"] == boot.0),
+        "{waiting:?}"
+    );
+    grant_cut.lift();
+    rig.procs[0]
+        .db
+        .wait_ready(crate::host::test_patience(Duration::from_secs(30)))
+        .expect("the restarted process is ready");
     until("node 1 holds a grant of its new boot", lifetimes(5), || {
         rig.grants()
             .get(&NodeId(1))
@@ -3010,13 +3039,6 @@ fn i172_a_killed_owner_restarted_takes_back_its_lone_partition() {
     assert!(
         after.generation > before.generation,
         "healed at a new generation: {before:?} -> {after:?}"
-    );
-    let waiting = logged(METHOD, "heal_grant_frozen_waiting");
-    assert!(
-        waiting
-            .iter()
-            .any(|line| line["node"] == 1 && line["boot"] == boot.0),
-        "{waiting:?}"
     );
     let cleared = logged(METHOD, "planner_frozen_grant_cleared");
     assert!(
