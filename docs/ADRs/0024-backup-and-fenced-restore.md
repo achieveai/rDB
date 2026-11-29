@@ -57,20 +57,21 @@ If `backup.encryption_key_file` is configured, the `.snap` file is encrypted wit
 (`aes-gcm` crate) using a random 96-bit nonce prefixed to the ciphertext. The manifest and signature
 are never encrypted — the manifest must be readable to decide whether to attempt decryption/restore
 at all, and its own signature is what protects its integrity, not secrecy. `sha256` in the manifest
-is computed over the **plaintext** `.snap` content in all cases, so verification does not need the
-decryption key to confirm the artifact matches what the manifest claims to describe (only decryption
-of its contents needs the key); `config-server verify-backup` reports checksum/signature validity
-independently of whether it was also asked to decrypt.
+is computed over the **plaintext** `.snap` content in all cases. The manifest signature can be
+checked independently. `config-server verify-backup` requires the decryption key for encrypted
+artifacts, because a successful verification also checks the plaintext.
 
 ### `config-server verify-backup <dir>`
 
-Reads the triple, checks: manifest signature against a supplied trust key
-(`--trust-key`, required — no implicit trust store), `.snap` sha256 against the manifest, and, if
-`backup.encryption_key_file` (or an equivalent `--decryption-key` flag) is supplied, that the file
-decrypts and its plaintext hash still matches. Exits non-zero with a specific reason
-(`signature_invalid`, `checksum_mismatch`, `decrypt_failed`) on any failure — mirroring ADR-0018's
-stable-`reason`-field convention for machine-readable refusals, so `verify-backup` can be run
-unattended by the "daily integrity verification" operating objective spec §12.2 names.
+Reads the triple, verifies the manifest signature with the required `--trust-key`, and checks the
+snapshot's plaintext SHA-256 after any required decryption. It decodes and verifies the snapshot
+records and trailer. The format, source cluster and epoch, last applied position, revision, and
+counts must agree with the signed manifest.
+
+Failures use stable reason strings for unattended verification. Existing reasons include
+`signature_invalid`, `checksum_mismatch`, and `decrypt_failed`. A snapshot the build cannot
+read returns `snapshot_invalid`. A snapshot header that disagrees with the manifest returns
+`snapshot_manifest_mismatch`.
 
 ### `config-server restore` CLI flags
 

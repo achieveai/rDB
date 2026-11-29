@@ -10,6 +10,7 @@ name = "config-server"
 path = "src/main.rs"
 
 [dependencies]
+config-client = { workspace = true }
 config-core = { workspace = true }
 config-engine = { workspace = true }
 config-gossip = { workspace = true }
@@ -26,10 +27,6 @@ rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-# Restore stages an encrypted artifact's *decrypted* snapshot before handing it to the storage
-# layer. That staged copy is the whole state machine in the clear, so it needs a random name,
-# 0600 on Unix, and removal on every exit path — not `temp_dir().join(predictable)`.
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
@@ -39,7 +36,6 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
-config-client = { workspace = true }
 config-testkit = { workspace = true }
 # Test-only: E2E-21/E2E-22 drive `TrackedWatch` (a `Stream`) directly against a real daemon
 # process, so they need `StreamExt::next` the same way `config-testkit`'s watch tests do.
@@ -55,4 +51,4 @@ tonic = { workspace = true }
 # Test-only: paused time (`start_paused`), so the backup-wait rows in `run.rs` reach their
 # deadline through their own sleeps, not the wall clock (Revobot #73 round 2).
 tokio = { workspace = true, features = ["test-util"] }
-# `tempfile` is a normal dependency (restore staging); the tests use the same one.
+tempfile = { workspace = true }

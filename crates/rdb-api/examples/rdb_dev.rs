@@ -12,6 +12,10 @@
 //!                                           [--nodes N=E[,N=E...] --cert-dir D [--app NAME]]
 //!                                           [--partitions N]
 //! cargo run -p rdb-api --example rdb_dev -- --help
+//! cargo run -p rdb-api --example rdb_dev -- admin replica-status [--minimum G S]
+//!                                           --control E [--control-tls T]
+//!                                           --nodes N=E[,N=E...] --cert-dir D [--app NAME]
+//!                                           [--log-dir D]
 //! ```
 //!
 //! `--help` (or `-h`) prints this text to stdout and exits 0; arguments after it are not read.
@@ -64,6 +68,10 @@
 //! dead node is what an admin run replaces. `admin status` says the records and those lines.
 //! `node restart`, `link hold` and `link drop` act on a node this process runs, so under
 //! `--nodes` each answers `err <line>: <verb> refused under --nodes: ..` and the run exits 1.
+//!
+//! The standalone `admin replica-status` checks the live positions of regular replicas in a
+//! single-partition database without opening a `Db`. Add `--minimum G S` before the connection
+//! flags to verify that all three current regular copies reached sequence S in generation G.
 //!
 //! `--client-id N` is a slice 2 flag this build does not run yet: it is refused with
 //! `not built yet: --client-id N; nothing was started`, and the run exits 2.
@@ -553,6 +561,8 @@
 mod hostile_store;
 #[path = "../../rdb-value/examples/doc_scenario/json.rs"]
 mod json;
+#[path = "support/replica_status.rs"]
+mod replica_status;
 
 use std::io::{BufRead, Write as _};
 use std::path::PathBuf;
@@ -1008,7 +1018,19 @@ fn main() -> ExitCode {
             return admin_plan(rest);
         }
     }
-    let args = match parse(raw.into_iter()) {
+    let (replica_status, flags) = match raw.as_slice() {
+        [admin, command, rest @ ..] if admin == "admin" && command == "replica-status" => {
+            match replica_status::take_minimum(rest) {
+                Ok((minimum, flags)) => (Some(minimum), flags),
+                Err(message) => {
+                    eprintln!("rdb_dev: {message}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        _ => (None, raw.as_slice()),
+    };
+    let args = match parse(flags.iter().cloned()) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("rdb_dev: {message}");
@@ -1032,6 +1054,9 @@ fn main() -> ExitCode {
         }
     };
     eprintln!("log={}", args.log_dir.join("rdb_dev.jsonl").display());
+    if let Some(minimum) = replica_status {
+        return run_replica_status(&args, minimum);
+    }
     // The gate's port range keeps the voters' port-0 binds out of the host's busy dynamic pool.
     // `run` names the voters' stores under --dir itself; this keeps the harness's own scratch
     // folder there too, never %TEMP%. Only `main` sets it: it is this process's, not a row's.
@@ -1044,6 +1069,37 @@ fn main() -> ExitCode {
     let code = run(&args, Db::open);
     drop(guard);
     code
+}
+
+fn run_replica_status(args: &Args, minimum: Option<replica_status::Minimum>) -> ExitCode {
+    let result = (|| {
+        let endpoints = args
+            .control
+            .as_deref()
+            .filter(|_| !args.nodes.is_empty())
+            .ok_or("admin replica-status requires --control and --nodes")?;
+        let store = connect_control(endpoints, args.control_tls.as_deref())?;
+        if let Some(refusal) = admin::control_tls_refusal(
+            args.nodes.iter().map(|(&node, addr)| (node, addr.as_str())),
+            store.capabilities().transport_security,
+        ) {
+            return Err(refusal);
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("runtime: {error}"))?;
+        replica_status::check_control_policy(&rt, &store)?;
+        let links = connect_app(&rt, args)?;
+        let net = links.net().ok_or("no authenticated peer links")?;
+        replica_status::observe(&rt, &net, &store, minimum)
+    })();
+    let lines = result.unwrap_or_else(|error| vec![format!("err admin replica-status: {error}")]);
+    if answer_all(&lines) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 /// The run, with `open` in place of [`Db::open`] so a row can fail it.

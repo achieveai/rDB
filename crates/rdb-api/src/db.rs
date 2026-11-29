@@ -7181,17 +7181,9 @@ impl Db {
                 .map(|node| (*node, Err(error.detail.clone())))
                 .collect();
         }
-        nodes
-            .iter()
-            .map(|node| {
-                let looked = match self.look_within(PARTITION, *node, within) {
-                    Ok(status) => Ok(status),
-                    Err(Unlooked::NoLink) => Err("no link to it is up".to_owned()),
-                    Err(Unlooked::NoAnswer) => Err(format!("it did not answer within {within:?}")),
-                };
-                (*node, looked)
-            })
-            .collect()
+        fresh_looks_with(nodes, within, |node| {
+            self.look_within(PARTITION, node, within)
+        })
     }
 
     /// [`Self::look`] at `partition`'s state on `node`.
@@ -7216,25 +7208,20 @@ impl Db {
         within: Duration,
         deadline: Option<Instant>,
     ) -> Result<NodeStatus, Unlooked> {
-        let (reply, answer) = mpsc::channel();
-        let msg = Msg::Inspect { partition, reply };
         let left = || {
             deadline.map_or(within, |end| {
                 within.min(end.saturating_duration_since(Instant::now()))
             })
         };
-        match deadline {
+        let status = look_with(partition, left, |msg| match deadline {
             Some(_) => self
                 .send_to_within(node, msg, left())
                 .map_err(|why| match why {
                     Unsent::Restarting => Unlooked::NoAnswer,
                     Unsent::Stopped => Unlooked::NoLink,
-                })?,
-            None => self.send_to(node, msg).map_err(|_| Unlooked::NoLink)?,
-        }
-        let status = answer
-            .recv_timeout(left())
-            .map_err(|_| Unlooked::NoAnswer)?;
+                }),
+            None => self.send_to(node, msg).map_err(|_| Unlooked::NoLink),
+        })?;
         if partition == PARTITION && node == self.route.owner() {
             // review-s2 F-005: an owner in another process is not ended by a blocked recovery;
             // it re-plans a rejoin (A-R282) and `wait_ready` waits it out, so a refusal must not
@@ -9783,6 +9770,51 @@ enum Unlooked {
     NoLink,
     /// The look was sent and not answered in the read timeout.
     NoAnswer,
+}
+
+/// Ask remote peers independently for their live partition 1 status over authenticated links.
+/// This sends only inspections and does not open a database or allocate a request namespace.
+/// Each peer has its own `within` reply timeout.
+#[must_use]
+pub fn fresh_peer_looks(
+    net: &crate::net::Net,
+    nodes: &[NodeId],
+    within: Duration,
+) -> BTreeMap<NodeId, Result<NodeStatus, String>> {
+    fresh_looks_with(nodes, within, |node| {
+        look_with(
+            PARTITION,
+            || within,
+            |msg| net.send(node, msg).map_err(|_| Unlooked::NoLink),
+        )
+    })
+}
+
+fn fresh_looks_with(
+    nodes: &[NodeId],
+    within: Duration,
+    mut look: impl FnMut(NodeId) -> Result<NodeStatus, Unlooked>,
+) -> BTreeMap<NodeId, Result<NodeStatus, String>> {
+    nodes
+        .iter()
+        .map(|&node| {
+            let looked = look(node).map_err(|error| match error {
+                Unlooked::NoLink => "no link to it is up".to_owned(),
+                Unlooked::NoAnswer => format!("it did not answer within {within:?}"),
+            });
+            (node, looked)
+        })
+        .collect()
+}
+
+fn look_with(
+    partition: PartitionId,
+    left: impl FnOnce() -> Duration,
+    send: impl FnOnce(Msg) -> Result<(), Unlooked>,
+) -> Result<NodeStatus, Unlooked> {
+    let (reply, answer) = mpsc::channel();
+    send(Msg::Inspect { partition, reply })?;
+    answer.recv_timeout(left()).map_err(|_| Unlooked::NoAnswer)
 }
 
 /// [`ReadyError::TimedOut`]'s text (A-R230 Q3, #59): it never says "unknown", which read as a

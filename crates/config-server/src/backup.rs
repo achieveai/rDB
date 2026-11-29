@@ -24,12 +24,12 @@
 //! 32-byte Ed25519 verifying key, a 32-byte AES-256 key. A strict length is the whole check;
 //! a lenient reader here would be a lenient reader of a secret.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use config_storage::snapshot::{SnapshotFileError, SnapshotHeader};
+use config_storage::snapshot::{SnapshotFileError, SnapshotHeader, SnapshotReader};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -49,14 +49,22 @@ const NONCE_LEN: usize = 12;
 ///
 /// The manifest is a rEtcd artifact read by rEtcd, but it is also the thing an operator opens
 /// in an editor during a recovery, so it carries `(term, index)` rather than OpenRaft's nested
-/// leader-id encoding. Nothing reads it back as a gate — the `.snap` header is authoritative
-/// for everything a restore actually applies.
+/// leader-id encoding. Verification checks its agreement with the snapshot header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestLogId {
     /// Term of the leader that proposed the entry.
     pub term: u64,
     /// Index of the entry.
     pub index: u64,
+}
+
+impl ManifestLogId {
+    fn last_applied(header: &SnapshotHeader) -> Option<Self> {
+        header.last_applied.map(|log| Self {
+            term: log.leader_id.term,
+            index: log.index,
+        })
+    }
 }
 
 /// The `<name>.manifest.json` document (ADR-0024 "Artifact triple").
@@ -235,9 +243,7 @@ pub struct VerifiedBackup {
     pub manifest: BackupManifest,
     /// The `.snap` as it is on disk.
     pub snapshot_file: PathBuf,
-    /// Whether the snapshot's own bytes were checked. `false` means the artifact is encrypted
-    /// and no key was supplied, so the signature and the manifest were verified but the
-    /// checksum was not.
+    /// Whether the snapshot's own bytes were checked. Always true on successful verification.
     pub checksum_checked: bool,
 }
 
@@ -356,10 +362,7 @@ pub fn finish_artifact(
         recovery_epoch: header.recovery_epoch.0,
         node_id: header.built_by,
         revision: header.cluster_revision,
-        last_applied: header.last_applied.map(|l| ManifestLogId {
-            term: l.leader_id.term,
-            index: l.index,
-        }),
+        last_applied: ManifestLogId::last_applied(header),
         membership: serde_json::to_value(&header.membership)
             .map_err(|e| BackupError::refused("malformed_manifest", e))?,
         counts: header.counts.clone(),
@@ -402,7 +405,8 @@ pub fn finish_artifact(
 /// 1. the triple is complete — exit 4 if not, before anything has been trusted;
 /// 2. the detached signature verifies against `trust_key` over the manifest's exact bytes;
 /// 3. the manifest parses, and its `format` is one this build reads;
-/// 4. the `.snap`'s SHA-256 equals the manifest's, after decryption for an encrypted artifact.
+/// 4. the `.snap`'s SHA-256 equals the manifest's, after decryption for an encrypted artifact;
+/// 5. the plaintext snapshot is readable and its identity, position and counts match the manifest.
 ///
 /// There is no implicit trust store: without a trust key there is no verification to perform,
 /// so its absence is a refusal rather than a weaker check (ADR-0024). An encrypted artifact
@@ -413,6 +417,14 @@ pub fn verify_backup(
     name: Option<&str>,
     keys: &KeyFiles<'_>,
 ) -> Result<VerifiedBackup, BackupError> {
+    verify_backup_payload(from_dir, name, keys).map(|(verified, _)| verified)
+}
+
+fn verify_backup_payload(
+    from_dir: &Path,
+    name: Option<&str>,
+    keys: &KeyFiles<'_>,
+) -> Result<(VerifiedBackup, Vec<u8>), BackupError> {
     let name = match name {
         Some(n) => validate_name(n)?.to_string(),
         None => sole_artifact_name(from_dir)?,
@@ -501,37 +513,45 @@ pub fn verify_backup(
             ),
         ));
     }
+    let invalid_snapshot =
+        |error: SnapshotFileError| BackupError::refused("snapshot_invalid", error);
+    let reader =
+        SnapshotReader::from_reader(&snap_path, plaintext.as_slice()).map_err(invalid_snapshot)?;
+    let header = reader.header();
+    if header.command_schema > config_core::COMMAND_ENVELOPE_VERSION {
+        return Err(invalid_snapshot(
+            SnapshotFileError::UnsupportedCommandSchema {
+                found: header.command_schema,
+                supported: config_core::COMMAND_ENVELOPE_VERSION,
+            },
+        ));
+    }
+    if header.format_version != manifest.format
+        || header.cluster_id.to_string() != manifest.cluster_id
+        || header.recovery_epoch.0 != manifest.recovery_epoch
+        || header.cluster_revision != manifest.revision
+        || ManifestLogId::last_applied(header) != manifest.last_applied
+        || header.counts != manifest.counts
+    {
+        return Err(BackupError::refused(
+            "snapshot_manifest_mismatch",
+            format!(
+                "{} snapshot format, source identity, position or counts disagree with its manifest",
+                show(&snap_path)
+            ),
+        ));
+    }
+    reader.verify_to_end().map_err(invalid_snapshot)?;
 
-    Ok(VerifiedBackup {
-        name,
-        manifest,
-        snapshot_file: snap_path,
-        checksum_checked,
-    })
-}
-
-/// Write a verified artifact's **plaintext** snapshot to `dest`, decrypting if needed.
-///
-/// Restore must feed a plaintext `.snap` to the storage layer. Kept here so the decryption
-/// code exists exactly once.
-pub fn materialize_plaintext(
-    verified: &VerifiedBackup,
-    keys: &KeyFiles<'_>,
-    dest: &Path,
-) -> Result<(), BackupError> {
-    let bytes = read_file("snapshot", &verified.snapshot_file)?;
-    let plaintext = if verified.manifest.encrypted {
-        let key = load_aes_key(keys.encryption_key.ok_or_else(|| {
-            BackupError::refused(
-                "decrypt_failed",
-                "this backup is encrypted; an encryption key is required to restore it",
-            )
-        })?)?;
-        decrypt(&key, &bytes, &verified.snapshot_file)?
-    } else {
-        bytes
-    };
-    write_file(dest, &plaintext)
+    Ok((
+        VerifiedBackup {
+            name,
+            manifest,
+            snapshot_file: snap_path,
+            checksum_checked,
+        },
+        plaintext,
+    ))
 }
 
 // -------------------------------------------------------------------------------------------
@@ -871,6 +891,39 @@ pub fn restore(
     req: &RestoreRequest<'_>,
     keys: &KeyFiles<'_>,
 ) -> Result<RestoreOutcome, BackupError> {
+    restore_inner(
+        req,
+        keys,
+        None::<fn(&BackupManifest, &crate::manifest::VerifiedManifest, &[u8]) -> _>,
+    )
+}
+
+/// Restore signed configuration into a new identity, with an operator tool validating an exact
+/// projection of the signed snapshot before writing the destination. In this mode the old
+/// configuration command deduplication table is omitted along with the selected KV records.
+pub fn restore_projected(
+    req: &RestoreRequest<'_>,
+    keys: &KeyFiles<'_>,
+    preflight: impl FnOnce(
+        &BackupManifest,
+        &crate::manifest::VerifiedManifest,
+        &[u8],
+    ) -> Result<BTreeSet<Vec<u8>>, BackupError>,
+) -> Result<RestoreOutcome, BackupError> {
+    restore_inner(req, keys, Some(preflight))
+}
+
+fn restore_inner(
+    req: &RestoreRequest<'_>,
+    keys: &KeyFiles<'_>,
+    preflight: Option<
+        impl FnOnce(
+            &BackupManifest,
+            &crate::manifest::VerifiedManifest,
+            &[u8],
+        ) -> Result<BTreeSet<Vec<u8>>, BackupError>,
+    >,
+) -> Result<RestoreOutcome, BackupError> {
     let cluster_id: config_core::ClusterId = req.cluster_id.parse().map_err(|e| {
         BackupError::refused(
             "invalid_argument",
@@ -891,7 +944,7 @@ pub fn restore(
         ));
     }
 
-    let verified = verify_backup(req.from, req.name, keys)?;
+    let (verified, plaintext) = verify_backup_payload(req.from, req.name, keys)?;
     let manifest = &verified.manifest;
     if manifest.cluster_id == cluster_id.to_string() {
         return Err(BackupError::refused(
@@ -952,34 +1005,9 @@ pub fn restore(
         ));
     }
 
-    // Only now is anything written. An encrypted artifact needs its plaintext somewhere first;
-    // it cannot go into the destination, which must still be empty when the store is created.
-    //
-    // A `NamedTempFile`, not `temp_dir().join(predictable_name)`: the staged file is a
-    // decrypted copy of the entire state machine. The old form was world-guessable, so another
-    // local user could pre-create or read it, and it survived any early return between staging
-    // and the explicit unlink. `NamedTempFile` opens with a random name and 0600 on Unix, and
-    // its `Drop` removes it on *every* exit path, panics included.
-    let staged = if manifest.encrypted {
-        let file = tempfile::Builder::new()
-            .prefix("retcd-restore-")
-            .suffix(".snap")
-            .tempfile()
-            .map_err(|e| {
-                BackupError::refused(
-                    "artifact_unwritable",
-                    format!("cannot create a staging file for the decrypted snapshot: {e}"),
-                )
-            })?;
-        materialize_plaintext(&verified, keys, file.path())?;
-        Some(file)
-    } else {
-        None
-    };
-    let snapshot = staged
-        .as_ref()
-        .map_or(verified.snapshot_file.as_path(), |f| f.path());
-
+    let omit = preflight
+        .map(|check| check(manifest, &bootstrap, &plaintext))
+        .transpose()?;
     let restored_from = config_core::RestoredFrom {
         cluster_id: manifest.cluster_id.parse().map_err(|e| {
             BackupError::refused(
@@ -990,16 +1018,19 @@ pub fn restore(
         recovery_epoch: manifest.recovery_epoch,
         revision: manifest.revision,
     };
-    let report =
-        config_storage::restore_into_fresh_store(req.data_dir, &identity, snapshot, &restored_from)
-            .map_err(|e| BackupError::Store {
-                what: "destination",
-                path: show(req.data_dir),
-                detail: e.to_string(),
-            })?;
-    // Explicit, so the lifetime of the decrypted copy is visible at the point it ends rather
-    // than inferred from where the binding happens to fall out of scope.
-    drop(staged);
+    let report = config_storage::snapshot::restore_verified_snapshot(
+        req.data_dir,
+        &identity,
+        &verified.snapshot_file,
+        &plaintext,
+        &restored_from,
+        omit.as_ref(),
+    )
+    .map_err(|e| BackupError::Store {
+        what: "destination",
+        path: show(req.data_dir),
+        detail: e.to_string(),
+    })?;
 
     Ok(RestoreOutcome {
         source_cluster_id: manifest.cluster_id.clone(),
@@ -1069,6 +1100,8 @@ mod tests {
             "checksum_mismatch",
             "decrypt_failed",
             "format_mismatch",
+            "snapshot_invalid",
+            "snapshot_manifest_mismatch",
             "cluster_id_reused",
             "epoch_not_advanced",
             "data_dir_not_empty",
@@ -1142,5 +1175,89 @@ mod tests {
         assert_eq!(snap, "b1.snap");
         assert_eq!(manifest, "b1.manifest.json");
         assert_eq!(sig, "b1.manifest.sig");
+    }
+
+    #[test]
+    fn verify_checks_the_signed_snapshot_before_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let signing = SigningKey::from_bytes(&[5; 32]);
+        let signing_key = dir.join("sign.key");
+        let trust_key = dir.join("trust.pub");
+        std::fs::write(&signing_key, signing.to_bytes()).unwrap();
+        std::fs::write(&trust_key, signing.verifying_key().to_bytes()).unwrap();
+        let keys = KeyFiles {
+            signing_key: Some(&signing_key),
+            trust_key: Some(&trust_key),
+            encryption_key: None,
+        };
+        let header = SnapshotHeader {
+            format_version: config_storage::FORMAT_VERSION,
+            command_schema: config_core::COMMAND_ENVELOPE_VERSION,
+            cluster_id: "1133557799aabbccddeeff0011223344".parse().unwrap(),
+            recovery_epoch: config_core::RecoveryEpoch(2),
+            built_by: 1,
+            snapshot_id: "generated".into(),
+            last_log_id: None,
+            last_applied: None,
+            membership: Default::default(),
+            cluster_revision: 8,
+            compact_revision: 0,
+            cfs: vec!["kv".into(), "events".into()],
+            counts: BTreeMap::from([("kv".into(), 1), ("events".into(), 1)]),
+            bytes: 4,
+            created_unix_ms: 1,
+            retired_nodes: Default::default(),
+            max_applied_command_schema: config_core::COMMAND_ENVELOPE_VERSION,
+        };
+        let plaintext = dir.join("staging.snap");
+        let mut writer = config_storage::SnapshotWriter::create(&plaintext, &header).unwrap();
+        writer.write_record(0, b"x", b"y").unwrap();
+        writer.write_record(1, b"z", b"v").unwrap();
+        drop(writer.finish().unwrap());
+        finish_artifact(&header, &plaintext, dir, "good", &keys, None).unwrap();
+        assert!(verify_backup(dir, Some("good"), &keys).is_ok());
+        let encryption_key = dir.join("encrypt.key");
+        std::fs::write(&encryption_key, [9; 32]).unwrap();
+        let encrypted_keys = KeyFiles {
+            encryption_key: Some(&encryption_key),
+            ..keys.clone()
+        };
+        finish_artifact(&header, &plaintext, dir, "encrypted", &encrypted_keys, None).unwrap();
+        assert!(verify_backup(dir, Some("encrypted"), &encrypted_keys).is_ok());
+        let error = verify_backup(dir, Some("encrypted"), &keys).unwrap_err();
+        assert_eq!(error.reason(), "checksum_unverified");
+
+        let mut wrong_manifest = header.clone();
+        wrong_manifest.cluster_revision += 1;
+        finish_artifact(
+            &wrong_manifest,
+            &plaintext,
+            dir,
+            "wrong-manifest",
+            &keys,
+            None,
+        )
+        .unwrap();
+        let error = verify_backup(dir, Some("wrong-manifest"), &keys).unwrap_err();
+        assert_eq!(error.reason(), "snapshot_manifest_mismatch");
+
+        let mut writer = config_storage::SnapshotWriter::create(&plaintext, &header).unwrap();
+        writer.write_record(0, b"x", b"y").unwrap();
+        writer.write_record(0, b"z", b"v").unwrap();
+        drop(writer.finish().unwrap());
+        finish_artifact(&header, &plaintext, dir, "wrong-counts", &keys, None).unwrap();
+        let error = verify_backup(dir, Some("wrong-counts"), &keys).unwrap_err();
+        assert_eq!(error.reason(), "snapshot_invalid");
+
+        std::fs::write(&plaintext, [1, 0, 0, 0, 0]).unwrap();
+        finish_artifact(&header, &plaintext, dir, "broken-payload", &keys, None).unwrap();
+        let error = verify_backup(dir, Some("broken-payload"), &keys).unwrap_err();
+        assert_eq!(error.reason(), "snapshot_invalid");
+
+        std::fs::write(&plaintext, u32::MAX.to_le_bytes()).unwrap();
+        finish_artifact(&header, &plaintext, dir, "truncated-frame", &keys, None).unwrap();
+        let error = verify_backup(dir, Some("truncated-frame"), &keys).unwrap_err();
+        assert_eq!(error.reason(), "snapshot_invalid");
     }
 }

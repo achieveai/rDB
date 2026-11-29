@@ -73,6 +73,45 @@ works as written. `--run DIR` picks another run.
 To plan copy moves from an inventory file (model only; it applies nothing), see
 [placement-plan.md](placement-plan.md).
 
+### Check each live replica's durable position
+
+For a running single-partition database, `admin replica-status` reads placement from rEtcd
+and asks each current regular copy for its own status over the authenticated data peer link.
+It prints the node and boot IDs, role, and applied and durable positions. The reads happen
+one at a time. The command requires an unchanged placement through the reads and checks that
+the replies match its pinned members, boots, configuration and generation. Allow up to two
+seconds per peer and two seconds per placement read, after the client connects.
+
+Without a minimum, the command prints `observed` when the current regular members all
+report. For a known position from the current generation, `--minimum` prints `verified`
+only when all three current regular copies report a durable sequence at least that high.
+A missing or incompatible member, a generation mismatch, or a position below the minimum
+exits 1. Both modes send reads only. `admin status` lists placement and peer links.
+`barrier` waits for aggregate durability and may request sync.
+
+Build the `rdb_dev` example from the matching rDB revision with
+`cargo build --locked -p rdb-api --example rdb_dev`. The standalone command does not open a
+database client or allocate a write request namespace. Use the intended deployment's
+control client endpoints, data peer addresses and TLS credentials.
+
+```bash
+"$RDB_DEV" admin replica-status --minimum "$GENERATION" "$SEQUENCE" \
+  --control "$CONTROL_CLIENT_ENDPOINTS" --control-tls "$CONTROL_CLIENT_TLS_DIR" \
+  --nodes "$DATA_PEERS" --cert-dir "$DATA_APP_TLS_DIR" --app "$OPERATOR_APP" \
+  --log-dir "$PRIVATE_LOG_DIR"
+```
+
+`DATA_PEERS` is a comma-separated list of `node-id=host:port` entries. Use the control client
+credential authorized to read `routes/0` and `partitions/1` and a data app certificate
+accepted by those peers. No server identity or private signing key is needed. For an `lr`
+run, `scripts/local-rdb.sh env` supplies `CONTROL`, `PEERS` and `RUN`. Use those for
+`--control`, `--nodes` and `--cert-dir "$RUN/certs"`, and omit `--control-tls` for a local
+plaintext control cluster. The plaintext check also reads formation metadata and, if
+present, lists `nodes/`.
+
+This checks the current data replica positions. Check placement across machines, Gateway
+admission and rEtcd voter health separately.
+
 ## 3. Your app
 
 Make a crate outside this repository, with the `Cargo.toml` from

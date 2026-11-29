@@ -1553,7 +1553,9 @@ fn encode_count(count: Count) -> Bytes {
     Bytes::from(out)
 }
 
-fn decode_count(body: &[u8]) -> Option<Count> {
+/// Decode an instance open counter from a read or a verified offline snapshot.
+#[must_use]
+pub fn decode_count(body: &[u8]) -> Option<Count> {
     match body {
         [COUNTER_LAYOUT, rest @ ..] if rest.len() == 16 => Some(Count {
             n: u64::from_le_bytes(rest[..8].try_into().ok()?),
