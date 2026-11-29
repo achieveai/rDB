@@ -5,12 +5,17 @@
 //!                                           [--hold 1-2,1-3] [--put-timeout-ms N]
 //!                                           [--dedup-cap N] [--dedup-retention-ms N]
 //!                                           [--history-keep-ms N]
+//!                                           [--history-reclaim-max-sst-bytes N]
 //!                                           [--control host:port[,host:port...]] [--requests F]
 //!                                           [--control-tls T]
 //!                                           [--abort-after-commit] [--pause-before-sync N=MS]
 //!                                           [--nodes N=E[,N=E...] --cert-dir D [--app NAME]]
 //!                                           [--partitions N]
 //! cargo run -p rdb-api --example rdb_dev -- --help
+//! cargo run -p rdb-api --example rdb_dev -- admin replica-status [--minimum G S]
+//!                                           --control E [--control-tls T]
+//!                                           --nodes N=E[,N=E...] --cert-dir D [--app NAME]
+//!                                           [--log-dir D]
 //! ```
 //!
 //! `--help` (or `-h`) prints this text to stdout and exits 0; arguments after it are not read.
@@ -63,6 +68,10 @@
 //! dead node is what an admin run replaces. `admin status` says the records and those lines.
 //! `node restart`, `link hold` and `link drop` act on a node this process runs, so under
 //! `--nodes` each answers `err <line>: <verb> refused under --nodes: ..` and the run exits 1.
+//!
+//! The standalone `admin replica-status` checks the live positions of regular replicas in a
+//! single-partition database without opening a `Db`. Add `--minimum G S` before the connection
+//! flags to verify that all three current regular copies reached sequence S in generation G.
 //!
 //! `--client-id N` is a slice 2 flag this build does not run yet: it is refused with
 //! `not built yet: --client-id N; nothing was started`, and the run exits 2.
@@ -552,6 +561,8 @@
 mod hostile_store;
 #[path = "../../rdb-value/examples/doc_scenario/json.rs"]
 mod json;
+#[path = "support/replica_status.rs"]
+mod replica_status;
 
 use std::io::{BufRead, Write as _};
 use std::path::PathBuf;
@@ -615,6 +626,7 @@ struct Args {
     /// `--history-keep-ms N`: how long each node keeps its History, shortened so a trim and a
     /// snapshot rebuild can be reached by hand (issue #61). Unset keeps the 30-minute default.
     history_keep: Option<Duration>,
+    history_reclaim_max_sst_bytes: Option<u64>,
     /// `--control E`: an external rEtcd's client endpoints. The run then starts no voters and
     /// never removes `--dir`, so a later run can reopen it.
     control: Option<Vec<String>>,
@@ -673,6 +685,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         dedup_cap: None,
         dedup_retention: None,
         history_keep: None,
+        history_reclaim_max_sst_bytes: None,
         control: None,
         control_tls: None,
         requests: None,
@@ -755,6 +768,18 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("--history-keep-ms takes a number, not {text:?}"))?;
                 parsed.history_keep = Some(Duration::from_millis(millis));
             }
+            "--history-reclaim-max-sst-bytes" => {
+                let text = value("--history-reclaim-max-sst-bytes")?;
+                let bytes = text.parse::<u64>().ok().filter(|bytes| *bytes > 0);
+                parsed.history_reclaim_max_sst_bytes = Some(bytes.ok_or_else(|| {
+                    format!(
+                        "--history-reclaim-max-sst-bytes takes a positive byte limit, not {text:?}"
+                    )
+                })?);
+                if !cfg!(unix) {
+                    return Err("background History reclaim is supported only on Unix".into());
+                }
+            }
             "--hold" => {
                 for pair in value("--hold")?.split(',') {
                     parsed.hold.push(parse_pair(pair)?);
@@ -815,6 +840,10 @@ fn app_only_check(args: &Args) -> Result<(), String> {
         ("--dedup-cap", args.dedup_cap.is_some()),
         ("--dedup-retention-ms", args.dedup_retention.is_some()),
         ("--history-keep-ms", args.history_keep.is_some()),
+        (
+            "--history-reclaim-max-sst-bytes",
+            args.history_reclaim_max_sst_bytes.is_some(),
+        ),
         ("--abort-after-commit", args.abort_after_commit),
         ("--pause-before-sync", !args.pause_before_sync.is_empty()),
     ];
@@ -989,7 +1018,19 @@ fn main() -> ExitCode {
             return admin_plan(rest);
         }
     }
-    let args = match parse(raw.into_iter()) {
+    let (replica_status, flags) = match raw.as_slice() {
+        [admin, command, rest @ ..] if admin == "admin" && command == "replica-status" => {
+            match replica_status::take_minimum(rest) {
+                Ok((minimum, flags)) => (Some(minimum), flags),
+                Err(message) => {
+                    eprintln!("rdb_dev: {message}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        _ => (None, raw.as_slice()),
+    };
+    let args = match parse(flags.iter().cloned()) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("rdb_dev: {message}");
@@ -1013,6 +1054,9 @@ fn main() -> ExitCode {
         }
     };
     eprintln!("log={}", args.log_dir.join("rdb_dev.jsonl").display());
+    if let Some(minimum) = replica_status {
+        return run_replica_status(&args, minimum);
+    }
     // The gate's port range keeps the voters' port-0 binds out of the host's busy dynamic pool.
     // `run` names the voters' stores under --dir itself; this keeps the harness's own scratch
     // folder there too, never %TEMP%. Only `main` sets it: it is this process's, not a row's.
@@ -1025,6 +1069,37 @@ fn main() -> ExitCode {
     let code = run(&args, Db::open);
     drop(guard);
     code
+}
+
+fn run_replica_status(args: &Args, minimum: Option<replica_status::Minimum>) -> ExitCode {
+    let result = (|| {
+        let endpoints = args
+            .control
+            .as_deref()
+            .filter(|_| !args.nodes.is_empty())
+            .ok_or("admin replica-status requires --control and --nodes")?;
+        let store = connect_control(endpoints, args.control_tls.as_deref())?;
+        if let Some(refusal) = admin::control_tls_refusal(
+            args.nodes.iter().map(|(&node, addr)| (node, addr.as_str())),
+            store.capabilities().transport_security,
+        ) {
+            return Err(refusal);
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("runtime: {error}"))?;
+        replica_status::check_control_policy(&rt, &store)?;
+        let links = connect_app(&rt, args)?;
+        let net = links.net().ok_or("no authenticated peer links")?;
+        replica_status::observe(&rt, &net, &store, minimum)
+    })();
+    let lines = result.unwrap_or_else(|error| vec![format!("err admin replica-status: {error}")]);
+    if answer_all(&lines) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 /// The run, with `open` in place of [`Db::open`] so a row can fail it.
@@ -1077,7 +1152,10 @@ where
         links,
         client: rdb_api::db::DEFAULT_CLIENT,
         boot: None,
-        storage: rdb_api::StorageOptions::default(),
+        storage: rdb_api::StorageOptions {
+            history_reclaim_max_sst_bytes: args.history_reclaim_max_sst_bytes,
+            ..rdb_api::StorageOptions::default()
+        },
         addresses: None,
     };
     // Before the voters start (PC-2): a refused option starts nothing.
@@ -8623,6 +8701,7 @@ mod tests {
             dedup_cap: None,
             dedup_retention: None,
             history_keep: None,
+            history_reclaim_max_sst_bytes: None,
             control: None,
             control_tls: None,
             requests: None,
@@ -8789,6 +8868,7 @@ mod tests {
             dedup_cap: Some(65_537),
             dedup_retention: None,
             history_keep: None,
+            history_reclaim_max_sst_bytes: None,
             control: None,
             control_tls: None,
             requests: None,
@@ -9635,6 +9715,7 @@ mod tests {
             dedup_cap: None,
             dedup_retention: None,
             history_keep: None,
+            history_reclaim_max_sst_bytes: None,
             control: None,
             control_tls: None,
             requests: None,

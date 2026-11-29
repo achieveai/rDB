@@ -100,6 +100,13 @@ pub struct StorageOptions {
     /// still running past it is a stuck disk, and the node gives up its grant so another can
     /// take over. `None` keeps [`DEFAULT_SYNC_STUCK_MILLIS`].
     pub sync_stuck_millis: Option<u64>,
+    /// Opt in to local background reclamation of expired History on Unix.
+    /// The limit bounds the estimated input of a job, including all current History SSTs
+    /// and a memtable allowance. `None` leaves physical reclamation to ordinary compaction.
+    pub history_reclaim_max_sst_bytes: Option<u64>,
+    /// Mark data SSTs for ordinary background compaction when 64 of 128 entries are
+    /// deletions. Intended for dedicated stores with large user values. Disabled by default.
+    pub dedicated_data_delete_compaction: bool,
 }
 
 /// The default block cache of one store, all column families together (A-R315): 64 MiB.
@@ -419,6 +426,8 @@ pub struct RocksEngine {
     /// The options this engine was opened with; the host reads
     /// [`StorageOptions::sync_stuck_millis`] from them.
     storage: StorageOptions,
+    #[cfg(unix)]
+    pub(crate) history_reclaim: super::history_reclaim::Reclaimer,
     /// A-R317: a sync [`Self::begin_sync`] began and [`Self::finish_sync`] has not finished.
     /// A synced write, or another sync, begun meanwhile would wait on that fsync inside
     /// RocksDB, on the caller's thread: each logs an error instead of passing silently.
@@ -853,8 +862,13 @@ impl RocksEngine {
             cf_write_buffer_bytes = storage.effective_cf_write_buffer_bytes(),
             max_total_wal_bytes = storage.max_total_wal_bytes(),
             block_cache_bytes = storage.effective_block_cache_bytes(),
+            history_reclaim_max_sst_bytes = storage.history_reclaim_max_sst_bytes,
+            dedicated_data_delete_compaction = storage.dedicated_data_delete_compaction,
             "storage_open"
         );
+        #[cfg(unix)]
+        let history_reclaim =
+            super::history_reclaim::Reclaimer::on_open(db.latest_sequence_number());
         Ok(Self {
             db: Arc::new(db),
             path,
@@ -865,6 +879,8 @@ impl RocksEngine {
             claim: Some(Arc::new(claim)),
             synced_seq: None,
             storage,
+            #[cfg(unix)]
+            history_reclaim,
             sync_in_flight: false,
             wal_flushes: Arc::default(),
             #[cfg(debug_assertions)]
@@ -913,6 +929,8 @@ impl RocksEngine {
             claim: None,
             synced_seq: None,
             storage: StorageOptions::default(),
+            #[cfg(unix)]
+            history_reclaim: Default::default(),
             sync_in_flight: false,
             wal_flushes: Arc::default(),
             #[cfg(debug_assertions)]
@@ -2410,6 +2428,10 @@ impl RocksEngine {
             );
             return Err(TrimRefused::WriteFailed);
         }
+        #[cfg(unix)]
+        if self.storage.history_reclaim_max_sst_bytes.is_some() {
+            self.history_reclaim.trim_wal_sequence = self.db.latest_sequence_number();
+        }
         for (level, mark) in marked {
             self.lineages.entry((partition, level)).or_default().floor = Some(mark);
         }
@@ -2888,7 +2910,13 @@ fn table_options(cache: &Cache) -> BlockBasedOptions {
 fn descriptors(storage: StorageOptions, cache: &Cache) -> Vec<ColumnFamilyDescriptor> {
     COLUMN_FAMILIES
         .iter()
-        .map(|name| ColumnFamilyDescriptor::new(*name, cf_options(storage, cache)))
+        .map(|name| {
+            let mut options = cf_options(storage, cache);
+            if *name == keys::CF_DATA && storage.dedicated_data_delete_compaction {
+                options.add_compact_on_deletion_collector_factory(128, 64, 0.0);
+            }
+            ColumnFamilyDescriptor::new(*name, options)
+        })
         // A-R315: named here because rust-rocksdb otherwise adds `default` with
         // `Options::default()`, and so a 32 MiB cache of its own. Its memtable stays RocksDB's.
         .chain(std::iter::once(ColumnFamilyDescriptor::new("default", {

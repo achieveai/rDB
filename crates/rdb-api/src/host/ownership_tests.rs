@@ -1845,3 +1845,117 @@ fn own83_19_an_overflow_on_one_host_ends_the_subscriber_on_every_host() {
         "and stays live"
     );
 }
+
+/// Enqueue while the token is live, then change the published authority before the
+/// host offers Submit to T1. Each refusal must leave the storage head unchanged.
+#[config_log::retcd_test]
+fn local_fenced_write_rechecks_the_queued_submit_and_noop_compile() {
+    use rdb_core::contracts::ids::OwnerEpoch;
+    use rdb_value::delta::Op;
+
+    fn enqueue(host: &mut Host, call: ClientCall, token: OwnerToken) -> Receiver<Answer> {
+        let (reply, answer) = mpsc::channel();
+        host.client_with_fence(
+            Client {
+                partition: P1,
+                call,
+                reply,
+            },
+            Some(token),
+        )
+        .unwrap();
+        answer
+    }
+    fn compile_change(request: u64, change: Change) -> ClientCall {
+        ClientCall::Compile {
+            identity: identity(request),
+            puts: vec![PutOp {
+                group: AFFINITY,
+                object: Bytes::from_static(b"absent"),
+                change,
+                expect: None,
+            }],
+            remaining_millis: 5000,
+        }
+    }
+    fn assert_refused(answer: Answer) {
+        assert!(
+            matches!(answer, Answer::Error { ref error, .. } if error.kind == ErrorKind::NotPrimary && error.no_mutation),
+            "{answer:?}"
+        );
+    }
+    let dir = config_testkit::fs::temp_dir();
+    let mut trio = Trio::new(dir.path(), Trio::fast);
+    trio.bootstrap();
+    trio.admits_for(100);
+    let hold = trio.clock.hold();
+    // The trio takes its mailbox after its last drain. Finish any resulting authority
+    // events before this test takes control of the published ownership view.
+    trio.nodes[0].0.drain();
+    let held = token(&trio);
+    let head = trio.head();
+    let other_epoch = OwnerToken {
+        owner_epoch: OwnerEpoch(held.owner_epoch.0 + 1),
+        ..held
+    };
+    let other_gen = OwnerToken {
+        generation: Generation(held.generation.0 + 1),
+        ..held
+    };
+    let host = &mut trio.nodes[0].0;
+    let live = host.authority_views[&P1];
+    let noop = || compile_change(100, Change::Clear);
+    assert!(matches!(
+        enqueue(host, noop(), held).try_recv().unwrap(),
+        Answer::Unchanged
+    ));
+    assert_refused(enqueue(host, noop(), other_epoch).try_recv().unwrap());
+    let change = || Change::Doc(Delta(vec![Op::Replace(Value::Bytes(vec![7]))]));
+    let now = host.clock.now();
+    for (n, (token, horizon)) in [
+        (other_epoch, live.valid_through_tick),
+        (other_gen, live.valid_through_tick),
+        (held, Tick(now.0 - 1)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Answer::Compiled(request) =
+            enqueue(host, compile_change(101 + n as u64, change()), held)
+                .try_recv()
+                .unwrap()
+        else {
+            panic!("live compile failed")
+        };
+        assert!(host.queue.is_empty(), "no authority update ahead of Submit");
+        let reply = enqueue(host, ClientCall::Resend { request }, held);
+        assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let changed = live_view(token, horizon);
+        // Publish the expired case as live at its last tick so the entry remains present.
+        host.owner_views
+            .publish(changed, host.clock, now.min(horizon), false);
+        assert!(
+            !host.owner_views.still_owner(P1, held),
+            "test setup: token {token}, horizon {horizon:?}"
+        );
+        host.drain();
+        assert_refused(
+            reply
+                .try_recv()
+                .expect("the admission step must refuse before replication"),
+        );
+        host.owner_views.publish(live, host.clock, now, false);
+    }
+    drop(hold);
+    assert_eq!(trio.head(), head);
+    let host = &mut trio.nodes[0].0;
+    let Answer::Compiled(request) = enqueue(host, compile_change(105, change()), held)
+        .try_recv()
+        .unwrap()
+    else {
+        panic!("live compile failed")
+    };
+    let answer = enqueue(host, ClientCall::Resend { request }, held);
+    assert!(matches!(trio.answer(&answer), Answer::Txn { .. }));
+    assert_eq!(trio.head(), head.map(|seq| seq + 1));
+}

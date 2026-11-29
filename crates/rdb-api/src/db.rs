@@ -313,6 +313,9 @@ pub struct DbConfig {
     ///   `None` is RocksDB's own, 64 MiB.
     /// - `storage.block_cache_bytes`: the block cache of each node's store, one cache that
     ///   every column family reads through (A-R315). `None` is 64 MiB per node.
+    /// - `storage.history_reclaim_max_sst_bytes`: opt-in, Unix-only background
+    ///   reclamation of logically trimmed History. See the embedding guide for
+    ///   disk headroom and the estimated input limit.
     pub storage: StorageOptions,
     /// Whether each write tells the owner which of this open's earlier writes the app already
     /// has its answer for (the client ack floor, M10 S2, rulings A-R252 and A-R267). `true` by
@@ -588,7 +591,9 @@ impl std::error::Error for PrefixDeleteError {
 pub struct PutError {
     /// Why.
     pub error: ApiError,
-    /// The request sent, when one was. A resend refused before sending, such as one past
+    /// The request sent, when one was. [`Db::write_local_fenced_in`] always withholds this
+    /// payload because a regular resend would discard its local ownership constraint.
+    /// A resend refused before sending, such as one past
     /// [`MAX_TXN_DEADLINE`], hands back the request it was given, unchanged: nothing was sent.
     pub request: Option<Box<TxnRequest>>,
 }
@@ -912,8 +917,8 @@ const BARRIER_ANSWER_MARGIN: Duration = Duration::from_secs(1);
 struct Route {
     /// The node calls go to, per partition: index `p - 1`, one entry at N=1.
     owners: Vec<std::sync::atomic::AtomicU32>,
-    /// What a `NOT_PRIMARY` answer, an owner that cannot be reached, or one that does not answer
-    /// in time re-reads `partitions/1` with. `None`: the owner is fixed.
+    /// The store and runtime used to refresh the owner after a routing refusal or a lost reply.
+    /// `None`: the owner is fixed.
     refresh: Option<(Arc<dyn ConfigStore>, Handle)>,
     /// When `refresh` last read each partition's record, by partition number. A read within
     /// [`OWNER_REREAD_GAP`] of it is not made: the call goes on with the owner that read named
@@ -1129,13 +1134,22 @@ const fn refusal_kind(answer: &Answer) -> Option<ErrorKind> {
     }
 }
 
-/// Whether a refusal of this kind makes the route re-read `partitions/1`. `NOT_PRIMARY` names
-/// another owner (A-R226 h2). `LEASE_EXPIRED` is an owner that lost its grant and may have been
-/// promoted away by a process that told nobody here: an owner cut from rEtcd says only that,
-/// for as long as the cut lasts, so a route that waits for `NOT_PRIMARY` never leaves it
-/// (A-R399, tester-final D2). The re-read is bounded by [`OWNER_REREAD_GAP`] either way.
-const fn rereads_owner(kind: ErrorKind) -> bool {
-    matches!(kind, ErrorKind::NotPrimary | ErrorKind::LeaseExpired)
+/// Whether a refusal suggests the owner changed. A former owner that has rejoined as a copy
+/// can still answer a client on its old route, rejecting a publication read as unavailable.
+/// Refresh for the next call, while keeping the original refusal for the caller (A-R226 h2,
+/// A-R399). An unavailable write error does not imply a route change. The refresh remains
+/// subject to [`OWNER_REREAD_GAP`], even when the owner has not published its view yet.
+const fn rereads_owner(answer: &Answer) -> bool {
+    matches!(
+        refusal_kind(answer),
+        Some(ErrorKind::NotPrimary | ErrorKind::LeaseExpired)
+    ) || matches!(
+        answer,
+        Answer::Read {
+            outcome: ReadServiceOutcome::Rejected(ErrorKind::Unavailable),
+            ..
+        }
+    )
 }
 
 /// The node `partitions/{partition}` names as owner and its instance.
@@ -2922,6 +2936,7 @@ impl Db {
                     &rt,
                     budgets,
                     boot,
+                    found.instance,
                     heals,
                     &config.local,
                     config.failover.is_some(),
@@ -3618,6 +3633,7 @@ impl Db {
         rt: &Handle,
         budgets: Budgets,
         boot: BootId,
+        instance: [u8; INSTANCE_LEN],
         heals: BTreeMap<NodeId, OwnerHeal>,
         local: &[NodeId],
         failover: bool,
@@ -3658,6 +3674,7 @@ impl Db {
             );
             ctxs.push(admin::HealCtx {
                 store: Arc::clone(store),
+                instance,
                 boot,
                 budgets,
                 clock: self.clock,
@@ -4356,7 +4373,7 @@ impl Db {
         };
         match answer.recv_timeout(deadline.map_or(wait, left)) {
             Ok(answer) => {
-                if refusal_kind(&answer).is_some_and(rereads_owner) {
+                if rereads_owner(&answer) {
                     refresh();
                 }
                 Some(answer)
@@ -4383,10 +4400,9 @@ impl Db {
         }
     }
 
-    /// After a `NOT_PRIMARY` or `LEASE_EXPIRED` answer, a send the owner could not take (A-R287
-    /// P1), or a call the owner did not answer in time (a silent owner, #80 S3), read the
-    /// owner `partition`'s record names now, so the next call, or the caller's retry that
-    /// `RefreshRoute` asks for, goes there (ruling A-R226 h2). Waits at most the read timeout.
+    /// Read the owner `partition`'s record names now for the next call (ruling A-R226 h2).
+    /// The caller requests this after a qualifying refusal, a send the owner could not take
+    /// (A-R287 P1), or an unanswered call (#80 S3). Waits at most the read timeout.
     fn refresh_owner(&self, partition: PartitionId) {
         self.refresh_owners(&[partition]);
     }
@@ -5050,6 +5066,76 @@ impl Db {
         self.finished(identity.request, answer)
     }
 
+    /// Apply one conditional change on the locally hosted owner under exactly `token`.
+    /// Compile and admission stay on the same node. A timeout after submit is ambiguous.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_in`]. A missing local owner or stale token refuses the write.
+    /// Resolve an ambiguous result at the application before issuing a fresh fenced write.
+    pub fn write_local_fenced_in(
+        &self,
+        group: AffinityId,
+        object: &[u8],
+        change: Change,
+        expect: Option<Expected>,
+        token: OwnerToken,
+    ) -> Result<Option<PutOk>, PutError> {
+        let identity = self.write_identity()?;
+        let partition = self.partition_for(group);
+        let sender = lock(&self.nodes)
+            .iter()
+            .find(|node| {
+                node.restarting.is_none() && node.owner_views.still_owner(partition, token)
+            })
+            .map(NodeHandle::sender);
+        let answer = (|| {
+            self.removed_write_refusal()?;
+            let dispatch = |partition, call, wait| {
+                let (reply, rx) = mpsc::channel();
+                let client = Client {
+                    partition,
+                    call,
+                    reply,
+                };
+                if sender
+                    .as_ref()
+                    .is_none_or(|tx| tx.send(Msg::FencedClient(client, token)).is_err())
+                {
+                    let mut error = ApiError::from_kernel(&RdbError::NotPrimary {
+                        partition,
+                        hint: None,
+                    });
+                    error.no_mutation = true;
+                    return Some(Answer::Error {
+                        error,
+                        request: None,
+                    });
+                }
+                rx.recv_timeout(wait).ok()
+            };
+            let puts = vec![PutOp {
+                group,
+                object: Bytes::copy_from_slice(object),
+                change,
+                expect,
+            }];
+            let Some(mut request) = self.compile_by(identity, puts, self.timeouts.put, dispatch)?
+            else {
+                return Ok(None);
+            };
+            self.attach_ack_floor(identity, &mut request);
+            self.send_by(ClientCall::Resend { request }, self.timeouts.put, dispatch)
+                .map(Some)
+        })();
+        // Record an ambiguous dispatch as a pin before concealing the unfenced resend payload.
+        self.finished(identity.request, answer)
+            .map_err(|mut refused| {
+                refused.request = None;
+                refused
+            })
+    }
+
     /// [`Self::write`] under the app's request id `request`, which this client may have used
     /// already, so an app can keep the id before it sends and ask [`Self::status`] after a
     /// crash (A-R194). A fresh compile, so a changed payload under a used id meets the dedup
@@ -5140,6 +5226,16 @@ impl Db {
         puts: Vec<PutOp>,
         deadline: Duration,
     ) -> Result<Option<TxnRequest>, PutError> {
+        self.compile_by(identity, puts, deadline, |p, c, w| self.call(p, c, w))
+    }
+
+    fn compile_by(
+        &self,
+        identity: RequestIdentity,
+        puts: Vec<PutOp>,
+        deadline: Duration,
+        dispatch: impl FnOnce(PartitionId, ClientCall, Duration) -> Option<Answer>,
+    ) -> Result<Option<TxnRequest>, PutError> {
         // A request over a limit is refused here, before it reaches the owner's thread: nothing
         // is compiled or sent, and its request id is used up (M9 S5).
         if let Some(error) = write_refusal(&puts, identity) {
@@ -5172,7 +5268,7 @@ impl Db {
         };
         // The compile waits the put timeout, never the deadline: a deadline of 0 must reach the
         // kernel, which refuses it, not time out here (S1 guard 4).
-        match self.call(partition, call, self.timeouts.put) {
+        match dispatch(partition, call, self.timeouts.put) {
             Some(Answer::Compiled(request)) => Ok(Some(request)),
             Some(Answer::Unchanged) => Ok(None),
             Some(Answer::Error { error, .. }) => refused(error),
@@ -5196,6 +5292,11 @@ impl Db {
         mut request: TxnRequest,
         wait: Duration,
     ) -> Result<PutOk, PutError> {
+        self.attach_ack_floor(identity, &mut request);
+        self.send(ClientCall::Resend { request }, wait)
+    }
+
+    fn attach_ack_floor(&self, identity: RequestIdentity, request: &mut TxnRequest) {
         // The ack floor rides the first send and every resend of it unchanged; it is not part
         // of the request's digest (A-R252). Only this `Db`'s own write ids in flight carry one.
         let carried = lock(&self.ack_floor).carried(identity.request.0, Instant::now());
@@ -5203,7 +5304,6 @@ impl Db {
             request.acked_below = Some(carried.acked_below);
             request.pinned = carried.pinned;
         }
-        self.send(ClientCall::Resend { request }, wait)
     }
 
     /// Send `request` again, unchanged: same identity, same payload.
@@ -5261,6 +5361,15 @@ impl Db {
 
     /// Send a write and wait `wait` for its answer.
     fn send(&self, call: ClientCall, wait: Duration) -> Result<PutOk, PutError> {
+        self.send_by(call, wait, |p, c, w| self.call(p, c, w))
+    }
+
+    fn send_by(
+        &self,
+        call: ClientCall,
+        wait: Duration,
+        dispatch: impl FnOnce(PartitionId, ClientCall, Duration) -> Option<Answer>,
+    ) -> Result<PutOk, PutError> {
         self.removed_write_refusal()?;
         let sent = match &call {
             ClientCall::Resend { request } => Some(request.clone()),
@@ -5274,7 +5383,7 @@ impl Db {
             ClientCall::Resend { request } => self.partition_for(request.affinity),
             _ => PARTITION,
         };
-        let answered = match self.call(partition, call, wait) {
+        let answered = match dispatch(partition, call, wait) {
             Some(Answer::Txn { result, request }) => Ok(PutOk {
                 request: identity,
                 partition: result.partition,
@@ -6356,6 +6465,103 @@ impl Db {
         restart::restart_due(stopped_since, faulted, now, || self.owns_no_partition())
     }
 
+    /// The initial heal found this node excluded by a new owner of the same database.
+    /// Read placement again before asking the caller to reopen as a follower on the same
+    /// storage with a fresh boot. A caller may use this during private startup only, after
+    /// verifying that every data member runs this implementation. Older owners can answer
+    /// Inspect without recording the old boot before the reply. It is safe to decline a
+    /// restart and keep the failed startup visible. Perform at most one orderly reopen.
+    #[must_use]
+    pub fn startup_rejoin_wanted(&self) -> bool {
+        let HealState::Failed(admin::HealError::StartupOwnerMoved {
+            partition,
+            owner,
+            revision,
+        }) = self.heal_state()
+        else {
+            return false;
+        };
+        let (Some(instance), Some(PromoteStore(store, rt, _))) =
+            (self.opened.instance, self.opened.control.clone())
+        else {
+            return false;
+        };
+        let local = {
+            let nodes = lock(&self.nodes);
+            let [node] = nodes.as_slice() else {
+                return false;
+            };
+            node.node
+        };
+        if partition != PARTITION
+            || self.partition_count() != 1
+            || self.removed()
+            || !self.links.net().is_some_and(|net| net.is_node(local))
+        {
+            return false;
+        }
+        // First confirm the owner has adopted this placement. Its second Inspect is sent
+        // only after that answer, so it cannot have been received before that placement
+        // landed. A compatible serving owner records this node's current boot before
+        // answering that second inspection.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let look = || {
+            let status = self
+                .look_by(partition, owner, self.timeouts.read, Some(deadline))
+                .ok()?;
+            let held = status.holds?;
+            (status.node == owner
+                && status.admits == Some(true)
+                && !held.is_restored()
+                && status.pinned.iter().all(|member| member.node != local))
+            .then_some((
+                status.boot,
+                held.generation,
+                held.owner_epoch,
+                status.config_version,
+            ))
+        };
+        let before = loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if let Some(answer) = look() {
+                break answer;
+            }
+            std::thread::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        };
+        let Some((boot, generation, owner_epoch, config_version)) =
+            look().filter(|after| *after == before)
+        else {
+            return false;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        restart::check_within(&rt, self.timeouts.read.min(left), async move {
+            let placement = store
+                .get(config_core::GetRequest {
+                    key: Bytes::from(ControlKey::Partition(partition).encode()),
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(placement.record.is_some_and(|found| {
+                found.mod_revision >= revision
+                    && admin::startup_handoff_owner(&found.value, instance, local) == Some(owner)
+                    && PartitionRecord::decode(&found.value).is_some_and(|record| {
+                        record.generation == generation
+                            && owner_epoch == Some(record.owner_epoch)
+                            && config_version == Some(record.config_version)
+                    })
+                    && PartitionRoot::decode(&found.value)
+                        .is_some_and(|root| root.owner_boot == boot)
+            }))
+        })
+    }
+
     /// [`Self::restart_wanted`]'s control read: whether no `partitions/` record names one of
     /// this `Db`'s nodes owner ([`restart::owns_none_within`]). A failed or late read is
     /// `false`, and a late one is aborted.
@@ -6975,17 +7181,9 @@ impl Db {
                 .map(|node| (*node, Err(error.detail.clone())))
                 .collect();
         }
-        nodes
-            .iter()
-            .map(|node| {
-                let looked = match self.look_within(PARTITION, *node, within) {
-                    Ok(status) => Ok(status),
-                    Err(Unlooked::NoLink) => Err("no link to it is up".to_owned()),
-                    Err(Unlooked::NoAnswer) => Err(format!("it did not answer within {within:?}")),
-                };
-                (*node, looked)
-            })
-            .collect()
+        fresh_looks_with(nodes, within, |node| {
+            self.look_within(PARTITION, node, within)
+        })
     }
 
     /// [`Self::look`] at `partition`'s state on `node`.
@@ -7010,25 +7208,20 @@ impl Db {
         within: Duration,
         deadline: Option<Instant>,
     ) -> Result<NodeStatus, Unlooked> {
-        let (reply, answer) = mpsc::channel();
-        let msg = Msg::Inspect { partition, reply };
         let left = || {
             deadline.map_or(within, |end| {
                 within.min(end.saturating_duration_since(Instant::now()))
             })
         };
-        match deadline {
+        let status = look_with(partition, left, |msg| match deadline {
             Some(_) => self
                 .send_to_within(node, msg, left())
                 .map_err(|why| match why {
                     Unsent::Restarting => Unlooked::NoAnswer,
                     Unsent::Stopped => Unlooked::NoLink,
-                })?,
-            None => self.send_to(node, msg).map_err(|_| Unlooked::NoLink)?,
-        }
-        let status = answer
-            .recv_timeout(left())
-            .map_err(|_| Unlooked::NoAnswer)?;
+                }),
+            None => self.send_to(node, msg).map_err(|_| Unlooked::NoLink),
+        })?;
         if partition == PARTITION && node == self.route.owner() {
             // review-s2 F-005: an owner in another process is not ended by a blocked recovery;
             // it re-plans a rejoin (A-R282) and `wait_ready` waits it out, so a refusal must not
@@ -9577,6 +9770,51 @@ enum Unlooked {
     NoLink,
     /// The look was sent and not answered in the read timeout.
     NoAnswer,
+}
+
+/// Ask remote peers independently for their live partition 1 status over authenticated links.
+/// This sends only inspections and does not open a database or allocate a request namespace.
+/// Each peer has its own `within` reply timeout.
+#[must_use]
+pub fn fresh_peer_looks(
+    net: &crate::net::Net,
+    nodes: &[NodeId],
+    within: Duration,
+) -> BTreeMap<NodeId, Result<NodeStatus, String>> {
+    fresh_looks_with(nodes, within, |node| {
+        look_with(
+            PARTITION,
+            || within,
+            |msg| net.send(node, msg).map_err(|_| Unlooked::NoLink),
+        )
+    })
+}
+
+fn fresh_looks_with(
+    nodes: &[NodeId],
+    within: Duration,
+    mut look: impl FnMut(NodeId) -> Result<NodeStatus, Unlooked>,
+) -> BTreeMap<NodeId, Result<NodeStatus, String>> {
+    nodes
+        .iter()
+        .map(|&node| {
+            let looked = look(node).map_err(|error| match error {
+                Unlooked::NoLink => "no link to it is up".to_owned(),
+                Unlooked::NoAnswer => format!("it did not answer within {within:?}"),
+            });
+            (node, looked)
+        })
+        .collect()
+}
+
+fn look_with(
+    partition: PartitionId,
+    left: impl FnOnce() -> Duration,
+    send: impl FnOnce(Msg) -> Result<(), Unlooked>,
+) -> Result<NodeStatus, Unlooked> {
+    let (reply, answer) = mpsc::channel();
+    send(Msg::Inspect { partition, reply })?;
+    answer.recv_timeout(left()).map_err(|_| Unlooked::NoAnswer)
 }
 
 /// [`ReadyError::TimedOut`]'s text (A-R230 Q3, #59): it never says "unknown", which read as a

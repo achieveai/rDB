@@ -675,16 +675,17 @@ impl SnapshotWriter {
 }
 
 /// Streaming reader: header first, then records, then the trailer check.
-pub struct SnapshotReader {
+pub struct SnapshotReader<R = std::io::BufReader<std::fs::File>> {
     path: PathBuf,
-    file: std::io::BufReader<std::fs::File>,
+    input: R,
     hasher: Sha256,
     header: SnapshotHeader,
     records_read: u64,
+    records_by_cf: Vec<u64>,
     payload_bytes: u64,
 }
 
-impl fmt::Debug for SnapshotReader {
+impl<R> fmt::Debug for SnapshotReader<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SnapshotReader")
             .field("path", &self.path)
@@ -703,28 +704,50 @@ impl SnapshotReader {
     /// had to read the whole body first could not offer that.
     pub fn open(path: &Path) -> Result<Self, SnapshotFileError> {
         let file = std::fs::File::open(path).map_err(|e| io_err(path, e))?;
-        let mut file = std::io::BufReader::new(file);
+        Self::from_reader(path, std::io::BufReader::new(file))
+    }
+}
+
+impl<R: Read> SnapshotReader<R> {
+    /// Decode the snapshot header from a plaintext stream already opened by the caller.
+    ///
+    /// `path` identifies the snapshot in diagnostics. It is never opened by this method.
+    pub fn from_reader(path: &Path, mut input: R) -> Result<Self, SnapshotFileError> {
         let mut hasher = Sha256::new();
-        let bytes = read_framed(path, &mut file, &mut hasher)?;
+        let bytes = read_framed(path, &mut input, &mut hasher)?;
         let header: SnapshotHeader =
             postcard::from_bytes(&bytes).map_err(|e| SnapshotFileError::Malformed {
                 file: show(path),
                 detail: format!("cannot decode header: {e}"),
             })?;
         if header.counts.len() != header.cfs.len()
-            || header.cfs.iter().any(|cf| !header.counts.contains_key(cf))
+            || header.counts.keys().any(|cf| !header.cfs.contains(cf))
         {
             return Err(SnapshotFileError::Malformed {
                 file: show(path),
                 detail: "header cfs and counts disagree".to_string(),
             });
         }
+        if header
+            .counts
+            .values()
+            .copied()
+            .try_fold(0_u64, u64::checked_add)
+            .is_none()
+        {
+            return Err(SnapshotFileError::Malformed {
+                file: show(path),
+                detail: "header record count exceeds u64".to_string(),
+            });
+        }
+        let records_by_cf = vec![0; header.cfs.len()];
         Ok(Self {
             path: path.to_path_buf(),
-            file,
+            input,
             hasher,
             header,
             records_read: 0,
+            records_by_cf,
             payload_bytes: 0,
         })
     }
@@ -734,14 +757,14 @@ impl SnapshotReader {
         &self.header
     }
 
-    /// The file this reader is reading.
+    /// The source path used in diagnostics.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     fn read_framed(&mut self) -> Result<Vec<u8>, SnapshotFileError> {
         let path = self.path.clone();
-        read_framed(&path, &mut self.file, &mut self.hasher)
+        read_framed(&path, &mut self.input, &mut self.hasher)
     }
 
     /// Decode the next record, or `None` once `header.total_records()` have been read.
@@ -767,11 +790,12 @@ impl SnapshotReader {
             });
         }
         self.records_read += 1;
+        self.records_by_cf[usize::from(record.cf)] += 1;
         self.payload_bytes += (record.key.len() + record.value.len()) as u64;
         Ok(Some(record))
     }
 
-    /// Consume the trailer and verify the digest, the record count and the payload size.
+    /// Consume the trailer and verify the digest, record counts and payload size.
     ///
     /// Must be called after the last [`SnapshotReader::next_record`]; a caller that installs
     /// records without reaching this has installed unverified bytes, which is why install
@@ -786,6 +810,17 @@ impl SnapshotReader {
                 found: self.records_read,
             });
         }
+        for (name, found) in self.header.cfs.iter().zip(&self.records_by_cf) {
+            let expected = self.header.counts[name];
+            if *found != expected {
+                return Err(SnapshotFileError::CountMismatch {
+                    file: show(&self.path),
+                    what: format!("records in column family {name}"),
+                    expected,
+                    found: *found,
+                });
+            }
+        }
         if self.payload_bytes != self.header.bytes {
             return Err(SnapshotFileError::CountMismatch {
                 file: show(&self.path),
@@ -797,7 +832,7 @@ impl SnapshotReader {
         // The trailer is the only part of the file that is *not* folded into the digest.
         let computed: [u8; 32] = self.hasher.clone().finalize().into();
         let mut stored = [0u8; 32];
-        self.file
+        self.input
             .read_exact(&mut stored)
             .map_err(|e| SnapshotFileError::Malformed {
                 file: show(&self.path),
@@ -811,7 +846,7 @@ impl SnapshotReader {
             });
         }
         let mut extra = [0u8; 1];
-        match self.file.read(&mut extra) {
+        match self.input.read(&mut extra) {
             Ok(0) => Ok(()),
             Ok(_) => Err(SnapshotFileError::Malformed {
                 file: show(&self.path),
@@ -825,22 +860,33 @@ impl SnapshotReader {
 /// Read one `[u32 LE len][payload]` frame, folding every byte into `hasher`.
 fn read_framed(
     path: &Path,
-    file: &mut std::io::BufReader<std::fs::File>,
+    input: &mut impl Read,
     hasher: &mut Sha256,
 ) -> Result<Vec<u8>, SnapshotFileError> {
-    let mut read_exact = |len: usize, hasher: &mut Sha256| -> Result<Vec<u8>, SnapshotFileError> {
-        let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf)
-            .map_err(|e| SnapshotFileError::Malformed {
-                file: show(path),
-                detail: format!("expected {len} more bytes: {e}"),
-            })?;
-        hasher.update(&buf);
-        Ok(buf)
+    let malformed = |detail: String| SnapshotFileError::Malformed {
+        file: show(path),
+        detail,
     };
-    let len_bytes = read_exact(4, hasher)?;
-    let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
-    read_exact(len as usize, hasher)
+    let mut length = [0; 4];
+    input
+        .read_exact(&mut length)
+        .map_err(|e| malformed(format!("cannot read frame length: {e}")))?;
+    let declared = u32::from_le_bytes(length);
+    // Grow with input actually read instead of allocating a corrupted frame's declared size.
+    let mut payload = Vec::new();
+    input
+        .take(u64::from(declared))
+        .read_to_end(&mut payload)
+        .map_err(|e| malformed(format!("cannot read frame: {e}")))?;
+    if payload.len() != declared as usize {
+        return Err(malformed(format!(
+            "frame declares {declared} bytes, found {}",
+            payload.len()
+        )));
+    }
+    hasher.update(length);
+    hasher.update(&payload);
+    Ok(payload)
 }
 
 /// Lowercase hex of a 32-byte digest.
@@ -1188,6 +1234,50 @@ pub fn restore_into_fresh_store(
     snapshot: &Path,
     restored_from: &config_core::RestoredFrom,
 ) -> Result<RestoreReport, SnapshotFileError> {
+    let reader = SnapshotReader::open(snapshot)?;
+    restore_snapshot(
+        data_dir,
+        new_identity,
+        snapshot,
+        reader,
+        restored_from,
+        None,
+    )
+}
+
+/// Restore exact in-memory snapshot bytes already verified by the signed backup reader.
+/// When a selection is supplied, omit those KV keys and the prior command deduplication table.
+///
+/// # Errors
+///
+/// Refuses non-empty destination directories, malformed snapshots and storage failures.
+pub fn restore_verified_snapshot(
+    data_dir: &Path,
+    new_identity: &config_core::ClusterIdentity,
+    snapshot: &Path,
+    verified_bytes: &[u8],
+    restored_from: &config_core::RestoredFrom,
+    omit: Option<&BTreeSet<Vec<u8>>>,
+) -> Result<RestoreReport, SnapshotFileError> {
+    let reader = SnapshotReader::from_reader(snapshot, verified_bytes)?;
+    restore_snapshot(
+        data_dir,
+        new_identity,
+        snapshot,
+        reader,
+        restored_from,
+        omit,
+    )
+}
+
+fn restore_snapshot<R: Read>(
+    data_dir: &Path,
+    new_identity: &config_core::ClusterIdentity,
+    snapshot: &Path,
+    mut reader: SnapshotReader<R>,
+    restored_from: &config_core::RestoredFrom,
+    omit: Option<&BTreeSet<Vec<u8>>>,
+) -> Result<RestoreReport, SnapshotFileError> {
     if !dir_is_absent_or_empty(data_dir)? {
         return Err(SnapshotFileError::Io {
             file: show(data_dir),
@@ -1199,7 +1289,6 @@ pub fn restore_into_fresh_store(
 
     // The header is validated before the destination is created, so a refusal leaves no
     // directory behind for an operator to clean up before retrying (M5-82, M5-85).
-    let mut reader = SnapshotReader::open(snapshot)?;
     let header = reader.header().clone();
     if header.format_version != crate::FORMAT_VERSION {
         return Err(SnapshotFileError::UnsupportedFormat {
@@ -1300,7 +1389,10 @@ pub fn restore_into_fresh_store(
                         record.cf
                     ),
                 })?;
-        if RESTORED_CFS.contains(&name.as_str()) {
+        let selected = omit.is_none_or(|omit| {
+            name != crate::CF_DEDUP && (name != crate::CF_KV || !omit.contains(&record.key))
+        });
+        if RESTORED_CFS.contains(&name.as_str()) && selected {
             let handle =
                 db.cf_handle(name)
                     .ok_or_else(|| SnapshotFileError::UnknownColumnFamily {

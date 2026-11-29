@@ -765,11 +765,28 @@ pub enum Msg {
     },
     /// A client call.
     Client(Client),
+    /// A write pinned to this process and owner token. Never crosses the peer wire.
+    FencedClient(Client, OwnerToken),
     /// Report this node's state for a partition.
     Inspect {
         /// The partition.
         partition: PartitionId,
         /// Where the answer goes.
+        reply: Sender<NodeStatus>,
+    },
+    /// An ordinary status request from the currently authenticated data-node link. The
+    /// transport supplies its local connection id and when it received the request.
+    /// This local-only message has the same response as `Inspect`.
+    InspectPeer {
+        /// The partition.
+        partition: PartitionId,
+        /// The peer the connection's certificate named.
+        peer: NodeId,
+        /// The connection that received the request.
+        connection: u64,
+        /// Receipt on this host, before any transport or mailbox hold.
+        received: Instant,
+        /// Where the regular status answer goes.
         reply: Sender<NodeStatus>,
     },
     /// #202: answer this node's state for `partition` and whether it is re-planning it at a
@@ -3096,6 +3113,7 @@ struct Site {
 /// One event waiting to be offered.
 #[derive(Debug)]
 struct Queued {
+    fence: Option<OwnerToken>,
     event: Event,
     /// Scheduled from a kernel effect: a named consumer's decline is a fault.
     routed: bool,
@@ -3445,7 +3463,7 @@ struct Host {
     /// Calls under an identity that already has a waiter in `pending`, in arrival order: each
     /// is sent once the one before it is answered (F-002). At most
     /// [`MAX_QUEUED_PER_IDENTITY`] per identity.
-    queued: BTreeMap<RequestIdentity, VecDeque<Client>>,
+    queued: BTreeMap<RequestIdentity, VecDeque<(Client, Option<OwnerToken>)>>,
     /// Status queries sent and not yet stepped, by their event. Never in `pending`, so never
     /// behind a write (F-014): P1 answers one in the step that takes it.
     statuses: BTreeMap<EventId, (RequestIdentity, Sender<Answer>)>,
@@ -3458,6 +3476,9 @@ struct Host {
     /// started on. An `admin rebuild` out of a quarantine with no commit here plans from it.
     fences: BTreeMap<PartitionId, FencingProof>,
     committed: BTreeMap<PartitionId, Box<RecoveryResult>>,
+    /// When this single-partition host last committed or landed a placement. An Inspect
+    /// retained before it may answer status but cannot record a left-out boot for it.
+    startup_placement_at: Option<Instant>,
     landed: BTreeSet<(PartitionId, Generation)>,
     /// D7: per lineage, the one post-commit sync a peer asked of a generation this node has
     /// not landed. Answered right after the landing's inherit, so the proof is of a generation
@@ -3865,6 +3886,7 @@ impl Host {
             plans: BTreeMap::new(),
             fences: BTreeMap::new(),
             committed: BTreeMap::new(),
+            startup_placement_at: None,
             landed: BTreeSet::new(),
             deferred_syncs: BTreeMap::new(),
             barriers: BTreeMap::new(),
@@ -4778,8 +4800,21 @@ impl Host {
                 Ok(())
             }
             Msg::Client(client) => self.client(client),
+            Msg::FencedClient(client, token) => self.client_with_fence(client, Some(token)),
             Msg::Inspect { partition, reply } => {
                 let _ = reply.send(self.status(partition));
+                Ok(())
+            }
+            Msg::InspectPeer {
+                partition,
+                peer,
+                connection,
+                received,
+                reply,
+            } => {
+                let status = self.status(partition);
+                self.observe_startup_peer(partition, peer, connection, received, &status);
+                let _ = reply.send(status);
                 Ok(())
             }
             Msg::BootReplan { partition, reply } => {
@@ -4903,7 +4938,7 @@ impl Host {
 
     fn answer_faulted(&self, msg: Msg, fault: &Fault) {
         match msg {
-            Msg::Client(client) => {
+            Msg::Client(client) | Msg::FencedClient(client, _) => {
                 // A status query is about an earlier write, which may have applied before the
                 // fault: its refusal must not say nothing was applied, or the step sends that
                 // write again as a new one (#136). A resend keeps the refusal: `Db::put` sends
@@ -4921,7 +4956,10 @@ impl Host {
                     request: None,
                 });
             }
-            Msg::Inspect { partition, reply } => {
+            Msg::Inspect { partition, reply }
+            | Msg::InspectPeer {
+                partition, reply, ..
+            } => {
                 let _ = reply.send(self.status(partition));
             }
             // Review r3/r4 (thread 4654331877): the seam's own reply carries the fault, so the
@@ -4975,7 +5013,7 @@ impl Host {
             });
         }
         for (identity, queue) in std::mem::take(&mut self.queued) {
-            for client in queue {
+            for (client, _) in queue {
                 tracing::info!(
                     node = self.node.0,
                     request = identity.request.0,
@@ -7180,6 +7218,7 @@ impl Host {
         let id = EventId(self.next_event);
         self.next_event += 1;
         Queued {
+            fence: None,
             event: Event {
                 id,
                 at: self.clock.now(),
@@ -7206,6 +7245,7 @@ impl Host {
     /// Offer one event, as the sim's `Runner::run` does.
     fn process(&mut self, queued: Queued) -> Result<(), Fault> {
         let Queued {
+            fence,
             event,
             routed,
             addressed,
@@ -7262,7 +7302,7 @@ impl Host {
         self.answering = self.statuses.remove(&event.id);
         for module in offers {
             let started = Instant::now();
-            let stepped = match self.offer(module, &event) {
+            let stepped = match self.offer(module, &event, fence) {
                 Ok(effects) => {
                     tracing::trace!(node = self.node.0, module = ?module, event = event_name(&event.kind), effects = effects.len(), "step");
                     self.deliver(&effects)
@@ -7337,7 +7377,12 @@ impl Host {
     }
 
     /// Step `module` with the adopted triple, and T1 and P1 with the step view.
-    fn offer(&mut self, module: ModuleName, event: &Event) -> Result<Vec<Effect>, StepError> {
+    fn offer(
+        &mut self,
+        module: ModuleName,
+        event: &Event,
+        fence: Option<OwnerToken>,
+    ) -> Result<Vec<Effect>, StepError> {
         #[cfg(test)]
         std::thread::sleep(self.step_pause);
         let partition = event.partition;
@@ -7356,6 +7401,31 @@ impl Host {
             return Err(StepError::Host(Fault::from(format!(
                 "{module:?} not stepped: the host clock reads tick 0"
             ))));
+        }
+        if let (
+            ModuleName::Transaction,
+            EventKind::Client(ClientEvent::Submit(request)),
+            Some(token),
+        ) = (module, &event.kind, fence)
+        {
+            if let Some(error) = self.local_fence_refusal(partition, token, now) {
+                let identity = request.identity;
+                // An expired waiter may already have released a different send of this identity.
+                let Entry::Occupied(waiter) = self.pending.entry(identity) else {
+                    return Ok(Vec::new());
+                };
+                if waiter.get().event != event.id {
+                    return Ok(Vec::new());
+                }
+                let pending = waiter.remove();
+                self.note_refusal(partition, identity, error.kind);
+                let _ = pending.reply.send(Answer::Error {
+                    error,
+                    request: None,
+                });
+                self.release_queued(identity).map_err(StepError::Host)?;
+                return Ok(Vec::new());
+            }
         }
         self.stepped_at = now;
         let empty = EmptyView;
@@ -7968,6 +8038,7 @@ impl Host {
             );
         }
         self.note_left_out(partition, result);
+        self.note_startup_placement(partition, result);
         self.committed.insert(partition, Box::new(result.clone()));
         // Issue #61 rev 5b: a copy pinned as a regular member again is back in the re-plan's
         // inventory, so no offer hold stands for it.
@@ -9375,16 +9446,82 @@ impl Host {
     /// node up now waits for its next restart, which the runbook says to do after the owner
     /// is up.
     fn restore_left_out(&mut self, partition: PartitionId) {
+        self.record_left_out_boots(partition, None);
+    }
+
+    fn note_startup_placement(&mut self, partition: PartitionId, result: &RecoveryResult) {
+        if self.partition_count == 1
+            && partition == crate::admin::PARTITION
+            && self.committed.get(&partition).is_none_or(|before| {
+                before.new_generation != result.new_generation
+                    || before.committed.revision != result.committed.revision
+            })
+        {
+            self.startup_placement_at = Some(Instant::now());
+        }
+    }
+
+    /// Record just the current authenticated boot of an eligible, excluded peer. This
+    /// advances the existing periodic observation before replying to the peer's status
+    /// request. Re-admission still requires the normal fresh boot and recovery.
+    fn observe_startup_peer(
+        &mut self,
+        partition: PartitionId,
+        peer: NodeId,
+        connection: u64,
+        received: Instant,
+        status: &NodeStatus,
+    ) {
+        if self.partition_count != 1
+            || partition != crate::admin::PARTITION
+            || self.startup_placement_at.is_none_or(|at| received <= at)
+            || status.admits != Some(true)
+            || !self.is_pinned_primary(partition)
+            || status.pinned.iter().any(|member| member.node == peer)
+            || !crate::admin::placed(&self.nodes, partition, BOOT)
+                .iter()
+                .any(|seat| seat.node == peer)
+            || self.rejoins.contains_key(&partition)
+            || self.rebuild_asks.contains_key(&partition)
+            || self.rebuild_asks.values().any(|ask| ask.node == peer)
+            || self
+                .moves
+                .get(&partition)
+                .is_some_and(|mv| mv.abandoned.is_none())
+        {
+            return;
+        }
+        let Some(boot) = self
+            .links
+            .net()
+            .and_then(|net| net.live_peer_boot(peer, connection))
+        else {
+            return;
+        };
+        self.record_left_out_boots(partition, Some((peer, boot)));
+    }
+
+    fn record_left_out_boots(
+        &mut self,
+        partition: PartitionId,
+        observed: Option<(NodeId, BootId)>,
+    ) {
+        let links = &self.links;
+        let live_boot = |node| match observed {
+            Some((peer, boot)) => (peer == node).then_some(boot),
+            None => links.boot_of(node),
+        };
         for left in self.left_out.get_mut(&partition).into_iter().flatten() {
             if left.boot != crate::admin::UNLINKED_BOOT {
                 continue;
             }
-            if let Some(live) = self.links.boot_of(left.node) {
+            if let Some(live) = live_boot(left.node) {
                 tracing::info!(
                     node = self.node.0,
                     partition = partition.0,
                     left_out = left.node.0,
                     boot = live.0,
+                    startup_inspection = observed.is_some(),
                     "left_out_boot_recorded"
                 );
                 left.boot = live;
@@ -9412,7 +9549,7 @@ impl Host {
             if taken {
                 continue;
             }
-            let Some(live) = self.links.boot_of(seat.node) else {
+            let Some(live) = live_boot(seat.node) else {
                 continue;
             };
             tracing::info!(
@@ -9421,6 +9558,7 @@ impl Host {
                 left_out = seat.node.0,
                 copy = seat.copy.0,
                 boot = live.0,
+                startup_inspection = observed.is_some(),
                 "left_out_restored"
             );
             left_out.push(Member {
@@ -9484,6 +9622,9 @@ impl Host {
                 left_out = left.node.0,
                 copy = left.copy.0,
                 boot = left.boot.0,
+                generation = committed.new_generation.0,
+                owner_boot = self.boot.0,
+                placement_revision = committed.committed.revision.0,
                 action = %format!("restart node {} to bring it back", left.node.0),
                 "copy_left_out_until_restart"
             );
@@ -13229,6 +13370,7 @@ impl Host {
         }
         self.answer_deferred_syncs(partition, result.new_generation);
         self.acquire_after_link(&result, site);
+        self.note_startup_placement(partition, &result);
         self.committed.insert(partition, result.clone());
         self.committed_correlation
             .insert(partition, (site.correlation, owner_live_readd));
@@ -14331,6 +14473,46 @@ impl Host {
                 },
             )
             .map_err(|refused| format!("engine:{}", refused.reason()))?;
+        if self
+            .engine
+            .storage_options()
+            .history_reclaim_max_sst_bytes
+            .is_some()
+        {
+            // Publication views read User data at a recorded application position.
+            // Refresh only the same position of the same current or still-sealed
+            // lineage. Logical trim changes no User data, and the position proves
+            // no newer application state has reached that lineage. A previous
+            // view behind a live lineage's applied position retains its old pin.
+            for (&handle, view) in &mut self.bound {
+                let held = view.generation();
+                if rdb_core::publication::kernel::is_publication_snapshot(handle, partition)
+                    && (held == generation || self.engine.sealed_by(partition, held).is_some())
+                    && view.at().0 == self.engine.buffered_applied(partition, held).0
+                    && view.fault().is_none()
+                {
+                    *view = self
+                        .engine
+                        .snapshot(partition, held, handle)
+                        .map_err(|fault| format!("trimmed_published_view:{fault:?}"))?;
+                }
+            }
+            // These are the host's private step views, cached by applied sequence.
+            // Trimming changes History without advancing that sequence. Recreate
+            // only views still at their exact applied position so the cache does
+            // not indefinitely pin the pre-trim RocksDB versions. Transfer and
+            // other externally held snapshots remain untouched.
+            for (&partition, ((generation, applied), view)) in &mut self.views {
+                if self.engine.buffered_applied(partition, *generation) == *applied
+                    && view.fault().is_none()
+                {
+                    *view = self
+                        .engine
+                        .snapshot(partition, *generation, STEP_VIEW)
+                        .map_err(|fault| format!("trimmed_step_view:{fault:?}"))?;
+                }
+            }
+        }
         for kept in [
             self.dormant_ladders.get_mut(&partition),
             self.inventory_ladders.get_mut(&partition),
@@ -17017,7 +17199,43 @@ impl Host {
 
     // ------------------------------------------------------------------ clients
 
+    fn local_fence_refusal(
+        &self,
+        partition: PartitionId,
+        token: OwnerToken,
+        now: Tick,
+    ) -> Option<ApiError> {
+        let current = self
+            .transaction
+            .kernel(self.node, partition)
+            .map(|kernel| kernel.lineage());
+        let adopted = self.adopted(partition);
+        if adopted.generation == token.generation
+            && adopted.owner_epoch == token.owner_epoch
+            && current == Some(token.lineage(partition))
+            && self.owner_views.owns_at(partition, token, now)
+        {
+            return None;
+        }
+        tracing::info!(target: WRITE_LOG_TARGET, node = self.node.0, partition = partition.0,
+            %token, ?current, "local_write_fence_refused");
+        let mut error = ApiError::from_kernel(&RdbError::NotPrimary {
+            partition,
+            hint: None,
+        });
+        error.no_mutation = true;
+        Some(error)
+    }
+
     fn client(&mut self, client: Client) -> Result<(), Fault> {
+        self.client_with_fence(client, None)
+    }
+
+    fn client_with_fence(
+        &mut self,
+        client: Client,
+        fence: Option<OwnerToken>,
+    ) -> Result<(), Fault> {
         // One waiter per identity (F-002): a call under an identity whose earlier call still
         // waits is sent once that one is answered, never in its place. A compile waits on
         // nothing, so it never queues. Nor does a status query (F-014): P1 answers it in the
@@ -17070,7 +17288,7 @@ impl Host {
                 let _ = client.reply.send(answer);
                 return Ok(());
             }
-            queue.push_back(client);
+            queue.push_back((client, fence));
             tracing::info!(
                 node = self.node.0,
                 request = identity.request.0,
@@ -17143,6 +17361,15 @@ impl Host {
                         error,
                         request: None,
                     },
+                };
+                let answer = match fence
+                    .and_then(|token| self.local_fence_refusal(partition, token, self.clock.now()))
+                {
+                    Some(refused) => Answer::Error {
+                        error: refused,
+                        request: None,
+                    },
+                    None => answer,
                 };
                 // One per write, debug (#158). A refusal is also counted, so info carries its
                 // key's first refusal and one summary per window, not one line per attempt.
@@ -17348,7 +17575,8 @@ impl Host {
             partition,
             correlation: CorrelationId(identity.request.0),
         };
-        let queued = self.queued(site, kind, false, None);
+        let mut queued = self.queued(site, kind, false, None);
+        queued.fence = fence;
         let event = queued.event.id;
         let since = queued.event.at;
         match pending {
@@ -18421,7 +18649,7 @@ impl Host {
             if left == 0 {
                 self.queued.remove(&identity);
             }
-            let Some(next) = next else {
+            let Some((next, fence)) = next else {
                 return Ok(());
             };
             tracing::info!(
@@ -18430,7 +18658,7 @@ impl Host {
                 left,
                 "client_call_dequeued"
             );
-            self.client(next)?;
+            self.client_with_fence(next, fence)?;
         }
     }
 
@@ -19784,7 +20012,8 @@ const fn msg_name(msg: &Msg) -> &'static str {
         Msg::Answered { .. } => "answered",
         Msg::Landed { .. } => "landed",
         Msg::Client(_) => "client",
-        Msg::Inspect { .. } => "inspect",
+        Msg::FencedClient(..) => "fenced_client",
+        Msg::Inspect { .. } | Msg::InspectPeer { .. } => "inspect",
         Msg::BootReplan { .. } => "boot_replan",
         Msg::PossibleLossOf { .. } => "possible_loss_of",
         Msg::PeerBooted { .. } => "peer_booted",

@@ -1001,6 +1001,7 @@ pub(crate) struct CallGate {
     puts: Mutex<Option<Vec<u8>>>,
     put_reply: Mutex<Option<Vec<u8>>>,
     delete: Mutex<Option<Vec<u8>>>,
+    delete_reply: Mutex<Option<Vec<u8>>>,
     /// The prefix of [`Self::arm_list_after`], and how many such lists still pass first.
     list: Mutex<Option<(Vec<u8>, u32)>>,
     parked: std::sync::atomic::AtomicU32,
@@ -1015,6 +1016,7 @@ impl CallGate {
             puts: Mutex::new(None),
             put_reply: Mutex::new(None),
             delete: Mutex::new(None),
+            delete_reply: Mutex::new(None),
             list: Mutex::new(None),
             parked: std::sync::atomic::AtomicU32::new(0),
             gate: Semaphore::new(0),
@@ -1046,6 +1048,11 @@ impl CallGate {
     /// Hold the next delete under `prefix` before it reaches the store.
     pub(crate) fn arm_delete(&self, prefix: &str) {
         *self.delete.lock().expect("gate") = Some(prefix.as_bytes().to_vec());
+    }
+
+    /// Apply the next delete under `prefix`, then hold its reply.
+    pub(crate) fn arm_delete_reply(&self, prefix: &str) {
+        *self.delete_reply.lock().expect("gate") = Some(prefix.as_bytes().to_vec());
     }
 
     /// Let `pass` lists under `prefix` through, then hold the next one before it reaches the
@@ -1185,7 +1192,13 @@ impl ConfigStore for CallGate {
             let key = request.key.clone();
             self.park("delete", &key).await;
         }
-        self.inner.delete(request).await
+        if !Self::take(&self.delete_reply, &request.key) {
+            return self.inner.delete(request).await;
+        }
+        let key = request.key.clone();
+        let applied = self.inner.delete(request).await;
+        self.park("delete_reply", &key).await;
+        applied
     }
 
     fn capabilities(&self) -> Capabilities {

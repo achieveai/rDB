@@ -677,6 +677,23 @@ impl Net {
             .and_then(|route| route.conn.as_ref().map(|conn| conn.id))
     }
 
+    pub(crate) fn is_node(&self, node: NodeId) -> bool {
+        self.shared.label == Label::Node(node)
+    }
+
+    /// The boot of a declared member on this exact, currently active data-node connection.
+    pub(crate) fn live_peer_boot(&self, node: NodeId, connection: u64) -> Option<BootId> {
+        let members = lock(&self.shared.members);
+        if !members.contains(&node) {
+            return None;
+        }
+        let routes = lock(&self.shared.routes);
+        let route = routes.get(&node)?;
+        (route.conn.as_ref()?.id == connection)
+            .then_some(route.boot)
+            .flatten()
+    }
+
     /// How each node's link stands.
     #[must_use]
     pub fn states(&self) -> BTreeMap<NodeId, LinkState> {
@@ -898,6 +915,7 @@ impl Net {
                 correlation,
                 reply: WireReply::Status(Box::new(status)),
             },
+            None,
         );
         (handled, rx)
     }
@@ -1208,7 +1226,7 @@ fn new_conn(shared: &Shared, peer: Label, tx: UnboundedSender<Envelope>) -> Opti
 /// Read `inbound` until it ends, handling each frame in order. A hold keeps frames back here
 /// too, so a held link is held both ways.
 async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envelope>) -> String {
-    let mut held: VecDeque<Frame> = VecDeque::new();
+    let mut held: VecDeque<(Frame, Option<Instant>)> = VecDeque::new();
     let mut tick = tokio::time::interval(faults::POLL);
     let mut probe = tokio::time::interval(PROBE_PERIOD);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1223,6 +1241,9 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                         Err(error) => return error.to_string(),
                     },
                 };
+                let peer_inspection = (matches!(conn.peer, Label::Node(_))
+                    && matches!(frame, Frame::Msg(WireMsg::Inspect { .. })))
+                    .then(Instant::now);
                 // Mute: a stopped process reads nothing, the clock exchange included.
                 if shared.faults.muted() {
                     continue;
@@ -1235,15 +1256,15 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                     // a round is never widened by it and its echo is a true clock sample.
                     match frame {
                         frame @ (Frame::ClockProbe { .. } | Frame::ClockEcho { .. }) => {
-                            if let Err(reason) = handle(&shared, &conn, frame) {
+                            if let Err(reason) = handle(&shared, &conn, frame, None) {
                                 return reason;
                             }
                         }
-                        frame => held.push_back(frame),
+                        frame => held.push_back((frame, peer_inspection)),
                     }
                     continue;
                 }
-                if let Err(reason) = handle(&shared, &conn, frame) {
+                if let Err(reason) = handle(&shared, &conn, frame, peer_inspection) {
                     return reason;
                 }
             }
@@ -1266,8 +1287,8 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                     continue;
                 }
                 let released = held.len();
-                while let Some(frame) = held.pop_front() {
-                    if let Err(reason) = handle(&shared, &conn, frame) {
+                while let Some((frame, peer_inspection)) = held.pop_front() {
+                    if let Err(reason) = handle(&shared, &conn, frame, peer_inspection) {
                         return reason;
                     }
                 }
@@ -1302,10 +1323,15 @@ fn echoed(conn: &Conn, id: u64) -> bool {
 }
 
 /// Handle one received frame. An error ends the link.
-fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, frame: Frame) -> Result<(), String> {
+fn handle(
+    shared: &Arc<Shared>,
+    conn: &Arc<Conn>,
+    frame: Frame,
+    peer_inspection: Option<Instant>,
+) -> Result<(), String> {
     match frame {
         Frame::Msg(msg) => {
-            receive(shared, conn, msg);
+            receive(shared, conn, msg, peer_inspection);
             Ok(())
         }
         Frame::Reply { correlation, reply } => {
@@ -1511,7 +1537,7 @@ fn unscoped_verb(call: &wire::WireCall) -> Option<(&'static str, &'static str)> 
 }
 
 /// Deliver a received message to the local node it names.
-fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg) {
+fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg, peer_inspection: Option<Instant>) {
     if let Some(reason) = sender_refused(&conn.peer, &msg, &shared.admin_apps) {
         tracing::warn!(peer = %conn.peer, msg = msg.name(), to = msg.to().0, %reason,
             "net_msg_sender_refused");
@@ -1645,16 +1671,20 @@ fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg) {
             reply,
         } => {
             let (tx, rx) = mpsc::channel();
-            if links
-                .post_local(
-                    to,
-                    Msg::Inspect {
-                        partition,
-                        reply: tx,
-                    },
-                )
-                .is_err()
-            {
+            let inspection = match (&conn.peer, peer_inspection) {
+                (Label::Node(peer), Some(received)) => Msg::InspectPeer {
+                    partition,
+                    peer: *peer,
+                    connection: conn.id,
+                    received,
+                    reply: tx,
+                },
+                _ => Msg::Inspect {
+                    partition,
+                    reply: tx,
+                },
+            };
+            if links.post_local(to, inspection).is_err() {
                 conn.out(Frame::Reply {
                     correlation: reply,
                     reply: WireReply::Dropped,

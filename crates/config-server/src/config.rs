@@ -1239,7 +1239,8 @@ fn read_token_key(path: &Path) -> Result<[u8; 32], ConfigFileError> {
     Ok(out)
 }
 
-pub(crate) fn parse_gossip_key(hex: &str) -> Result<[u8; 32], ConfigFileError> {
+/// Decode the 32-byte AES key accepted by gossip configuration and rotation.
+pub fn parse_gossip_key(hex: &str) -> Result<[u8; 32], ConfigFileError> {
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ConfigFileError::Invalid(
             "gossip.secret_key_hex must be 64 hex characters (an AES-256 key)".into(),

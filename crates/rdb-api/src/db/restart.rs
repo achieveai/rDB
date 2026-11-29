@@ -1,6 +1,7 @@
 //! #81 V10: when a node process should restart, the rule [`super::Db::restart_wanted`] polls
 //! and `rdb_node` exits 75 on.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -111,9 +112,19 @@ pub(crate) fn owns_none_within(
     nodes: Vec<NodeId>,
     within: Duration,
 ) -> bool {
+    check_within(rt, within, async move {
+        owns_no_partition(&*store, &nodes).await
+    })
+}
+
+pub(crate) fn check_within(
+    rt: &tokio::runtime::Handle,
+    within: Duration,
+    check: impl Future<Output = Result<bool, String>> + Send + 'static,
+) -> bool {
     let (done, answer) = std::sync::mpsc::channel();
     let read = rt.spawn(async move {
-        let _ = done.send(owns_no_partition(&*store, &nodes).await);
+        let _ = done.send(check.await);
     });
     match answer.recv_timeout(within) {
         Ok(Ok(none)) => none,

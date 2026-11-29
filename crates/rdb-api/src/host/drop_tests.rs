@@ -9470,6 +9470,101 @@ fn issue107_r2_a_failed_send_sits_out_a_hold_and_a_healthy_copy_starts() {
     assert_eq!(planned[0]["partition"], 1, "{planned:?}");
 }
 
+/// The successor has adopted a degraded placement, but has yet to record the excluded
+/// member's current boot. Test the owner mailbox before the periodic scan can run.
+#[config_log::retcd_test]
+fn startup_inspect_records_only_the_live_boot_for_the_current_excluded_seat() {
+    let dir = config_testkit::fs::temp_dir();
+    let (mut trio, _) = due_return(dir.path(), |_| {});
+    trio.ready();
+    let boot = trio.nodes[2].0.boot;
+    let host = &mut trio.nodes[0].0;
+    let peer = NodeId(3);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let net = crate::net::Net::unsocketed(
+        host.node,
+        host.boot,
+        &[NodeId(2), peer],
+        rt.handle().clone(),
+    );
+    let links = Links::new();
+    links.attach(Arc::clone(&net));
+    host.links = links;
+    let (first, _first_out) = net.link_up_unsocketed(peer, boot);
+
+    host.left_out.remove(&P1);
+    let placement_at = host
+        .startup_placement_at
+        .expect("the current placement was installed");
+    let before_placement = placement_at - Duration::from_nanos(1);
+    let after_placement = placement_at + Duration::from_nanos(1);
+    let inspect = |host: &mut Host, connection, received| {
+        let (reply, receiver) = mpsc::channel();
+        host.handle(Msg::InspectPeer {
+            partition: P1,
+            peer,
+            connection,
+            received,
+            reply,
+        });
+        assert_eq!(receiver.try_recv().expect("status").admits, Some(true));
+    };
+
+    let (reply, receiver) = mpsc::channel();
+    host.handle(Msg::Inspect {
+        partition: P1,
+        reply,
+    });
+    assert_eq!(
+        receiver.try_recv().expect("observer status").admits,
+        Some(true)
+    );
+    assert!(
+        !host.left_out.contains_key(&P1),
+        "ordinary observer is read-only"
+    );
+
+    inspect(host, first, before_placement);
+    assert!(!host.left_out.contains_key(&P1), "old placement receipt");
+
+    let (current, _current_out) = net.link_up_unsocketed(peer, boot);
+    inspect(host, first, after_placement);
+    assert!(!host.left_out.contains_key(&P1), "superseded connection");
+
+    let declared = Arc::clone(&host.nodes);
+    host.nodes = Arc::from([NodeId(1), NodeId(2), NodeId(4)]);
+    inspect(host, current, after_placement);
+    assert!(!host.left_out.contains_key(&P1), "outside original seats");
+
+    host.nodes = declared;
+    inspect(host, current, after_placement);
+    let recorded = &host.left_out[&P1];
+    assert_eq!(recorded.len(), 1);
+    assert_eq!((recorded[0].node, recorded[0].boot), (peer, boot));
+    let config = &host.committed[&P1].committed.pinned_config;
+    assert_eq!(config.members.len(), 2);
+    assert!(
+        host.readd_candidate(P1, config).is_none(),
+        "the same boot cannot re-add"
+    );
+    assert!(
+        !host.rejoins.contains_key(&P1),
+        "Inspect requests no placement change"
+    );
+
+    // A scan that already recorded this boot leaves the same value in either order.
+    host.restore_left_out(P1);
+    inspect(host, current, after_placement);
+    assert_eq!(host.left_out[&P1][0].boot, boot);
+
+    host.left_out.remove(&P1);
+    net.set_members(&BTreeSet::from([NodeId(1), NodeId(2)]), 1);
+    inspect(host, current, after_placement);
+    assert!(!host.left_out.contains_key(&P1), "removed member");
+}
+
 /// Blocker 2, a remote same-boot reconnect (#107 slice 2a review, round 2): node 1 reaches
 /// node 3 over the process links, with no local mailbox for node 3 (`Links::knows` is false),
 /// so both `Links::connection` and `Net::connection` answer the route's connection id. The

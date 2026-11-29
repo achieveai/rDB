@@ -222,6 +222,15 @@ impl OwnerViews {
         })
     }
 
+    /// Whether the published view admits this token at the transaction step's clock sample.
+    pub(crate) fn owns_at(&self, partition: PartitionId, token: OwnerToken, now: Tick) -> bool {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        state
+            .views
+            .get(&partition)
+            .is_some_and(|view| owns_at(view, now, token))
+    }
+
     /// Whether this node's view of `partition` admits `token` now.
     pub(crate) fn still_owner(&self, partition: PartitionId, token: OwnerToken) -> bool {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);

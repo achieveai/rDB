@@ -1553,7 +1553,9 @@ fn encode_count(count: Count) -> Bytes {
     Bytes::from(out)
 }
 
-fn decode_count(body: &[u8]) -> Option<Count> {
+/// Decode an instance open counter from a read or a verified offline snapshot.
+#[must_use]
+pub fn decode_count(body: &[u8]) -> Option<Count> {
     match body {
         [COUNTER_LAYOUT, rest @ ..] if rest.len() == 16 => Some(Count {
             n: u64::from_le_bytes(rest[..8].try_into().ok()?),
@@ -2189,6 +2191,16 @@ pub enum HealError {
     /// `partitions/1` is not a layout-3 record.
     #[error("partitions/1: {0}")]
     Record(String),
+    /// Startup lost ownership of the partition and was excluded from its serving placement.
+    #[error("partition {} changed to owner node {} at control revision {revision} during startup; this node is no longer pinned", .partition.0, .owner.0)]
+    StartupOwnerMoved {
+        /// The partition that changed owner.
+        partition: PartitionId,
+        /// The newly recorded owner.
+        owner: NodeId,
+        /// The control revision that named the owner and left this node out.
+        revision: u64,
+    },
     /// The store refused.
     #[error("control store: {0}")]
     Control(String),
@@ -2223,6 +2235,8 @@ pub enum HealError {
 /// What a reopen's heal runs with: it runs as a task, after `Db::open` has returned.
 pub(crate) struct HealCtx {
     pub(crate) store: Arc<dyn ConfigStore>,
+    /// The immutable database identity checked at open against this node's store.
+    pub(crate) instance: [u8; INSTANCE_LEN],
     /// The boot this open started every node at.
     pub(crate) boot: BootId,
     pub(crate) budgets: Budgets,
@@ -2427,6 +2441,7 @@ async fn heal_from(ctx: HealCtx, proved: Option<HealProof>) -> Result<(Healed, G
         read_revision,
         cleared,
         now: ctx.clock.now(),
+        startup: proved.is_none(),
     };
     // Every record is judged before any plan goes out, so a heal that fails here has sent
     // nothing and `heal_retrying`'s premise holds (issue #79, design 7.1).
@@ -2500,6 +2515,7 @@ struct HealRead {
     read_revision: u64,
     cleared: GrantCleared,
     now: Tick,
+    startup: bool,
 }
 
 /// One partition of a heal: its record judged, and its plan and fence built, nothing sent.
@@ -2523,9 +2539,22 @@ fn plan_heal(
             found.mod_revision
         )));
     };
+    let pinned = pinned_of(partition, &found.value)?;
+    if read.startup
+        && ctx.partition_count == 1
+        && ctx.bootstrap.is_empty()
+        && partition == PARTITION
+        && startup_handoff_owner(&found.value, ctx.instance, ctx.owner_node).is_some()
+    {
+        return Err(HealError::StartupOwnerMoved {
+            partition,
+            owner: record.owner,
+            revision: found.mod_revision,
+        });
+    }
     // T6: the plan pins the members read before the boots were awaited; a record that changed
     // them since is not the one the plan describes.
-    if pinned_of(partition, &found.value)?.is_some_and(|now| now != was) {
+    if pinned.is_some_and(|now| now != was) {
         return Err(HealError::Record(format!(
             "the members partitions/{name} pins changed at revision {} while this open waited for their nodes: open again",
             found.mod_revision
@@ -2639,6 +2668,39 @@ fn plan_heal(
             RecoveryEvent::FenceProven(Box::new(fence)),
         ],
     ))
+}
+
+/// The serving owner in the bound single-partition database, when `previous` was left out.
+pub(crate) fn startup_handoff_owner(
+    body: &[u8],
+    instance: [u8; INSTANCE_LEN],
+    previous: NodeId,
+) -> Option<NodeId> {
+    let record = PartitionRecord::decode(body)?;
+    let root = PartitionRoot::decode(body)?;
+    let members = RecordMember::decode_all(body)?;
+    let primary = members
+        .iter()
+        .filter(|member| member.role == ReplicaRole::Primary)
+        .map(|member| member.node);
+    (record.partition == PARTITION
+        && root.instance == instance
+        && root.owner_boot != BootId(0)
+        && record.owner != previous
+        && record.lifecycle == PartitionLifecycle::Serving
+        && primary.eq([record.owner])
+        && members.iter().all(|member| member.node != previous)
+        && PartitionConfig::new(
+            record.partition,
+            record.config_version,
+            members
+                .into_iter()
+                .map(|member| member.at(root.owner_boot))
+                .collect(),
+        )
+        .validate()
+        .is_ok())
+    .then_some(record.owner)
 }
 
 /// Every node `pinned` names once, in first-seen order. A node that is a `Shadow` in one
@@ -6229,6 +6291,7 @@ mod tests {
     ) -> (Result<Healed, HealError>, Vec<Msg>) {
         let (owner, mailbox) = std::sync::mpsc::channel();
         let ctx = HealCtx {
+            instance: [7; INSTANCE_LEN],
             os_boot: crate::os_boot::OsBoot::Unknown,
             links_since: Default::default(),
             live_readd: false,
@@ -7049,6 +7112,7 @@ mod tests {
             let store: Arc<dyn ConfigStore> = Arc::new(config_testkit::MemStore::new());
             let (owner, mailbox) = std::sync::mpsc::channel();
             let ctx = HealCtx {
+                instance: [7; INSTANCE_LEN],
                 os_boot: crate::os_boot::OsBoot::Unknown,
                 links_since: Default::default(),
                 live_readd: false,
@@ -8479,6 +8543,7 @@ mod tests {
         rooted(&*store, &rt, BootId(5));
         let (owner, mailbox) = std::sync::mpsc::channel();
         let ctx = HealCtx {
+            instance: [7; INSTANCE_LEN],
             os_boot: crate::os_boot::OsBoot::Unknown,
             links_since: Default::default(),
             live_readd: false,
@@ -8912,6 +8977,7 @@ mod tests {
     ) -> (Result<Healed, HealError>, Vec<Msg>) {
         let (owner, mailbox) = std::sync::mpsc::channel();
         let ctx = HealCtx {
+            instance: [7; INSTANCE_LEN],
             os_boot: crate::os_boot::OsBoot::Unknown,
             links_since: Default::default(),
             live_readd: false,
@@ -9355,6 +9421,7 @@ mod tests {
         });
         let count = u32::try_from(partitions.len()).expect("count");
         let ctx = HealCtx {
+            instance: [7; INSTANCE_LEN],
             os_boot: crate::os_boot::OsBoot::Unknown,
             links_since: Default::default(),
             live_readd: false,
@@ -9644,6 +9711,7 @@ mod tests {
         rooted(&*store, &rt, BootId(5));
         let (owner, mailbox) = std::sync::mpsc::channel();
         let ctx = HealCtx {
+            instance: [7; INSTANCE_LEN],
             os_boot: crate::os_boot::OsBoot::Unknown,
             links_since: Default::default(),
             live_readd: false,
@@ -9743,6 +9811,7 @@ mod tests {
         let (owner, mailbox) = std::sync::mpsc::channel();
         drop(mailbox);
         let ctx = HealCtx {
+            instance: [7; INSTANCE_LEN],
             os_boot: crate::os_boot::OsBoot::Unknown,
             links_since: Default::default(),
             live_readd: false,
@@ -10648,6 +10717,7 @@ mod tests {
         let (owner, _mailbox) = std::sync::mpsc::channel();
         let within = Duration::from_secs(10);
         let ctx = HealCtx {
+            instance: [7; INSTANCE_LEN],
             os_boot: crate::os_boot::OsBoot::Unknown,
             links_since: Default::default(),
             live_readd: false,
@@ -10824,6 +10894,7 @@ mod tests {
         }
         let (owner, mailbox) = std::sync::mpsc::channel();
         let ctx = HealCtx {
+            instance: [7; INSTANCE_LEN],
             failover: false,
             os_boot,
             links_since: Default::default(),
@@ -11348,6 +11419,7 @@ mod tests {
     fn r5_ctx(store: Arc<dyn ConfigStore>) -> HealCtx {
         let (owner, _) = std::sync::mpsc::channel();
         HealCtx {
+            instance: [7; INSTANCE_LEN],
             failover: false,
             os_boot: OsBoot::Same,
             links_since: Default::default(),
@@ -11366,6 +11438,108 @@ mod tests {
             partitions: vec![PARTITION],
             bootstrap: Vec::new(),
         }
+    }
+
+    /// A predecessor's startup heal races a completed takeover. Surface the new owner and
+    /// refuse to send any of the predecessor's plan or fence messages.
+    #[config_log::retcd_test]
+    fn startup_heal_identifies_a_new_owner_when_old_pins_change() {
+        let rt = runtime();
+        let store: Arc<dyn ConfigStore> = Arc::new(config_testkit::MemStore::new());
+        rooted(&*store, &rt, BootId(5));
+        old_grant(&*store, &rt, GrantId(4));
+        let before = partition_now(&*store, &rt);
+        let gate = crate::test_store::CallGate::new(Arc::clone(&store));
+        gate.arm_delete(&ControlKey::Grant(OWNER).encode());
+        let (owner, mailbox) = std::sync::mpsc::channel();
+        let ctx = HealCtx {
+            owner,
+            member_boot: all_known(),
+            ..r5_ctx(gate.clone())
+        };
+        let (healed, changed) = rt.block_on(async {
+            tokio::join!(heal_retrying(ctx), async {
+                tokio::time::timeout(Duration::from_millis(500), async {
+                    while gate.parked() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the heal read old pins before its grant clear");
+                let old_record = PartitionRecord::decode(&before.value).expect("record");
+                let record = PartitionRecord {
+                    owner: NodeId(3),
+                    generation: Generation(old_record.generation.0 + 1),
+                    owner_epoch: OwnerEpoch(old_record.owner_epoch.0 + 1),
+                    config_version: ConfigVersion(old_record.config_version.0 + 1),
+                    ..old_record
+                };
+                let root = PartitionRoot::decode(&before.value).expect("root");
+                let mut pins = r5_members(&[3, 2]);
+                pins[0].role = ReplicaRole::Primary;
+                let wrote = store
+                    .put(PutRequest {
+                        key: before.key,
+                        value: record.encode_with_members(&root, &pins, None, None),
+                        expected_mod_revision: Some(before.mod_revision),
+                        dedup: None,
+                    })
+                    .await
+                    .expect("committing new pins");
+                assert_eq!(wrote.outcome, MutationOutcome::Applied);
+                gate.release();
+                wrote.revision
+            })
+        });
+        let error = match healed {
+            Err(error) => error,
+            Ok(_) => panic!("the former owner cannot heal"),
+        };
+        let sent: Vec<_> = mailbox.try_iter().collect();
+        assert!(sent.is_empty(), "the former owner sent {sent:?}");
+        assert_eq!(
+            error,
+            HealError::StartupOwnerMoved {
+                partition: PARTITION,
+                owner: NodeId(3),
+                revision: changed,
+            },
+        );
+    }
+
+    #[test]
+    fn startup_handoff_requires_the_bound_serving_placement_to_exclude_the_former_owner() {
+        let rt = runtime();
+        let store = config_testkit::MemStore::new();
+        rooted(&store, &rt, BootId(5));
+        let found = partition_now(&store, &rt);
+        let mut record = PartitionRecord::decode(&found.value).expect("record");
+        let mut root = PartitionRoot::decode(&found.value).expect("root");
+        let instance = root.instance;
+        record.owner = NodeId(3);
+        let mut pins = r5_members(&[3, 2]);
+        pins[0].role = ReplicaRole::Primary;
+        let owner = |record: &PartitionRecord, root: &PartitionRoot, pins: &[RecordMember]| {
+            startup_handoff_owner(
+                &record.encode_with_members(root, pins, None, None),
+                instance,
+                OWNER,
+            )
+        };
+        assert_eq!(owner(&record, &root, &pins), Some(NodeId(3)));
+        root.instance[0] ^= 1;
+        assert_eq!(owner(&record, &root, &pins), None);
+        root.instance = instance;
+        record.lifecycle = PartitionLifecycle::Fencing;
+        assert_eq!(owner(&record, &root, &pins), None);
+        record.lifecycle = PartitionLifecycle::Serving;
+        let retained = RecordMember {
+            copy: CopyId(2),
+            node: OWNER,
+            role: ReplicaRole::Shadow,
+        };
+        pins.push(retained);
+        assert_eq!(owner(&record, &root, &pins), None);
     }
 
     /// A store holding node 3's frozen grant.
@@ -11989,6 +12163,7 @@ mod tests {
         rooted(&*store, rt, BootId(5));
         let (owner, mailbox) = std::sync::mpsc::channel();
         let ctx = HealCtx {
+            instance: [7; INSTANCE_LEN],
             failover: false,
             os_boot: OsBoot::Same,
             links_since: Default::default(),

@@ -37,6 +37,9 @@ rcgen = { workspace = true }
 rustls-pemfile = "2"
 
 [dev-dependencies]
+config-server = { path = "../config-server" }
+config-storage = { workspace = true }
+clap = { workspace = true }
 # `rdb_dev` starts three in-process rEtcd voters on RocksDB.
 config-testkit = { workspace = true }
 # `rdb_dev --control` talks to an external rEtcd over gRPC (M10 S1-1).

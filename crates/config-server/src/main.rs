@@ -21,12 +21,9 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
-mod backup;
 mod cli;
-mod config;
 mod health;
 mod logging;
-mod manifest;
 mod policy;
 mod rotation;
 mod run;
@@ -34,13 +31,17 @@ mod watchdog;
 
 use clap::Parser;
 
+use config_server::{backup, config, manifest};
+
 use crate::cli::{Cli, Command};
 use crate::run::{ExitCode, Fatal};
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    if let Some(command) = cli.command.clone() {
-        return offline(command, &cli);
+    match cli.command.clone() {
+        Some(Command::BackupOnline(args)) => return backup_online(args),
+        Some(command) => return offline(command, &cli),
+        None => {}
     }
     match start(cli) {
         Ok(code) => std::process::ExitCode::from(code as u8),
@@ -53,6 +54,61 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(fatal.code as u8)
         }
     }
+}
+
+fn backup_online(args: cli::BackupOnline) -> std::process::ExitCode {
+    match request_online_backup(args) {
+        Ok(info) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "name": info.name,
+                    "snapshot_file": info.snapshot_file,
+                    "manifest_file": info.manifest_file,
+                    "signature_file": info.signature_file,
+                    "sha256": info.sha256,
+                    "revision": info.revision,
+                    "size_bytes": info.size_bytes,
+                    "encrypted": info.encrypted,
+                })
+            );
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("config-server: backup_online_failed: {error}");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+fn request_online_backup(
+    args: cli::BackupOnline,
+) -> Result<config_client::BackupInfo, Box<dyn std::error::Error>> {
+    use config_client::{AdminClient, GrpcClient, GrpcClientOptions, MtlsConfig, TlsMode};
+    use config_core::NodeId;
+    use std::{fs, time::Duration};
+
+    let deadline = Duration::from_secs(u64::from(args.timeout_secs));
+    let server_domain = config_grpc::peer_server_domain(&args.cluster_id, NodeId(args.node_id));
+    let options = GrpcClientOptions {
+        request_deadline: deadline,
+        tls: TlsMode::MutualTls(
+            MtlsConfig::new(
+                fs::read(args.ca_cert)?,
+                fs::read(args.client_cert)?,
+                fs::read(args.client_key)?,
+            )
+            .with_server_domain(server_domain),
+        ),
+        ..GrpcClientOptions::default()
+    };
+    let client = AdminClient::new(GrpcClient::connect(vec![args.endpoint], options)?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(runtime.block_on(async {
+        tokio::time::timeout(deadline, client.backup(args.out, args.name)).await
+    })??)
 }
 
 /// The offline subcommands (M5, TA-47, ADR-0024).
@@ -114,6 +170,7 @@ fn run_offline(command: Command, cli: &Cli) -> Result<String, backup::BackupErro
     };
 
     match &command {
+        Command::BackupOnline(_) => unreachable!("online backup has its own entry point"),
         Command::Backup {
             data_dir,
             out,
@@ -178,10 +235,6 @@ fn run_offline(command: Command, cli: &Cli) -> Result<String, backup::BackupErro
                 "counts": verified.manifest.counts,
                 "sha256": verified.manifest.sha256,
                 "encrypted": verified.manifest.encrypted,
-                // False means the signature and the manifest verified but the snapshot's own
-                // bytes were not checked, because it is encrypted and no key was supplied.
-                // Reporting that plainly is the difference between "verified" and "verified
-                // as far as I was allowed to look".
                 "checksum_checked": verified.checksum_checked,
             })
             .to_string())
@@ -299,7 +352,22 @@ fn start(cli: Cli) -> Result<ExitCode, Fatal> {
 
     // Declared first so it drops last: after `shutdown_complete`, on every return path, so the
     // log file holds every line when the process exits (E2E-09).
-    let log_guard = logging::init(&cli.log_dir, &cfg.identity, &log_fields)
+    // Windows' Get-Content -Wait follower expects a stable file. Keep that default
+    // until its operator path supports reopen by name.
+    let rotation = if cfg!(windows) && cli.log_max_mb.is_none() && cli.log_files.is_none() {
+        None
+    } else {
+        let rotation = config_log::SizeRotation::from_flags(cli.log_max_mb, cli.log_files)
+            .map_err(|e| Fatal::rejected("invalid_log_rotation", e))?
+            .ok_or_else(|| {
+                Fatal::rejected(
+                    "invalid_log_rotation",
+                    "--log-max-mb must be greater than zero",
+                )
+            })?;
+        Some(rotation)
+    };
+    let log_guard = logging::init(&cli.log_dir, &cfg.identity, &log_fields, rotation)
         .map_err(|e| Fatal::rejected("logging_unavailable", e))?;
     let span = logging::process_span(&cfg.identity);
     let _entered = span.enter();

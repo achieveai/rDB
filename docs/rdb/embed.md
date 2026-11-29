@@ -728,6 +728,31 @@ supervisor, restarts the node in place:
    failed reopen for you, and SBX's gateway integration, which would need one of these, is
    not built yet.
 
+**Ownership changes during cold startup.** In a single-partition database, the opening
+owner may learn during its first heal that the serving placement moved to a different owner
+of the same database and excludes this node. That heal stops and reports
+`HealError::StartupOwnerMoved` before it sends any old-owner plan or fence. Keep the
+opening node off the application ingress.
+
+An embedder may opt in to one private startup reopen after verifying the exact upgraded
+rDB build on all configured data members. Call `db.startup_rejoin_wanted()` after the
+first heal fails. It checks that the current authenticated owner is serving the placement
+that excludes this node. On the upgraded owner, a node status request from the excluded
+copy records its current boot before replying if its original seat is eligible. An
+app-only observer still only reads status. After a successful check, shut down and release
+the first `Db`, `Net` and `Links`. Open the same storage, member identity and address once
+at a fresh boot. The current owner still has to catch up and promote that copy. Verify all
+three regular copies and their durable positions before counting the deployment as fully
+replicated.
+
+The status request and reply on the wire are unchanged. An older owner can answer while
+its periodic duty has yet to record the excluded boot, so status alone cannot prove
+automatic recovery on mixed builds. Keep automatic startup reopen disabled during a
+mixed rollout or rollback. If this leaves a failed startup, use the ordinary same-store
+node restart after the live owner logs `copy_left_out_until_restart` for the current
+placement's excluded node and boot. Check placement again before restarting once.
+`db.restart_wanted()` and the stock `rdb_node` supervisor rule above stay the same.
+
 Drop before you reopen, so a node never has two `Db`s at once.
 
 A peer sees every link to the old boot end, and its dials refused while nothing listens. When
@@ -1787,6 +1812,31 @@ acknowledged, or `max(history_keep, 10 minutes)` has passed. Before a partition'
 copy that never acks holds history until the history budget (`history_budget_bytes`, default
 20 GiB) is reached; after that, a grace that expires releases it.
 
+### Returning trimmed History disk space
+
+On Unix, set `DbConfig.storage.history_reclaim_max_sst_bytes` or start each local
+`rdb_node` with `--history-reclaim-max-sst-bytes N` to enable background reclamation.
+The default is off. Choose the input estimate ceiling in bytes per member. It
+includes all current History SST sizes and the configured memtable allowance,
+because RocksDB can also touch files that overlap the range. A member requires
+that estimate plus 256 MiB free before it starts.
+
+Each participating member uses its own WAL-durable History floor and compacts
+only the expired prefix in the History column family. It starts at most one job
+per store on a separate thread, considers another job at least 30 seconds later,
+and yields before admission if another flush, compaction, foreground write, or
+a snapshot older than the trim is present. The host also checks its recovery
+and transfer state before handing off a job. Existing History retention and
+quorum rules still apply. Startup reevaluates durable floors and orderly close
+waits for an admitted job to exit.
+
+`history_reclaim_completed` reports the estimated input, file sizes and elapsed
+time. An estimate above the configured ceiling, insufficient space, a busy
+store, or absence of enough fully expired table bytes can delay reclamation.
+The ceiling is an estimate at admission. It does not reserve disk or impose a
+latency limit on concurrent foreground I/O. The worker does not reclaim
+workspace versions, file chunks, request receipts, or other column families.
+
 ### When writes pause
 
 Writes can pause without any error in your code. Most pauses end by themselves, and none
@@ -2665,3 +2715,15 @@ loop {
   this process runs, so in an app-only process they return no nodes. So an app can learn sequence positions in other
   tenants' history, but no content. That holds until #154 scopes apps to their certificates (owner
   ruling R-Q3 on #87: the caller's tenant, with this warning).
+
+### Dedicated stores with large deletions
+
+`StorageOptions::dedicated_data_delete_compaction` defaults to `false`. Enabling
+it installs RocksDB's compact-on-deletion table collector on the `data` column
+family. It marks an SST when a 128-entry window contains 64 deletions. The
+ratio trigger is disabled. This open-time option applies to future table
+creation on that member. WAL sync alone does not flush a memtable or schedule
+a timed reclamation. A count-based trigger includes small unrelated values.
+Keep general-purpose stores at the default unless measurements justify the
+extra compaction I/O. On an inherited lineage, a protected absence marker
+is a value and follows the usual ancestry retention rules.

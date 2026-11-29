@@ -2837,6 +2837,93 @@ fn token_at(epoch: u64) -> OwnerToken {
     }
 }
 
+/// A live rejoined copy can answer a stale client route with a publication
+/// refusal. It is reachable, so correcting the route requires noticing that
+/// answer. `route` has the current control record independently of dispatch.
+#[config_log::retcd_test]
+fn read_retry_reaches_owner_after_live_old_owner_refuses() {
+    use rdb_core::authority::partition::RecordMode;
+    use rdb_core::contracts::digest::Digest;
+
+    let rt = runtime();
+    let (mut db, store, _) = route_db(&rt);
+    let partition = db.partition_of(G1);
+    let (old, old_mailbox) = NodeHandle::unanswered(NodeId(1));
+    let (new, new_mailbox) = NodeHandle::unanswered(NodeId(2));
+    *lock(&db.nodes) = vec![old, new];
+    let control: Arc<dyn ConfigStore> = store.clone();
+    db.route.refresh = Some((control, rt.handle().clone()));
+    let new_route = PartitionRecord {
+        partition,
+        owner: NodeId(2),
+        generation: Generation(5),
+        owner_epoch: OwnerEpoch(5),
+        config_version: admin::CONFIG_VERSION,
+        lifecycle: PartitionLifecycle::Serving,
+    };
+    let root = PartitionRoot {
+        mode: RecordMode::Active,
+        owner_boot: BootId(5),
+        base_seq: Seq(7),
+        base_digest: Digest::ROOT,
+        predecessor_generation: Generation(4),
+        predecessor_cutoff: Seq(7),
+        instance: [7; INSTANCE_LEN],
+        run: Revision(1),
+    };
+    put_raw(
+        &rt,
+        &store,
+        ControlKey::Partition(partition).encode(),
+        new_route.encode_with(&root),
+    );
+    assert_eq!(
+        db.route(G1).expect("current control route").owner,
+        NodeId(2)
+    );
+    assert_eq!(db.owner_of(partition), Some(NodeId(1)));
+
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| db.get_in(G1, b"session"));
+        let wait = crate::host::test_patience(Duration::from_secs(2));
+        let Msg::Client(Client { reply, .. }) = old_mailbox.recv_timeout(wait).expect("first get")
+        else {
+            panic!("first get reaches the old owner");
+        };
+        reply
+            .send(Answer::Read {
+                outcome: ReadServiceOutcome::Rejected(ErrorKind::Unavailable),
+                seen: Seen::Absent,
+                generation: Generation(5),
+                at: Seq(7),
+                recovery_mode: false,
+            })
+            .expect("first get awaits the refusal");
+        let refused = read.join().expect("first get").expect_err("read refused");
+        assert_eq!(refused.kind, ErrorKind::Unavailable);
+        assert_eq!(db.owner_of(partition), Some(NodeId(2)));
+
+        let retry = scope.spawn(|| db.get_in(G1, b"session"));
+        let Msg::Client(Client { reply, .. }) =
+            new_mailbox.recv_timeout(wait).expect("retried get")
+        else {
+            panic!("retry reaches the current owner");
+        };
+        reply
+            .send(Answer::Read {
+                outcome: ReadServiceOutcome::Served,
+                seen: Seen::Absent,
+                generation: Generation(5),
+                at: Seq(7),
+                recovery_mode: false,
+            })
+            .expect("retry awaits the answer");
+        let found = retry.join().expect("retried get").expect("serves");
+        assert_eq!((found.generation, found.at), (Generation(5), Seq(7)));
+    });
+    db.shutdown();
+}
+
 /// own83_20 (#123 review): `route` is cached under the adapter's own `partitions/` watch, and a
 /// change that watch delivers makes the next call read again. The first call reads; the next
 /// calls are served from the cache, even after the record changes, while nothing is delivered;

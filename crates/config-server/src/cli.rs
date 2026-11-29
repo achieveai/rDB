@@ -13,19 +13,14 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Parser)]
 #[command(name = "config-server", version, about, long_about = None)]
 pub struct Cli {
-    /// The offline subcommand to run instead of the daemon (M5, TA-47).
-    ///
-    /// Absent means "be a node". Every subcommand is offline by construction: it opens no
-    /// listener, joins no cluster, and never touches a running node's data directory — which
-    /// is how `restore` satisfies spec §14 step 1 ("block ordinary client traffic") without
-    /// any coordination at all, because the process that would serve traffic does not exist.
+    /// Operator subcommand to run instead of the daemon.
     #[command(subcommand)]
     pub command: Option<Command>,
 
     /// Path to the node's TOML configuration file.
     ///
     /// Required to run as a node. The `backup` subcommand accepts it as a source of
-    /// `[backup]` key paths; the other two take every input as a flag, so a recovery never
+    /// `[backup]` key paths; the other subcommands take their inputs as flags, so a recovery never
     /// depends on a configuration file that may itself have been lost.
     #[arg(long, value_name = "FILE", global = true)]
     pub config: Option<PathBuf>,
@@ -104,9 +99,17 @@ pub struct Cli {
     /// Directory for this node's JSONL log file.
     #[arg(long, value_name = "DIR", default_value = "logs")]
     pub log_dir: PathBuf,
+
+    /// Rotate the process JSONL at this size in MiB (default 256 while rotation is enabled).
+    #[arg(long, value_name = "MIB")]
+    pub log_max_mb: Option<u64>,
+
+    /// Total process JSONL files to keep, including the active file (default 8, minimum 2).
+    #[arg(long, value_name = "COUNT")]
+    pub log_files: Option<usize>,
 }
 
-/// The offline subcommands (M5, TA-47, ADR-0024).
+/// Backup and restore subcommands (M5, TA-47, ADR-0024).
 ///
 /// Their exit codes extend ADR-0018 §5 rather than replacing it: `0` success, `2` any
 /// refusal, `3` a store that could not be opened, `4` an incomplete artifact. `4` exists
@@ -133,6 +136,9 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         encryption_key: Option<PathBuf>,
     },
+
+    /// Ask an active leader to write a signed backup triple on that server.
+    BackupOnline(BackupOnline),
 
     /// Check a backup triple's signature, format and checksum.
     VerifyBackup {
@@ -211,6 +217,37 @@ pub enum Command {
         #[arg(long, value_name = "N")]
         active_policy_version: Option<u64>,
     },
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct BackupOnline {
+    /// Current leader's client address (host:port).
+    #[arg(long, value_name = "HOST:PORT")]
+    pub endpoint: String,
+    /// Expected control cluster identity for the target voter's TLS identity.
+    #[arg(long, value_name = "HEX")]
+    pub cluster_id: config_core::ClusterId,
+    /// Expected target voter ID for TLS identity verification.
+    #[arg(long, value_name = "ID", value_parser = clap::value_parser!(u64).range(1..))]
+    pub node_id: u64,
+    /// PEM CA that authenticates the configured voters.
+    #[arg(long, value_name = "FILE")]
+    pub ca_cert: PathBuf,
+    /// PEM client certificate authorized for the backup admin RPC.
+    #[arg(long, value_name = "FILE")]
+    pub client_cert: PathBuf,
+    /// PEM private key for the client certificate.
+    #[arg(long, value_name = "FILE")]
+    pub client_key: PathBuf,
+    /// Existing output directory on the voter that serves the request.
+    #[arg(long, value_name = "DIR")]
+    pub out: String,
+    /// Stem of the three backup files. Defaults to a server-generated name.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Total RPC deadline in seconds.
+    #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+    pub timeout_secs: u32,
 }
 
 impl Cli {
@@ -300,6 +337,54 @@ mod tests {
     fn a_log_field_without_a_key_is_rejected() {
         let cli = parse(&["--config", "n.toml", "--log-field", "=v"]);
         assert!(cli.log_fields().is_err());
+    }
+
+    #[test]
+    fn backup_online_requires_voter_identity_and_mtls_credentials() {
+        let complete = [
+            "config-server",
+            "backup-online",
+            "--endpoint",
+            "127.0.0.1:2380",
+            "--cluster-id",
+            "11111111111111111111111111111111",
+            "--node-id",
+            "1",
+            "--ca-cert",
+            "ca.pem",
+            "--client-cert",
+            "admin.pem",
+            "--client-key",
+            "admin.key",
+            "--out",
+            "backup",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(complete).unwrap().command,
+            Some(Command::BackupOnline(args)) if args.node_id == 1 && args.timeout_secs == 30
+        ));
+        for required in [
+            "--endpoint",
+            "--cluster-id",
+            "--node-id",
+            "--ca-cert",
+            "--client-cert",
+            "--client-key",
+            "--out",
+        ] {
+            let mut incomplete = complete.to_vec();
+            let omitted = incomplete
+                .iter()
+                .position(|flag| *flag == required)
+                .unwrap();
+            incomplete.drain(omitted..omitted + 2);
+            assert!(
+                Cli::try_parse_from(incomplete).is_err(),
+                "{required} must be required"
+            );
+        }
+        let zero_deadline = complete.into_iter().chain(["--timeout-secs", "0"]);
+        assert!(Cli::try_parse_from(zero_deadline).is_err());
     }
 
     #[test]

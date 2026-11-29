@@ -446,7 +446,8 @@ pub fn outbound(to: NodeId, msg: Msg) -> Result<Outbound, Box<(WireError, Msg)>>
                 reply,
             })
         }
-        local @ (Msg::Control { .. }
+        local @ (Msg::FencedClient(..)
+        | Msg::Control { .. }
         | Msg::Fault { .. }
         | Msg::Activated { .. }
         | Msg::OwnerLearned { .. }
@@ -455,6 +456,7 @@ pub fn outbound(to: NodeId, msg: Msg) -> Result<Outbound, Box<(WireError, Msg)>>
         | Msg::ReplanNote { .. }
         | Msg::Inject { .. }
         | Msg::HealLeftOut { .. }
+        | Msg::InspectPeer { .. }
         | Msg::PeerBooted { .. }
         | Msg::BootReplan { .. }
         | Msg::PossibleLossOf { .. }
@@ -485,6 +487,7 @@ pub fn outbound(to: NodeId, msg: Msg) -> Result<Outbound, Box<(WireError, Msg)>>
 const fn local_name(msg: &Msg) -> &'static str {
     match msg {
         Msg::Control { .. } => "Control",
+        Msg::FencedClient(..) => "FencedClient",
         Msg::Fault { .. } => "Fault",
         Msg::Activated { .. } => "Activated",
         Msg::OwnerLearned { .. } => "OwnerLearned",
@@ -493,6 +496,7 @@ const fn local_name(msg: &Msg) -> &'static str {
         Msg::ReplanNote { .. } => "ReplanNote",
         Msg::Inject { .. } => "Inject",
         Msg::HealLeftOut { .. } => "HealLeftOut",
+        Msg::InspectPeer { .. } => "InspectPeer",
         Msg::PeerBooted { .. } => "PeerBooted",
         Msg::BootReplan { .. } => "BootReplan",
         Msg::PossibleLossOf { .. } => "PossibleLossOf",

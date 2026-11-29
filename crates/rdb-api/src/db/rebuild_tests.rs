@@ -794,34 +794,31 @@ fn b3_g4_a_rebuild_with_the_other_copy_unreachable_is_refused_untouched() {
     assert_eq!(after, before, "nothing restarted, nothing re-planned");
 }
 
-/// G3's second half (critic-65 A2): while the owner works on one rebuild, a second is refused,
-/// and the first still completes. Node 3's rebuild (mode B) is asked on another thread; once
-/// the owner logged it, node 2's is refused G3 and nothing of 2 changes.
-/// Cut: G3's `rejoin` term to `false`: 2's ask is let through and times out, red. Dropping only its
-/// `rebuild_asks` half stays green: by the time 2 is asked, the drop re-plan is in `rejoins`.
+/// G3 (critic-65 A2): park the control writes for node 3's drop re-plan before asking to
+/// rebuild node 2. The second rebuild is refused by G3 while the first remains in flight.
+/// Once released, the first rebuild still completes, and node 2 stays untouched.
 /// Integration (~5-15 s): one open, a drop re-plan, a restart, a re-add.
 #[config_log::retcd_test]
 fn b3_g3_a_second_rebuild_while_one_runs_is_refused() {
-    const METHOD: &str = "b3_g3_a_second_rebuild_while_one_runs_is_refused";
     let rt = runtime();
-    let store: Arc<dyn ConfigStore> = Arc::new(config_testkit::MemStore::new());
+    let gate = crate::test_store::CallGate::new(Arc::new(config_testkit::MemStore::new()));
+    let store: Arc<dyn ConfigStore> = gate.clone();
     let dir = config_testkit::fs::temp_dir();
     let db = ready(&rt, dir.path(), &store);
     let boot_2 = db.boot_of(NodeId(2));
-    let asked = || {
-        config_log::layer::flush_test_logs();
-        config_testkit::logs::lines_for_current_test(module_path!(), METHOD)
-            .iter()
-            .any(|line| line["@m"] == "rebuild_asked")
-    };
+    gate.arm_puts(&ControlKey::Partition(PARTITION).encode());
     let (first, second) = std::thread::scope(|scope| {
+        let release = crate::test_store::ReleaseOnUnwind::default();
+        release.watch(&gate);
         let first = scope.spawn(|| db.rebuild_with(NodeId(3), false));
         let patience = crate::host::test_patience(Duration::from_secs(5));
         let started = Instant::now();
-        while !asked() && started.elapsed() < patience {
+        while gate.parked() == 0 && started.elapsed() < patience {
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(gate.parked() > 0, "node 3's rebuild held a control write");
         let second = db.rebuild_with(NodeId(2), false);
+        gate.open();
         (first.join().expect("the first rebuild"), second)
     });
     let refused = second.expect_err("a second rebuild while one runs");

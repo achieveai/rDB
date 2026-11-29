@@ -703,7 +703,7 @@ cmd_logs() {
     local log_file="$node_dir/logs/$NODE_ARG.jsonl"
     [ -f "$log_file" ] || { echo "log file not written yet: '$log_file'" >&2; exit 1; }
     if [ "$FOLLOW" = "1" ]; then
-        tail -n "$TAIL_LINES" -f "$log_file"
+        tail -n "$TAIL_LINES" -F "$log_file"
     else
         tail -n "$TAIL_LINES" "$log_file"
     fi
