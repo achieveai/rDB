@@ -6899,11 +6899,11 @@ fn history_reclaim_resumes_a_durable_floor_and_serves_foreground() {
     let mut state = 0x31a3cc36ad1bf172_u64;
     let mut value = vec![0_u8; 256 << 10];
     for _ in 0..340 {
-        for bytes in value.chunks_exact_mut(8) {
+        for bytes in value.as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            bytes.copy_from_slice(&state.to_le_bytes());
+            *bytes = state.to_le_bytes();
         }
         put_through_pauses(&seed, b"stable", &value, "fixture replacement");
     }
