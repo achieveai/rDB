@@ -580,6 +580,13 @@ impl ApiError {
         // not a damaged entry of the caller's (`step_for(CorruptHistory)` says to write over
         // its key): only a takeover helps, so it gets the owner-fault step whatever its kind.
         if self.is_host_fault() {
+            if self.fenced_status_id.is_some() {
+                return Some(
+                    "keep this Db's log and report the owner fault; once another node takes over, \
+                     wait for `Db::wait_ready`, then ask `Db::status_in` with the original group \
+                     and `PutError::status_request_id`; the fenced write may have applied",
+                );
+            }
             return Some(owner_fault_step(self.no_mutation));
         }
         Some(step_for(self.kind, self.retry, self.no_mutation))
@@ -1293,6 +1300,22 @@ mod tests {
         reopen.detail = format!("stuck; {OPEN_AGAIN}");
         let kept = reopen.clone().for_barrier();
         assert_eq!(kept.detail, reopen.detail, "its own step stays last");
+    }
+
+    #[test]
+    fn owner_fault_after_a_fenced_write_names_its_group_and_status_id() {
+        let ordinary = ApiError::owner_fault("storage stopped");
+        let ordinary_step = ordinary.next_step().unwrap();
+        assert!(ordinary_step.contains("`Db::status`"));
+        let fenced = ApiError {
+            fenced_status_id: Some(RequestId(42)),
+            ..ordinary
+        };
+        let step = fenced.next_step().unwrap();
+        assert!(step.contains("`Db::wait_ready`"));
+        assert!(step.contains("`Db::status_in` with the original group"));
+        assert!(step.contains("`PutError::status_request_id`"));
+        assert!(!step.contains("`Db::resend`"));
     }
 
     /// PR #129 review, #134: a host fault says retrying at this node will not help, and, if the

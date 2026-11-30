@@ -1,5 +1,6 @@
 //! Background rewriting of already-removed History ranges. The worker does not create
-//! tombstones or advance a retention floor.
+//! tombstones or advance a retention floor. Repeated unfinished jobs for the same floor
+//! back off from 30 seconds to 10 minutes, while other eligible floors keep their usual turn.
 use rdb_core::contracts::{
     ids::{Generation, PartitionId},
     time::Tick,
@@ -32,14 +33,22 @@ mod unix {
     type Identity = (PartitionId, Generation);
     type Task = JoinHandle<std::result::Result<bool, String>>;
     const CHECK_MILLIS: u64 = 30_000;
+    const MAX_RETRY_MILLIS: u64 = 10 * 60_000;
     const HEADROOM_BYTES: u64 = 256 << 20;
     const MIN_EXPIRED_TABLE_BYTES: u64 = 1 << 20;
+
+    struct Retry {
+        floor: Seq,
+        delay_millis: u64,
+        at: Tick,
+    }
 
     #[derive(Default)]
     pub(crate) struct Reclaimer {
         pub(crate) next: Option<Tick>,
         pub(crate) trim_wal_sequence: u64,
         last_attempt: Option<Identity>,
+        retries: BTreeMap<Identity, Retry>,
         pub(crate) attempt: Option<(Identity, Seq, Task)>,
         pub(crate) settled: BTreeMap<Identity, Seq>,
     }
@@ -50,9 +59,28 @@ mod unix {
                 trim_wal_sequence: sequence,
                 next: None,
                 last_attempt: None,
+                retries: BTreeMap::new(),
                 attempt: None,
                 settled: BTreeMap::new(),
             }
+        }
+
+        fn retry_later(&mut self, identity: Identity, floor: Seq, now: Tick) {
+            let delay_millis = self
+                .retries
+                .get(&identity)
+                .filter(|retry| retry.floor == floor)
+                .map_or(CHECK_MILLIS, |retry| {
+                    (retry.delay_millis * 2).min(MAX_RETRY_MILLIS)
+                });
+            self.retries.insert(
+                identity,
+                Retry {
+                    floor,
+                    delay_millis,
+                    at: now.plus_millis(delay_millis),
+                },
+            );
         }
     }
 
@@ -78,17 +106,22 @@ mod unix {
                     return;
                 }
                 let (identity, floor, work) = self.history_reclaim.attempt.take().unwrap();
-                match work.join() {
-                    Ok(Ok(true)) => {
-                        self.history_reclaim.settled.insert(identity, floor);
-                    }
-                    Ok(Ok(false)) => {}
+                let settled = match work.join() {
+                    Ok(Ok(settled)) => settled,
                     Ok(Err(error)) => {
                         tracing::warn!(%error, "history_reclaim_failed");
+                        false
                     }
                     Err(_) => {
                         tracing::warn!("history_reclaim_panicked");
+                        false
                     }
+                };
+                if settled {
+                    self.history_reclaim.settled.insert(identity, floor);
+                    self.history_reclaim.retries.remove(&identity);
+                } else {
+                    self.history_reclaim.retry_later(identity, floor, now);
                 }
                 self.history_reclaim.next = Some(now.plus_millis(CHECK_MILLIS));
             }
@@ -119,6 +152,13 @@ mod unix {
             self.history_reclaim
                 .settled
                 .retain(|identity, _| ranges.contains_key(identity));
+            // A temporarily held floor keeps its backoff. A newer floor starts fresh.
+            self.history_reclaim.retries.retain(|identity, retry| {
+                self.lineages
+                    .get(identity)
+                    .and_then(|marks| marks.floor)
+                    .is_some_and(|floor| floor.seq == retry.floor)
+            });
             let mut pending = ranges
                 .into_iter()
                 .filter(|(identity, floor)| {
@@ -126,6 +166,11 @@ mod unix {
                         .settled
                         .get(identity)
                         .is_none_or(|prior| floor > prior)
+                        && self
+                            .history_reclaim
+                            .retries
+                            .get(identity)
+                            .is_none_or(|retry| now >= retry.at)
                 })
                 .collect::<BTreeMap<_, _>>();
             let chosen = self.history_reclaim.last_attempt.and_then(|last| {
@@ -170,7 +215,10 @@ mod unix {
                     })
                 }) {
                 Ok(handle) => self.history_reclaim.attempt = Some((identity, floor, handle)),
-                Err(error) => tracing::warn!(%error, "history_reclaim_worker_failed"),
+                Err(error) => {
+                    self.history_reclaim.retry_later(identity, floor, now);
+                    tracing::warn!(%error, "history_reclaim_worker_failed");
+                }
             }
             self.history_reclaim.next = Some(now.plus_millis(CHECK_MILLIS));
         }
@@ -221,6 +269,41 @@ mod unix {
             );
             return Ok(false);
         }
+        compact_history(
+            db,
+            path,
+            (partition, generation),
+            floor,
+            memtable,
+            |total| {
+                let space = rustix::fs::statvfs(path).map_err(|e| e.to_string())?;
+                let free = space.f_bavail.saturating_mul(space.f_frsize);
+                if total > limit || free < total.saturating_add(HEADROOM_BYTES) || busy().is_some()
+                {
+                    tracing::debug!(
+                        partition = partition.0,
+                        generation = generation.0,
+                        floor = floor.0,
+                        input_budget = limit,
+                        estimated_input = total,
+                        free,
+                        "history_reclaim_deferred"
+                    );
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )
+    }
+
+    fn compact_history(
+        db: &DB,
+        path: &Path,
+        (partition, generation): Identity,
+        floor: Seq,
+        memtable: u64,
+        admit: impl FnOnce(u64) -> Result<bool, String>,
+    ) -> Result<bool, String> {
         let start = encode_key(partition, generation, Namespace::History, &[]);
         let end = encode_key(
             partition,
@@ -247,7 +330,6 @@ mod unix {
             Ok((total, expired))
         };
         let (before, expired) = history_bytes()?;
-        let total = before.saturating_add(memtable);
         if expired < MIN_EXPIRED_TABLE_BYTES {
             tracing::debug!(
                 node_store = %path.display(),
@@ -259,18 +341,8 @@ mod unix {
             );
             return Ok(true);
         }
-        let space = rustix::fs::statvfs(path).map_err(|e| e.to_string())?;
-        let free = space.f_bavail.saturating_mul(space.f_frsize);
-        if total > limit || free < total.saturating_add(HEADROOM_BYTES) || busy().is_some() {
-            tracing::debug!(
-                partition = partition.0,
-                generation = generation.0,
-                floor = floor.0,
-                input_budget = limit,
-                estimated_input = total,
-                free,
-                "history_reclaim_deferred"
-            );
+        let total = before.saturating_add(memtable);
+        if !admit(total)? {
             return Ok(false);
         }
         let cf = db
@@ -361,69 +433,147 @@ mod unix {
             // RocksDB refuses manual compaction on a read-only handle. The C binding
             // discards that error, so the remaining expired SST is our observable signal.
             let db = DB::open_cf_for_read_only(&options, dir.path(), [CF_HISTORY], false).unwrap();
-            assert!(db
+            let expected_expired: u64 = db
                 .live_files()
                 .unwrap()
                 .iter()
-                .any(|f| f.column_family_name == CF_HISTORY
-                    && f.size as u64 >= MIN_EXPIRED_TABLE_BYTES
-                    && f.num_entries > f.num_deletions));
-            let sequence = db.latest_sequence_number();
-            assert!(!run(
-                &db,
-                dir.path(),
-                identity,
-                Seq(2),
-                (sequence, sequence),
-                0,
-                u64::MAX
-            )
-            .unwrap());
+                .filter(|file| {
+                    file.column_family_name == CF_HISTORY && file.num_entries > file.num_deletions
+                })
+                .map(|file| file.size as u64)
+                .sum();
+            assert!(expected_expired >= MIN_EXPIRED_TABLE_BYTES);
+            let settled =
+                compact_history(&db, dir.path(), identity, Seq(2), 0, |_| Ok(true)).unwrap();
+            assert!(!settled);
+            let events = config_testkit::logs::lines_for_current_test(
+                module_path!(),
+                "refused_compaction_with_expired_files_stays_pending",
+            );
+            let remaining: Vec<_> = events
+                .iter()
+                .filter(|event| event["@m"] == "history_reclaim_expired_tables_remain")
+                .map(|event| event["remaining_expired_bytes"].as_u64())
+                .collect();
+            assert_eq!(remaining, [Some(expected_expired)]);
         }
 
-        #[config_log::retcd_test]
-        fn failed_cleanup_retries_the_same_durable_floor_after_backoff() {
-            let dir = config_testkit::fs::temp_dir();
-            let options = StorageOptions {
-                history_reclaim_max_sst_bytes: Some(u64::MAX),
-                ..Default::default()
-            };
-            let mut engine = RocksEngine::open_with(dir.path(), options).unwrap();
+        fn seed_floor(engine: &mut RocksEngine, id: Identity) -> TrimFloor {
             let lineage = Lineage {
-                partition: PartitionId(1),
-                generation: Generation(1),
+                partition: id.0,
+                generation: id.1,
                 owner_epoch: OwnerEpoch(1),
             };
-            let identity = (lineage.partition, lineage.generation);
-            let floor = TrimFloor {
-                seq: Seq(2),
-                root_base: Seq::ZERO,
-                root_digest: Digest::ROOT,
-            };
-            for batch in canonical_history(lineage, ConfigVersion(1), 2)
+            for batch in canonical_history(lineage, ConfigVersion(1), 3)
                 .unwrap()
                 .batches
             {
                 engine.commit(batch).unwrap();
             }
-            engine
-                .stage_trim_history(identity.0, identity.1, floor)
-                .unwrap();
+            let floor = TrimFloor {
+                seq: Seq(2),
+                root_base: Seq::ZERO,
+                root_digest: Digest::ROOT,
+            };
+            engine.stage_trim_history(id.0, id.1, floor).unwrap();
             engine.sync_wal_through(Vec::new()).unwrap();
+            floor
+        }
 
-            let failed = std::thread::spawn(|| Err("transient disk error".to_owned()));
-            engine.history_reclaim.attempt = Some((identity, floor.seq, failed));
-            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        fn inject_completion(
+            engine: &mut RocksEngine,
+            identity: Identity,
+            floor: Seq,
+            now: Tick,
+            result: fn() -> Result<bool, String>,
+        ) {
+            engine.history_reclaim.attempt = Some((identity, floor, std::thread::spawn(result)));
+            let deadline = Instant::now()
+                + std::time::Duration::from_secs(5) * config_testkit::poll::deadline_scale();
             while engine.history_reclaim.attempt.is_some() {
-                assert!(Instant::now() < deadline, "timed out collecting failed job");
-                engine.reclaim_history_idle(Tick::ZERO, &[identity]);
+                assert!(Instant::now() < deadline, "timed out collecting job");
+                engine.reclaim_history_idle(now, &[identity]);
                 std::thread::yield_now();
             }
-            engine.reclaim_history_idle(Tick(CHECK_MILLIS - 1), &[identity]);
+        }
+
+        fn take_scheduled(engine: &mut RocksEngine, identity: Identity, floor: Seq) {
+            let (chosen, through, task) = engine
+                .history_reclaim
+                .attempt
+                .take()
+                .expect("scheduled cleanup");
+            assert_eq!((chosen, through), (identity, floor));
+            // Finish the actual job before injecting its outcome into the scheduler.
+            task.join().unwrap().unwrap();
+        }
+
+        #[config_log::retcd_test]
+        fn failed_cleanup_retries_the_same_durable_floor_after_backoff() {
+            let outcomes: [fn() -> Result<bool, String>; 3] = [
+                || Ok(false),
+                || Err("transient disk error".to_owned()),
+                || panic!("worker fault"),
+            ];
+            for outcome in outcomes {
+                let dir = config_testkit::fs::temp_dir();
+                let options = StorageOptions {
+                    history_reclaim_max_sst_bytes: Some(u64::MAX),
+                    ..Default::default()
+                };
+                let mut engine = RocksEngine::open_with(dir.path(), options).unwrap();
+                let identity = (PartitionId(1), Generation(1));
+                let floor = seed_floor(&mut engine, identity);
+                let mut now = Tick::ZERO;
+                for delay in [30_000, 60_000, 120_000, 240_000, 480_000, 600_000, 600_000] {
+                    inject_completion(&mut engine, identity, floor.seq, now, outcome);
+                    engine.reclaim_history_idle(now.plus_millis(delay - 1), &[identity]);
+                    assert!(
+                        engine.history_reclaim.attempt.is_none(),
+                        "early retry at {delay}"
+                    );
+                    now = now.plus_millis(delay);
+                    engine.reclaim_history_idle(now, &[identity]);
+                    take_scheduled(&mut engine, identity, floor.seq);
+                }
+            }
+        }
+
+        #[config_log::retcd_test]
+        fn one_floors_backoff_allows_other_work_and_resets_on_advance() {
+            let dir = config_testkit::fs::temp_dir();
+            let mut engine = RocksEngine::open_with(
+                dir.path(),
+                StorageOptions {
+                    history_reclaim_max_sst_bytes: Some(u64::MAX),
+                    ..StorageOptions::default()
+                },
+            )
+            .unwrap();
+            let first = (PartitionId(1), Generation(1));
+            let other = (PartitionId(2), Generation(1));
+            let mut floor = seed_floor(&mut engine, first);
+            seed_floor(&mut engine, other);
+            let mut now = Tick::ZERO;
+            for delay in [30_000, 60_000] {
+                inject_completion(&mut engine, first, floor.seq, now, || Ok(false));
+                now = now.plus_millis(delay);
+                engine.reclaim_history_idle(now, &[first]);
+                take_scheduled(&mut engine, first, floor.seq);
+            }
+            // The third failure defers this floor for 120 s. Another floor should run after
+            // the normal 30 s store-wide limit, including while the first is temporarily held.
+            inject_completion(&mut engine, first, floor.seq, now, || Ok(false));
+            engine.reclaim_history_idle(now.plus_millis(CHECK_MILLIS), &[other]);
+            take_scheduled(&mut engine, other, floor.seq);
+            engine.reclaim_history_idle(now.plus_millis(CHECK_MILLIS * 2), &[first]);
             assert!(engine.history_reclaim.attempt.is_none());
-            engine.reclaim_history_idle(Tick(CHECK_MILLIS), &[identity]);
-            let (retried, through, _) = engine.history_reclaim.attempt.as_ref().expect("retry");
-            assert_eq!((*retried, *through), (identity, floor.seq));
+
+            floor.seq = Seq(3);
+            engine.stage_trim_history(first.0, first.1, floor).unwrap();
+            engine.sync_wal_through(Vec::new()).unwrap();
+            engine.reclaim_history_idle(now.plus_millis(CHECK_MILLIS * 2), &[first]);
+            take_scheduled(&mut engine, first, floor.seq);
         }
     }
 }

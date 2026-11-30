@@ -9562,6 +9562,63 @@ fn startup_inspect_records_only_the_live_boot_for_the_current_excluded_seat() {
     assert_eq!(inspect(host, current, after_placement), Some(boot));
     assert_eq!(host.left_out[&P1][0].boot, boot);
 
+    // Node 4 refilled the third slot. The earlier exclusion record is still in memory.
+    let excluded = host.left_out[&P1][0];
+    let replacement = Member {
+        node: NodeId(4),
+        copy: CopyId(97),
+        role: ReplicaRole::Shadow,
+        ..excluded
+    };
+    let pins = &mut host
+        .committed
+        .get_mut(&P1)
+        .unwrap()
+        .committed
+        .pinned_config
+        .members;
+    let original = pins.clone();
+    pins.push(replacement);
+    assert_eq!(
+        inspect(host, current, after_placement),
+        None,
+        "full placement"
+    );
+
+    // Even at two members, node 4 can occupy the excluded seat's copy identity.
+    let pins = &mut host
+        .committed
+        .get_mut(&P1)
+        .unwrap()
+        .committed
+        .pinned_config
+        .members;
+    *pins = original
+        .iter()
+        .copied()
+        .filter(|member| member.role == ReplicaRole::Primary)
+        .collect();
+    pins.push(Member {
+        copy: excluded.copy,
+        ..replacement
+    });
+    assert_eq!(
+        inspect(host, current, after_placement),
+        None,
+        "copy identity is taken"
+    );
+    host.committed
+        .get_mut(&P1)
+        .unwrap()
+        .committed
+        .pinned_config
+        .members = original;
+    assert_eq!(
+        inspect(host, current, after_placement),
+        Some(boot),
+        "slot is available"
+    );
+
     host.left_out.remove(&P1);
     net.set_members(&BTreeSet::from([NodeId(1), NodeId(2)]), 1);
     assert_eq!(inspect(host, current, after_placement), None);

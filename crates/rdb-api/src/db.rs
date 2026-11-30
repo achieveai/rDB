@@ -6521,11 +6521,12 @@ impl Db {
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         let look = || {
+            let now = Instant::now();
             let within = self
                 .timeouts
                 .read
-                .min(deadline.saturating_duration_since(Instant::now()));
-            let status = net.confirmed_startup_status(owner, partition, within)?;
+                .min(deadline.saturating_duration_since(now));
+            let status = net.confirmed_startup_status(owner, partition, now + within)?;
             let held = status.holds?;
             (status.node == owner
                 && status.admits == Some(true)

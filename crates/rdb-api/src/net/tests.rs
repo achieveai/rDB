@@ -3988,21 +3988,21 @@ fn a_future_or_duplicate_clock_echo_is_not_a_round() {
     // Probe 1 is out and echoed, agreeing.
     conn.probe_sent
         .store(1, std::sync::atomic::Ordering::Relaxed);
-    super::handle(&shared, &conn, echo(1, 0), None).expect("handled");
+    super::handle(&shared, &conn, echo(1, 0), None, None).expect("handled");
     assert_eq!(guard.verdict_of(NodeId(2)), agree);
     assert!(answered_at() > long_ago, "a matched echo is liveness");
 
     // Its duplicate, 5 s ahead, and an echo of probe 2, never sent: neither counts.
     *super::lock(&conn.answered_at) = long_ago;
-    super::handle(&shared, &conn, echo(1, 5_000), None).expect("handled");
-    super::handle(&shared, &conn, echo(2, 5_000), None).expect("handled");
+    super::handle(&shared, &conn, echo(1, 5_000), None, None).expect("handled");
+    super::handle(&shared, &conn, echo(2, 5_000), None, None).expect("handled");
     assert_eq!(guard.verdict_of(NodeId(2)), agree, "no Breach recorded");
     assert_eq!(answered_at(), long_ago, "no liveness either");
 
     // Probe 2 goes out; its echo is a round again.
     conn.probe_sent
         .store(2, std::sync::atomic::Ordering::Relaxed);
-    super::handle(&shared, &conn, echo(2, 5_000), None).expect("handled");
+    super::handle(&shared, &conn, echo(2, 5_000), None, None).expect("handled");
     assert_eq!(
         guard.verdict_of(NodeId(2)),
         Some(crate::clock::Verdict::Breach)
@@ -4466,34 +4466,99 @@ fn startup_rejoin_requires_a_receipt_for_the_callers_boot() {
         (Some(BootId(11)), true),
     ] {
         std::thread::scope(|scope| {
-            let inspect =
-                scope.spawn(|| net.confirmed_startup_status(NodeId(2), PartitionId(1), PATIENCE));
-            let request = outgoing.blocking_recv().expect("status request");
+            let net_ref = &net;
+            let deadline = std::time::Instant::now() + PATIENCE;
+            let inspect = scope.spawn(move || {
+                net_ref.confirmed_startup_status(NodeId(2), PartitionId(1), deadline)
+            });
+            let request = loop {
+                match outgoing.try_recv() {
+                    Ok(request) => break request,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
+                    other => panic!("status request did not arrive: {other:?}"),
+                }
+            };
             let Frame::Msg(WireMsg::Inspect {
                 reply: correlation, ..
             }) = wire::decode(&request.body).expect("legacy request")
             else {
                 panic!("expected an ordinary inspection");
             };
-            let mut status = wire::WireNodeStatus::from(&status());
             let legacy = Frame::Reply {
                 correlation,
-                reply: WireReply::Status(Box::new(status.clone())),
+                reply: WireReply::Status(Box::new(wire::WireNodeStatus::from(&status()))),
             };
-            status.confirmed_peer_boot = receipt;
-            let envelope = super::envelope(&Frame::Reply {
-                correlation,
-                reply: WireReply::Status(Box::new(status)),
-            });
-            let bytes = envelope.encode_to_vec();
+            let mut envelope = super::envelope(&legacy);
+            envelope.confirmed_peer_boot = receipt.map(|boot| boot.0);
+            conn.faults.apply("hold all");
+            conn.out_envelope(envelope);
+            assert!(matches!(
+                outgoing.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            conn.faults.apply("");
+            conn.release();
+            let bytes = outgoing.try_recv().expect("released reply").encode_to_vec();
             let old = LegacyEnvelope::decode(bytes.as_slice()).expect("old protobuf reader");
             assert_eq!(wire::decode(&old.body).unwrap(), legacy);
             let response = super::Envelope::decode(bytes.as_slice()).expect("new protobuf reader");
-            let received = super::decode_envelope(&response).expect("new reader");
-            super::handle(&net.shared, &conn, received, None).expect("status delivered");
+            let received = wire::decode(&response.body).expect("new reader");
+            super::handle(
+                &net.shared,
+                &conn,
+                received,
+                None,
+                response.confirmed_peer_boot.map(BootId),
+            )
+            .expect("status delivered");
             assert_eq!(inspect.join().unwrap().is_some(), allowed);
         });
     }
+}
+
+/// Dispatch can hold the caller past its deadline. Even a matching answer already
+/// waiting in the channel cannot authorize a late startup reopen.
+#[test]
+fn startup_inspection_keeps_its_original_deadline_through_dispatch() {
+    use std::time::Instant;
+    let (_rt, net) = shutdown_rig();
+    let (id, _outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
+    let conn = super::lock(&net.shared.conns)[&id].clone();
+    std::thread::scope(|scope| {
+        let dispatch = super::lock(&conn.held);
+        let deadline = Instant::now() + crate::host::test_patience(Duration::from_millis(500));
+        let net_ref = &net;
+        let inspect = scope
+            .spawn(move || net_ref.confirmed_startup_status(NodeId(2), PartitionId(1), deadline));
+        let correlation = loop {
+            if let Some(id) = super::lock(&conn.pending).keys().next().copied() {
+                break id;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "inspection never entered dispatch"
+            );
+            std::thread::yield_now();
+        };
+        super::handle(
+            &net.shared,
+            &conn,
+            Frame::Reply {
+                correlation,
+                reply: WireReply::Status(Box::new(wire::WireNodeStatus::from(&status()))),
+            },
+            None,
+            Some(BootId(11)),
+        )
+        .unwrap();
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        drop(dispatch);
+        assert!(inspect.join().unwrap().is_none());
+    });
 }
 
 /// Node 2's link on `net` is gone: no route up, no connection left, and the link's stream

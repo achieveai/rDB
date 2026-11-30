@@ -43,6 +43,8 @@ use config_core::{
     WatchStream,
 };
 use futures::Stream;
+#[cfg(test)]
+use rdb_core::contracts::ids::BootId;
 use rdb_core::contracts::ids::NodeId;
 use tracing::Instrument;
 
@@ -121,17 +123,54 @@ pub fn parse(text: &str) -> (FaultSet, Vec<String>) {
     (set, refused)
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct StartupReceiptOverride {
+    reply: Option<BootId>,
+    replaced: usize,
+}
+
 /// The faults one node applies, shared by its links and its control store.
 #[derive(Debug, Default)]
 pub struct Faults {
     set: Mutex<FaultSet>,
     cut: Arc<AtomicBool>,
     client_requests: AtomicU64,
+    #[cfg(test)]
+    startup_receipt: Mutex<Option<StartupReceiptOverride>>,
     /// The last file text, so a change is logged once.
     last: Mutex<String>,
 }
 
 impl Faults {
+    /// Replace every otherwise-valid receipt during one startup check. Count them to
+    /// distinguish a missing receipt from a check that never reached the serving owner.
+    #[cfg(test)]
+    pub(crate) fn with_startup_receipt(
+        &self,
+        reply: Option<BootId>,
+        check: impl FnOnce(),
+    ) -> usize {
+        *super::lock(&self.startup_receipt) = Some(StartupReceiptOverride { reply, replaced: 0 });
+        check();
+        super::lock(&self.startup_receipt)
+            .take()
+            .expect("test receipt override")
+            .replaced
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_startup_receipt_override(&self, receipt: Option<BootId>) -> Option<BootId> {
+        let boot = receipt?;
+        match super::lock(&self.startup_receipt).as_mut() {
+            Some(replacement) => {
+                replacement.replaced += 1;
+                replacement.reply
+            }
+            None => Some(boot),
+        }
+    }
+
     /// No faults.
     #[must_use]
     pub fn new() -> Arc<Self> {

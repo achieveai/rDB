@@ -272,7 +272,7 @@ struct Conn {
     pending: Mutex<BTreeMap<u64, Waiter>>,
     next: AtomicU64,
     /// Frames a hold keeps back, oldest first.
-    held: Mutex<VecDeque<Frame>>,
+    held: Mutex<VecDeque<Envelope>>,
     faults: Arc<Faults>,
     /// Run once between the two halves of [`close`], so a row can place a call in between.
     #[cfg(test)]
@@ -294,19 +294,22 @@ impl Conn {
     /// Send `frame`, unless a hold keeps it back. Order is kept: once anything is held, every
     /// later frame waits behind it.
     fn out(&self, frame: Frame) {
-        let mut held = lock(&self.held);
-        if !held.is_empty() || self.faults.holds(&self.peer) {
-            held.push_back(frame);
-            return;
-        }
-        self.write(&frame);
+        self.out_envelope(envelope(&frame));
     }
 
-    fn write(&self, frame: &Frame) {
+    fn out_envelope(&self, message: Envelope) {
+        let mut held = lock(&self.held);
+        if !held.is_empty() || self.faults.holds(&self.peer) {
+            held.push_back(message);
+            return;
+        }
+        self.write(message);
+    }
+
+    fn write(&self, message: Envelope) {
         if self.faults.muted() {
             return;
         }
-        let message = envelope(frame);
         let sent = lock(&self.tx)
             .as_ref()
             .is_some_and(|tx| tx.send(message).is_ok());
@@ -322,8 +325,8 @@ impl Conn {
             return;
         }
         let released = held.len();
-        while let Some(frame) = held.pop_front() {
-            self.write(&frame);
+        while let Some(message) = held.pop_front() {
+            self.write(message);
         }
         tracing::info!(peer = %self.peer, released, "net_hold_released_out");
     }
@@ -716,20 +719,28 @@ impl Net {
         &self,
         owner: NodeId,
         partition: PartitionId,
-        within: Duration,
+        deadline: Instant,
     ) -> Option<NodeStatus> {
         let (reply, status) = mpsc::channel();
         let (confirmed, boot) = mpsc::channel();
         {
-            let routes = lock(&self.shared.routes);
+            let routes = match self.shared.routes.try_lock() {
+                Ok(routes) => routes,
+                Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            };
+            if Instant::now() >= deadline {
+                return None;
+            }
             routes
                 .get(&owner)?
                 .conn
                 .as_ref()?
                 .inspect(owner, partition, reply, Some(confirmed));
         }
-        let status = status.recv_timeout(within).ok()?;
-        (boot.try_recv().ok()? == self.shared.boot).then_some(status)
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let status = status.recv_timeout(remaining).ok()?;
+        (Instant::now() < deadline && boot.try_recv().ok()? == self.shared.boot).then_some(status)
     }
 
     /// How each node's link stands.
@@ -947,6 +958,7 @@ impl Net {
                 correlation,
                 reply: WireReply::Status(Box::new(status)),
             },
+            None,
             None,
         );
         (handled, rx)
@@ -1258,18 +1270,18 @@ fn new_conn(shared: &Shared, peer: Label, tx: UnboundedSender<Envelope>) -> Opti
 /// Read `inbound` until it ends, handling each frame in order. A hold keeps frames back here
 /// too, so a held link is held both ways.
 async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envelope>) -> String {
-    let mut held: VecDeque<(Frame, Option<Instant>)> = VecDeque::new();
+    let mut held = VecDeque::new();
     let mut tick = tokio::time::interval(faults::POLL);
     let mut probe = tokio::time::interval(PROBE_PERIOD);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             next = inbound.next() => {
-                let frame = match next {
+                let (frame, receipt) = match next {
                     None => return "the peer closed the link".to_owned(),
                     Some(Err(status)) => return format!("link error: {status}"),
-                    Some(Ok(envelope)) => match decode_envelope(&envelope) {
-                        Ok(frame) => frame,
+                    Some(Ok(envelope)) => match wire::decode(&envelope.body) {
+                        Ok(frame) => (frame, envelope.confirmed_peer_boot.map(BootId)),
                         Err(error) => return error.to_string(),
                     },
                 };
@@ -1288,15 +1300,15 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                     // a round is never widened by it and its echo is a true clock sample.
                     match frame {
                         frame @ (Frame::ClockProbe { .. } | Frame::ClockEcho { .. }) => {
-                            if let Err(reason) = handle(&shared, &conn, frame, None) {
+                            if let Err(reason) = handle(&shared, &conn, frame, None, None) {
                                 return reason;
                             }
                         }
-                        frame => held.push_back((frame, peer_inspection)),
+                        frame => held.push_back((frame, peer_inspection, receipt)),
                     }
                     continue;
                 }
-                if let Err(reason) = handle(&shared, &conn, frame, peer_inspection) {
+                if let Err(reason) = handle(&shared, &conn, frame, peer_inspection, receipt) {
                     return reason;
                 }
             }
@@ -1309,7 +1321,7 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                 }
                 let id = conn.probe_sent.fetch_add(1, Ordering::Relaxed) + 1;
                 // Written straight to the stream, never behind a hold: see `echo`.
-                conn.write(&Frame::ClockProbe { id, sent: shared.clock.now() });
+                conn.write(envelope(&Frame::ClockProbe { id, sent: shared.clock.now() }));
                 if let Some(guard) = shared.clock.guard() {
                     guard.refresh();
                 }
@@ -1319,8 +1331,8 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                     continue;
                 }
                 let released = held.len();
-                while let Some((frame, peer_inspection)) = held.pop_front() {
-                    if let Err(reason) = handle(&shared, &conn, frame, peer_inspection) {
+                while let Some((frame, peer_inspection, receipt)) = held.pop_front() {
+                    if let Err(reason) = handle(&shared, &conn, frame, peer_inspection, receipt) {
                         return reason;
                     }
                 }
@@ -1334,11 +1346,11 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
 /// hold or held data: the echo is the peer's liveness, and a queued one would also widen the
 /// peer's round.
 fn echo(shared: &Shared, conn: &Conn, id: u64, sent: Tick) {
-    conn.write(&Frame::ClockEcho {
+    conn.write(envelope(&Frame::ClockEcho {
         id,
         sent,
         at: shared.clock.now(),
-    });
+    }));
 }
 
 /// Take the echo of probe `id` as liveness, if it answers a probe this side sent and has not
@@ -1360,6 +1372,7 @@ fn handle(
     conn: &Arc<Conn>,
     frame: Frame,
     peer_inspection: Option<Instant>,
+    confirmed_peer_boot: Option<BootId>,
 ) -> Result<(), String> {
     match frame {
         Frame::Msg(msg) => {
@@ -1376,10 +1389,9 @@ fn handle(
                     let _ = tx.send(answer.land());
                 }
                 (Waiter::Status(tx, confirmed), WireReply::Status(status)) => {
-                    let boot = status.confirmed_peer_boot;
                     match NodeStatus::try_from(*status) {
                         Ok(status) => {
-                            if let (Some(sender), Some(boot)) = (confirmed, boot) {
+                            if let (Some(sender), Some(boot)) = (confirmed, confirmed_peer_boot) {
                                 let _ = sender.send(boot);
                             }
                             let _ = tx.send(status);
@@ -1734,17 +1746,18 @@ fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg, peer_inspection
             shared.rt.spawn_blocking(move || {
                 let _entered = span.enter();
                 let reply_frame = match rx.recv() {
-                    Ok(status) => {
-                        let mut wire_status = wire::WireNodeStatus::from(&status);
-                        wire_status.confirmed_peer_boot = confirmation_rx.try_recv().ok();
-                        WireReply::Status(Box::new(wire_status))
-                    }
+                    Ok(status) => WireReply::Status(Box::new(wire::WireNodeStatus::from(&status))),
                     Err(_) => WireReply::Dropped,
                 };
-                conn.out(Frame::Reply {
+                let mut message = envelope(&Frame::Reply {
                     correlation: reply,
                     reply: reply_frame,
                 });
+                let receipt = confirmation_rx.try_recv().ok();
+                #[cfg(test)]
+                let receipt = conn.faults.apply_startup_receipt_override(receipt);
+                message.confirmed_peer_boot = receipt.map(|boot| boot.0);
+                conn.out_envelope(message);
             });
         }
     }
@@ -1805,26 +1818,8 @@ fn own_hello(shared: &Shared) -> Hello {
 fn envelope(frame: &Frame) -> Envelope {
     Envelope {
         body: wire::encode(frame).into(),
-        confirmed_peer_boot: match frame {
-            Frame::Reply {
-                reply: WireReply::Status(status),
-                ..
-            } => status.confirmed_peer_boot.map(|boot| boot.0),
-            _ => None,
-        },
+        confirmed_peer_boot: None,
     }
-}
-
-fn decode_envelope(message: &Envelope) -> Result<Frame, wire::WireError> {
-    let mut frame = wire::decode(&message.body)?;
-    if let Frame::Reply {
-        reply: WireReply::Status(status),
-        ..
-    } = &mut frame
-    {
-        status.confirmed_peer_boot = message.confirmed_peer_boot.map(BootId);
-    }
-    Ok(frame)
 }
 
 /// Dial node `node` at `address` for as long as this process runs, bringing the link up

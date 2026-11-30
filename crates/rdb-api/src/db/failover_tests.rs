@@ -164,6 +164,22 @@ fn startup_owner_handoff_rejoins_the_same_store_as_a_regular_follower() {
         lifetimes(5),
         || rig.procs[0].db.startup_rejoin_wanted(),
     );
+    // The owner still reports the same valid two-copy placement on every retry.
+    // Only the receipt attached to its reply changes. Before and after these refusals
+    // the same failed startup must pass the public gate with the real receipt.
+    for receipt in [None, Some(BootId(former_boot.0 + 1))] {
+        let replaced = rig.procs[2].faults.with_startup_receipt(receipt, || {
+            assert!(
+                !rig.procs[0].db.startup_rejoin_wanted(),
+                "receipt {receipt:?} allowed a reopen"
+            );
+        });
+        assert!(replaced > 0, "the owner sent an otherwise valid reply");
+    }
+    assert!(
+        rig.procs[0].db.startup_rejoin_wanted(),
+        "matching receipt restores startup readiness"
+    );
     assert!(rig.procs[0].db.ownership(PARTITION).is_none());
     assert_eq!(
         rig.procs[0].db.restart_wanted(),

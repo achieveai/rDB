@@ -8386,16 +8386,7 @@ impl Host {
     /// #107: the one exception is the partition and node [`Self::live_readd_duty`] armed for its
     /// own call, which may be re-added at the boot it was left out at.
     fn readd_candidate(&self, partition: PartitionId, config: &PartitionConfig) -> Option<Member> {
-        // A-R455 (T11): a shadow holds a slot too, so a re-add pins only up to the free slots;
-        // an extra left-out node stays out rather than becoming a shadow with no slot to fill.
-        if config.members.len() >= crate::admin::RF {
-            return None;
-        }
         self.left_out.get(&partition)?.iter().copied().find(|left| {
-            let pinned = config
-                .members
-                .iter()
-                .any(|member| member.node == left.node || member.copy == left.copy);
             // An `admin rebuild` waiting on this drop is not undone by a re-add: the node
             // comes back only once restarted on its wiped folder (M11, b3).
             let rebuilding = self.rebuild_asks.values().any(|ask| ask.node == left.node);
@@ -8407,13 +8398,21 @@ impl Host {
             // [`Self::live_readd_duty`] armed around its own call.
             let armed = self.live_readd.armed == Some((partition, left.node));
             left.boot != crate::admin::UNLINKED_BOOT
-                && !pinned
+                && Self::readd_slot_available(&config.members, left)
                 && !rebuilding
                 && self
                     .links
                     .boot_of(left.node)
                     .is_some_and(|live| live > left.boot || (armed && live == left.boot))
         })
+    }
+
+    /// A shadow occupies a slot. Refills can also take the excluded node's copy identity.
+    fn readd_slot_available(pinned: &[Member], left: &Member) -> bool {
+        pinned.len() < crate::admin::RF
+            && !pinned
+                .iter()
+                .any(|member| member.node == left.node || member.copy == left.copy)
     }
 
     /// #80 S4 (S-2): whether a re-plan this owner builds may pin `node` as a new member: `node` is
@@ -9509,7 +9508,10 @@ impl Host {
             .get(&partition)?
             .iter()
             .any(|left| {
-                left.node == peer && left.boot != crate::admin::UNLINKED_BOOT && left.boot <= boot
+                left.node == peer
+                    && left.boot != crate::admin::UNLINKED_BOOT
+                    && left.boot <= boot
+                    && Self::readd_slot_available(&status.pinned, left)
             })
             .then_some(boot)
     }

@@ -64,11 +64,29 @@ openssl pkeyutl -sign -inkey manifest-signing.pem -rawin -in manifest.toml -out 
 
 Keep `RDB_CONTROL` and `RDB_PEERS` for declaration and operator checks.
 
-Give each voter its own certificate and key from `certs/control/`, the CA
-certificate, and the three manifest files. Keep both signing keys on the operator
-machine. Put the following voter configuration in `/etc/rdb-pilot/voter.toml`.
-For voter 2 or 3, substitute its ID, IP and certificate filenames. Use a service
-account that owns its local data and log directories.
+On each voter, create this layout. The voter resolves relative paths from
+`/etc/rdb-pilot/`, where `voter.toml` lives.
+
+```text
+/etc/rdb-pilot/
+├── voter.toml
+├── policy.toml
+├── manifest.toml
+├── manifest.sig
+├── manifest.pub
+└── control/
+    ├── ca.pem
+    ├── voter-N.pem
+    └── voter-N.key
+```
+
+Copy the three manifest files from the operator directory. From `certs/control/`,
+copy `ca.pem` and only that voter's certificate and key to `/etc/rdb-pilot/control/`.
+Replace `N` with 1, 2 or 3. Let the voter service account read its key and own
+its data and log directories. Keep the signing keys on the operator machine.
+
+Save this block as `/etc/rdb-pilot/voter.toml`. Set the ID, IP and certificate
+filenames for that voter.
 
 ```toml
 [node]
@@ -97,7 +115,8 @@ signing_key_pub = "manifest.pub"
 ```
 
 Use a dedicated control cluster. With the generated client certificate, the
-voters' `policy.toml` grants the `rdb` principal its control records.
+following policy grants the `rdb` principal its control records. Save it as
+`/etc/rdb-pilot/policy.toml` on each voter.
 
 ```toml
 [[grant]]

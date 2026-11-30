@@ -2266,9 +2266,6 @@ pub struct WirePossibleLoss {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(missing_docs)]
 pub struct WireNodeStatus {
-    /// Optional protobuf envelope metadata. The positional v14 postcard layout stays intact.
-    #[serde(skip)]
-    pub(crate) confirmed_peer_boot: Option<BootId>,
     pub node: NodeId,
     pub boot: BootId,
     pub fault: Option<String>,
@@ -2383,7 +2380,6 @@ const ROLES: [&str; 3] = ["primary", "secondary", "none"];
 impl From<&NodeStatus> for WireNodeStatus {
     fn from(status: &NodeStatus) -> Self {
         Self {
-            confirmed_peer_boot: None,
             node: status.node,
             boot: status.boot,
             fault: status.fault.clone(),
