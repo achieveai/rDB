@@ -786,6 +786,8 @@ pub enum Msg {
         connection: u64,
         /// Receipt on this host, before any transport or mailbox hold.
         received: Instant,
+        /// Receives this peer's boot before the status reply only if its next boot can rejoin.
+        confirmed: Sender<BootId>,
         /// Where the regular status answer goes.
         reply: Sender<NodeStatus>,
     },
@@ -4810,10 +4812,15 @@ impl Host {
                 peer,
                 connection,
                 received,
+                confirmed,
                 reply,
             } => {
                 let status = self.status(partition);
-                self.observe_startup_peer(partition, peer, connection, received, &status);
+                if let Some(boot) =
+                    self.observe_startup_peer(partition, peer, connection, received, &status)
+                {
+                    let _ = confirmed.send(boot);
+                }
                 let _ = reply.send(status);
                 Ok(())
             }
@@ -8379,16 +8386,7 @@ impl Host {
     /// #107: the one exception is the partition and node [`Self::live_readd_duty`] armed for its
     /// own call, which may be re-added at the boot it was left out at.
     fn readd_candidate(&self, partition: PartitionId, config: &PartitionConfig) -> Option<Member> {
-        // A-R455 (T11): a shadow holds a slot too, so a re-add pins only up to the free slots;
-        // an extra left-out node stays out rather than becoming a shadow with no slot to fill.
-        if config.members.len() >= crate::admin::RF {
-            return None;
-        }
         self.left_out.get(&partition)?.iter().copied().find(|left| {
-            let pinned = config
-                .members
-                .iter()
-                .any(|member| member.node == left.node || member.copy == left.copy);
             // An `admin rebuild` waiting on this drop is not undone by a re-add: the node
             // comes back only once restarted on its wiped folder (M11, b3).
             let rebuilding = self.rebuild_asks.values().any(|ask| ask.node == left.node);
@@ -8400,13 +8398,21 @@ impl Host {
             // [`Self::live_readd_duty`] armed around its own call.
             let armed = self.live_readd.armed == Some((partition, left.node));
             left.boot != crate::admin::UNLINKED_BOOT
-                && !pinned
+                && Self::readd_slot_available(&config.members, left)
                 && !rebuilding
                 && self
                     .links
                     .boot_of(left.node)
                     .is_some_and(|live| live > left.boot || (armed && live == left.boot))
         })
+    }
+
+    /// A shadow occupies a slot. Refills can also take the excluded node's copy identity.
+    fn readd_slot_available(pinned: &[Member], left: &Member) -> bool {
+        pinned.len() < crate::admin::RF
+            && !pinned
+                .iter()
+                .any(|member| member.node == left.node || member.copy == left.copy)
     }
 
     /// #80 S4 (S-2): whether a re-plan this owner builds may pin `node` as a new member: `node` is
@@ -9471,7 +9477,7 @@ impl Host {
         connection: u64,
         received: Instant,
         status: &NodeStatus,
-    ) {
+    ) -> Option<BootId> {
         if self.partition_count != 1
             || partition != crate::admin::PARTITION
             || self.startup_placement_at.is_none_or(|at| received <= at)
@@ -9489,16 +9495,25 @@ impl Host {
                 .get(&partition)
                 .is_some_and(|mv| mv.abandoned.is_none())
         {
-            return;
+            return None;
         }
-        let Some(boot) = self
+        let boot = self
             .links
             .net()
-            .and_then(|net| net.live_peer_boot(peer, connection))
-        else {
-            return;
-        };
+            .and_then(|net| net.live_peer_boot(peer, connection))?;
         self.record_left_out_boots(partition, Some((peer, boot)));
+        // A previous drop may already have recorded an earlier real boot. In either case
+        // a boot newer than the authenticated one will pass readd_candidate's restart test.
+        self.left_out
+            .get(&partition)?
+            .iter()
+            .any(|left| {
+                left.node == peer
+                    && left.boot != crate::admin::UNLINKED_BOOT
+                    && left.boot <= boot
+                    && Self::readd_slot_available(&status.pinned, left)
+            })
+            .then_some(boot)
     }
 
     fn record_left_out_boots(
@@ -13964,6 +13979,7 @@ impl Host {
             ),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         })
     }

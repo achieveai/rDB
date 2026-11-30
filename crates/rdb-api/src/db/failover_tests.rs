@@ -164,6 +164,45 @@ fn startup_owner_handoff_rejoins_the_same_store_as_a_regular_follower() {
         lifetimes(5),
         || rig.procs[0].db.startup_rejoin_wanted(),
     );
+    // The owner still reports the same valid two-copy placement on every retry.
+    // Only the receipt attached to its reply changes. Before and after these refusals
+    // the same failed startup must pass the public gate with the real receipt.
+    for receipt in [None, Some(BootId(former_boot.0 + 1))] {
+        let replaced = rig.procs[2].faults.with_startup_receipt(receipt, || {
+            assert!(
+                !rig.procs[0].db.startup_rejoin_wanted(),
+                "receipt {receipt:?} allowed a reopen"
+            );
+        });
+        assert!(replaced > 0, "the owner sent an otherwise valid reply");
+    }
+    // Let one matching reply enter the excluded node's inbound hold queue. Release it
+    // before the startup deadline. Every retry would also be held, but only the first
+    // reply is released, so losing its boot receipt on release cannot pass this check.
+    let receiver_faults = Arc::clone(&rig.procs[0].faults);
+    let (queued, held) = std::sync::mpsc::channel();
+    receiver_faults.watch_held_startup_receipts(Some(queued));
+    let (done, released) = std::sync::mpsc::channel();
+    let patience = crate::host::test_patience(Duration::from_secs(5));
+    let release_faults = Arc::clone(&receiver_faults);
+    std::thread::spawn(move || {
+        let observed = held.recv_timeout(patience).is_ok();
+        release_faults.apply("");
+        let _ = done.send(observed);
+    });
+    let reopen = rig.procs[0].db.startup_rejoin_wanted();
+    receiver_faults.watch_held_startup_receipts(None);
+    receiver_faults.apply("");
+    assert!(
+        released
+            .recv_timeout(patience)
+            .expect("inbound hold watcher"),
+        "no eligible reply reached the inbound hold queue"
+    );
+    assert!(
+        reopen,
+        "the released matching receipt must authorize the startup reopen"
+    );
     assert!(rig.procs[0].db.ownership(PARTITION).is_none());
     assert_eq!(
         rig.procs[0].db.restart_wanted(),

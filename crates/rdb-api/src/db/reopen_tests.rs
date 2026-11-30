@@ -6820,6 +6820,7 @@ fn local_fenced_write_preserves_cas_and_durability_and_cannot_forward() {
     let remote = write(&app, Expected::Version(version), b"remote").unwrap_err();
     assert_eq!(remote.error.kind, ErrorKind::NotPrimary);
     assert!(remote.error.no_mutation && remote.request.is_none());
+    assert_eq!(remote.status_request_id(), None);
     let stale = write(&owner, Expected::Absent, b"stale").unwrap_err();
     assert_eq!(stale.error.kind, ErrorKind::ConditionFailed);
     assert!(stale.error.no_mutation && stale.request.is_none());

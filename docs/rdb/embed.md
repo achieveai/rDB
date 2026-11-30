@@ -738,16 +738,16 @@ An embedder may opt in to one private startup reopen after verifying the exact u
 rDB build on all configured data members. Call `db.startup_rejoin_wanted()` after the
 first heal fails. It checks that the current authenticated owner is serving the placement
 that excludes this node. On the upgraded owner, a node status request from the excluded
-copy records its current boot before replying if its original seat is eligible. An
+copy confirms that its next boot will be newer than the boot recorded for its original seat. An
 app-only observer still only reads status. After a successful check, shut down and release
 the first `Db`, `Net` and `Links`. Open the same storage, member identity and address once
 at a fresh boot. The current owner still has to catch up and promote that copy. Verify all
 three regular copies and their durable positions before counting the deployment as fully
 replicated.
 
-The status request and reply on the wire are unchanged. An older owner can answer while
-its periodic duty has yet to record the excluded boot, so status alone cannot prove
-automatic recovery on mixed builds. Keep automatic startup reopen disabled during a
+The owner returns an optional boot receipt alongside the ordinary status reply. Older
+peers still read the same status. A new caller requires the receipt for its own boot,
+so an older owner cannot authorize the automatic reopen. Leave this feature off during a
 mixed rollout or rollback. If this leaves a failed startup, use the ordinary same-store
 node restart after the live owner logs `copy_left_out_until_restart` for the current
 placement's excluded node and boot. Check placement again before restarting once.

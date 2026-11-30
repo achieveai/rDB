@@ -43,6 +43,8 @@ use config_core::{
     WatchStream,
 };
 use futures::Stream;
+#[cfg(test)]
+use rdb_core::contracts::ids::BootId;
 use rdb_core::contracts::ids::NodeId;
 use tracing::Instrument;
 
@@ -121,24 +123,110 @@ pub fn parse(text: &str) -> (FaultSet, Vec<String>) {
     (set, refused)
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct StartupReceiptOverride {
+    reply: Option<BootId>,
+    replaced: usize,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct StartupObserver {
+    queued: std::sync::mpsc::Sender<()>,
+    probe: Option<(u64, u64, std::time::Instant)>,
+}
+
 /// The faults one node applies, shared by its links and its control store.
 #[derive(Debug, Default)]
 pub struct Faults {
     set: Mutex<FaultSet>,
     cut: Arc<AtomicBool>,
     client_requests: AtomicU64,
+    #[cfg(test)]
+    startup_receipt: Mutex<Option<StartupReceiptOverride>>,
+    #[cfg(test)]
+    startup_hold_observer: Mutex<Option<StartupObserver>>,
     /// The last file text, so a change is logged once.
     last: Mutex<String>,
 }
 
 impl Faults {
+    /// Replace every otherwise-valid receipt during one startup check. Count them to
+    /// distinguish a missing receipt from a check that never reached the serving owner.
+    #[cfg(test)]
+    pub(crate) fn with_startup_receipt(
+        &self,
+        reply: Option<BootId>,
+        check: impl FnOnce(),
+    ) -> usize {
+        *super::lock(&self.startup_receipt) = Some(StartupReceiptOverride { reply, replaced: 0 });
+        check();
+        super::lock(&self.startup_receipt)
+            .take()
+            .expect("test receipt override")
+            .replaced
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_startup_receipt_override(&self, receipt: Option<BootId>) -> Option<BootId> {
+        let boot = receipt?;
+        match super::lock(&self.startup_receipt).as_mut() {
+            Some(replacement) => {
+                replacement.replaced += 1;
+                replacement.reply
+            }
+            None => Some(boot),
+        }
+    }
+
+    /// Let the public-gate test pause eligible incoming replies using the ordinary link hold.
+    #[cfg(test)]
+    pub(crate) fn watch_held_startup_receipts(
+        &self,
+        observer: Option<std::sync::mpsc::Sender<()>>,
+    ) {
+        *super::lock(&self.startup_hold_observer) = observer.map(|queued| StartupObserver {
+            queued,
+            probe: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn bind_startup_observer(
+        &self,
+        connection: u64,
+        correlation: u64,
+        deadline: std::time::Instant,
+    ) {
+        if let Some(observer) = super::lock(&self.startup_hold_observer).as_mut() {
+            observer.probe = Some((connection, correlation, deadline));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_incoming_startup_receipt(
+        &self,
+        connection: u64,
+        correlation: u64,
+    ) -> Option<std::sync::mpsc::Sender<()>> {
+        let guard = super::lock(&self.startup_hold_observer);
+        let observer = guard.as_ref()?;
+        let (conn, reply, deadline) = observer.probe?;
+        if (connection, correlation) != (conn, reply) || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        self.apply("hold all");
+        Some(observer.queued.clone())
+    }
+
     /// No faults.
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, FaultSet> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, FaultSet> {
         self.set
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -175,6 +263,15 @@ impl Faults {
         );
         self.cut.store(set.cut_control, Ordering::SeqCst);
         *self.lock() = set;
+    }
+
+    /// Hold and mute in a single nonblocking read for the startup inspection path.
+    pub(super) fn try_send_state(&self, peer: &Label) -> Option<(bool, bool)> {
+        let set = super::try_lock(&self.set)?;
+        Some((
+            set.hold_all || matches!(peer, Label::Node(node) if set.held.contains(node)),
+            set.mute,
+        ))
     }
 
     /// Whether frames to or from `peer` wait.

@@ -713,6 +713,8 @@ pub fn inbound(msg: WireMsg) -> Result<Inbound, WireError> {
 /// which no type here has).
 #[must_use]
 pub fn encode(frame: &Frame) -> Vec<u8> {
+    #[cfg(test)]
+    super::tests::ENCODE_COUNT.with(|count| count.set(count.get() + 1));
     postcard::to_stdvec(frame).expect("every wire type serialises")
 }
 
@@ -1655,6 +1657,7 @@ impl From<WireApiError> for ApiError {
             kind: error.kind,
             retry: error.retry,
             no_mutation: error.no_mutation,
+            fenced_status_id: None,
             owner_fault: ApiError::fault_from_wire(error.retry, &error.detail),
             detail: error.detail,
             retry_after: error.retry_after_millis.map(Duration::from_millis),

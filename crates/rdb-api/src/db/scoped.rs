@@ -55,13 +55,12 @@ use crate::host::{Change, Look};
 ///
 /// ```compile_fail,E0451
 /// fn forge(raw: rdb_api::TxnRequest, scope: rdb_api::Scope) -> rdb_api::ScopedSent {
-///     rdb_api::ScopedSent { request: Box::new(raw), scope, group: 0 }
+///     rdb_api::ScopedSent { request: Box::new((raw, scope)), group: 0 }
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedSent {
-    request: Box<TxnRequest>,
-    scope: Scope,
+    request: Box<(TxnRequest, Scope)>,
     group: u64,
 }
 
@@ -194,23 +193,18 @@ impl ScopedDb {
     ) -> Result<ScopedOk, ScopedPutError> {
         match answer {
             Ok(mut ok) => {
-                let request = ok.sent.clone();
+                let request = Box::new(((*ok.sent).clone(), self.scope.clone()));
                 ok.sent.conditions.clear();
                 ok.sent.mutations.clear();
                 Ok(ScopedOk {
                     ok,
-                    sent: ScopedSent {
-                        request,
-                        scope: self.scope.clone(),
-                        group,
-                    },
+                    sent: ScopedSent { request, group },
                 })
             }
             Err(PutError { error, request }) => Err(ScopedPutError {
                 error,
                 sent: request.map(|request| ScopedSent {
-                    request,
-                    scope: self.scope.clone(),
+                    request: Box::new((*request, self.scope.clone())),
                     group,
                 }),
             }),
@@ -406,15 +400,14 @@ impl ScopedDb {
     pub async fn status_of(&self, sent: &ScopedSent) -> Result<TxnStatus, ApiError> {
         self.own(sent)?;
         let (db, affinity) = (Arc::clone(&self.db), self.affinity(sent.group));
-        let (request, generation) = (
-            sent.request.identity.request,
-            sent.request.expected_generation,
-        );
+        let (request, _) = sent.request.as_ref();
+        let (request, generation) = (request.identity.request, request.expected_generation);
         read_answer(blocking(move || db.status_in(affinity, request, generation)).await)
     }
 
     fn own(&self, sent: &ScopedSent) -> Result<(), ApiError> {
-        if sent.scope == self.scope {
+        let (_, scope) = sent.request.as_ref();
+        if scope == &self.scope {
             Ok(())
         } else {
             Err(ApiError::invalid(
@@ -438,7 +431,7 @@ impl ScopedDb {
     ) -> Result<ScopedOk, ScopedPutError> {
         self.own(&sent).map_err(refused)?;
         let (db, group) = (Arc::clone(&self.db), sent.group);
-        let request = *sent.request;
+        let (request, _) = *sent.request;
         let kept = request.clone();
         let answer = reused_answer(
             blocking(move || db.resend_within(request, deadline)).await,

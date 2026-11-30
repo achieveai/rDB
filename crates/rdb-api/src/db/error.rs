@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use rdb_core::contracts::errors::{ErrorKind, RdbError, RetryRule};
-use rdb_core::contracts::ids::{NodeId, PartitionId};
+use rdb_core::contracts::ids::{NodeId, PartitionId, RequestId};
 
 /// A failed call, with the §5.4 name and what the caller may do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +27,9 @@ pub struct ApiError {
     /// sends, so an answer that crossed a link never carries it. Set it with
     /// [`Self::too_large_refusal`].
     pub too_large: Option<TooLarge>,
+    /// A locally fenced submission's ID when its outcome is uncertain. Kept locally so the
+    /// caller can query status without receiving a payload that could be replayed unfenced.
+    pub(crate) fenced_status_id: Option<RequestId>,
     /// Whether the owner's node faulted, so a call can succeed once another node takes the
     /// partition over (#134). Set by [`Self::owner_fault`] only, and on an answer that crossed a
     /// link when it is `NotWired` and its detail starts with that constructor's
@@ -284,6 +287,7 @@ impl ApiError {
             detail: detail.into(),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         }
     }
@@ -298,6 +302,7 @@ impl ApiError {
             detail: error.to_string(),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         }
     }
@@ -340,6 +345,7 @@ impl ApiError {
             ),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         }
     }
@@ -362,6 +368,7 @@ impl ApiError {
             ),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         }
     }
@@ -385,6 +392,7 @@ impl ApiError {
             ),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         }
     }
@@ -412,6 +420,7 @@ impl ApiError {
             ),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         }
     }
@@ -434,6 +443,7 @@ impl ApiError {
             ),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         }
     }
@@ -444,6 +454,7 @@ impl ApiError {
     #[must_use]
     pub fn owner_fault(detail: &str) -> Self {
         Self {
+            fenced_status_id: None,
             owner_fault: true,
             detail: format!("{HOST_FAULT}{detail}"),
             ..Self::host_error(String::new())
@@ -466,6 +477,7 @@ impl ApiError {
             detail,
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         }
     }
@@ -526,6 +538,12 @@ impl ApiError {
     pub fn next_step(&self) -> Option<&'static str> {
         let write_unknown =
             self.kind == ErrorKind::UnknownOutcome && self.retry == RetryRule::QueryStatus;
+        if write_unknown && self.fenced_status_id.is_some() {
+            return Some(
+                "ask `Db::status_in` with the original group and `PutError::status_request_id`; \
+                 the fenced write may have applied",
+            );
+        }
         let reopen = self.detail.ends_with(OPEN_AGAIN) && !write_unknown;
         if reopen
             || self.detail.ends_with(RUN_AGAIN)
@@ -562,6 +580,13 @@ impl ApiError {
         // not a damaged entry of the caller's (`step_for(CorruptHistory)` says to write over
         // its key): only a takeover helps, so it gets the owner-fault step whatever its kind.
         if self.is_host_fault() {
+            if self.fenced_status_id.is_some() {
+                return Some(
+                    "keep this Db's log and report the owner fault; once another node takes over, \
+                     wait for `Db::wait_ready`, then ask `Db::status_in` with the original group \
+                     and `PutError::status_request_id`; the fenced write may have applied",
+                );
+            }
             return Some(owner_fault_step(self.no_mutation));
         }
         Some(step_for(self.kind, self.retry, self.no_mutation))
@@ -1275,6 +1300,22 @@ mod tests {
         reopen.detail = format!("stuck; {OPEN_AGAIN}");
         let kept = reopen.clone().for_barrier();
         assert_eq!(kept.detail, reopen.detail, "its own step stays last");
+    }
+
+    #[test]
+    fn owner_fault_after_a_fenced_write_names_its_group_and_status_id() {
+        let ordinary = ApiError::owner_fault("storage stopped");
+        let ordinary_step = ordinary.next_step().unwrap();
+        assert!(ordinary_step.contains("`Db::status`"));
+        let fenced = ApiError {
+            fenced_status_id: Some(RequestId(42)),
+            ..ordinary
+        };
+        let step = fenced.next_step().unwrap();
+        assert!(step.contains("`Db::wait_ready`"));
+        assert!(step.contains("`Db::status_in` with the original group"));
+        assert!(step.contains("`PutError::status_request_id`"));
+        assert!(!step.contains("`Db::resend`"));
     }
 
     /// PR #129 review, #134: a host fault says retrying at this node will not help, and, if the

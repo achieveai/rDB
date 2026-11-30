@@ -65,7 +65,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use rdb_core::contracts::ids::{BootId, NodeId};
+use rdb_core::contracts::ids::{BootId, NodeId, PartitionId};
 use rdb_core::contracts::time::Tick;
 use rdb_core::contracts::transport::LinkFault;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -259,7 +259,20 @@ pub enum LinkState {
 /// A proxied call's waiter.
 enum Waiter {
     Answer(mpsc::Sender<Answer>),
-    Status(mpsc::Sender<NodeStatus>),
+    Status(mpsc::Sender<NodeStatus>, Option<mpsc::Sender<BootId>>),
+}
+
+struct StartupProbe {
+    to: NodeId,
+    partition: PartitionId,
+    correlation: u64,
+    deadline: Instant,
+}
+
+/// Normal frames stay in order until release. A startup inspection also expires.
+enum HeldFrame {
+    Ordinary(Frame, Option<BootId>),
+    Inspect(StartupProbe),
 }
 
 /// One live connection.
@@ -272,7 +285,7 @@ struct Conn {
     pending: Mutex<BTreeMap<u64, Waiter>>,
     next: AtomicU64,
     /// Frames a hold keeps back, oldest first.
-    held: Mutex<VecDeque<Frame>>,
+    held: Mutex<VecDeque<HeldFrame>>,
     faults: Arc<Faults>,
     /// Run once between the two halves of [`close`], so a row can place a call in between.
     #[cfg(test)]
@@ -290,42 +303,126 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Nonblocking access for the deadline-bound startup probe.
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 impl Conn {
-    /// Send `frame`, unless a hold keeps it back. Order is kept: once anything is held, every
-    /// later frame waits behind it.
     fn out(&self, frame: Frame) {
-        let mut held = lock(&self.held);
-        if !held.is_empty() || self.faults.holds(&self.peer) {
-            held.push_back(frame);
-            return;
-        }
-        self.write(&frame);
+        self.out_with_receipt(frame, None);
     }
 
-    fn write(&self, frame: &Frame) {
+    /// Queue unencoded frames in order. Keep any boot receipt with its status reply.
+    fn out_with_receipt(&self, frame: Frame, receipt: Option<BootId>) {
+        let mut held = lock(&self.held);
+        if !held.is_empty() || self.faults.holds(&self.peer) {
+            held.push_back(HeldFrame::Ordinary(frame, receipt));
+            return;
+        }
+        self.write(&frame, receipt);
+    }
+
+    fn write(&self, frame: &Frame, receipt: Option<BootId>) {
         if self.faults.muted() {
             return;
         }
-        let body = wire::encode(frame);
+        let mut message = envelope(frame);
+        message.confirmed_peer_boot = receipt.map(|boot| boot.0);
         let sent = lock(&self.tx)
             .as_ref()
-            .is_some_and(|tx| tx.send(Envelope { body: body.into() }).is_ok());
+            .is_some_and(|tx| tx.send(message).is_ok());
         if !sent {
             tracing::debug!(peer = %self.peer, conn = self.id, "net_write_after_close");
         }
     }
 
-    /// Send what a hold kept, if the hold is lifted.
+    /// A startup probe can retry a busy link. Never block behind a backlog or its release.
+    fn try_inspect(&self, probe: StartupProbe) -> Option<()> {
+        let mut held = try_lock(&self.held)?;
+        let (hold, mute) = self.faults.try_send_state(&self.peer)?;
+        if mute {
+            return None;
+        }
+        let tx = try_lock(&self.tx)?;
+        let Some(tx) = tx.as_ref().filter(|tx| !tx.is_closed()) else {
+            self.log_closed_probe(probe.correlation);
+            return None;
+        };
+        if hold || !held.is_empty() {
+            if Instant::now() >= probe.deadline {
+                return None;
+            }
+            held.push_back(HeldFrame::Inspect(probe));
+            return Some(());
+        }
+        self.send_inspect(tx, &probe)
+    }
+
+    fn send_inspect(&self, tx: &UnboundedSender<Envelope>, probe: &StartupProbe) -> Option<()> {
+        let request = envelope(&Frame::Msg(WireMsg::Inspect {
+            to: probe.to,
+            partition: probe.partition,
+            reply: probe.correlation,
+        }));
+        if Instant::now() >= probe.deadline {
+            return None;
+        }
+        if tx.send(request).is_err() {
+            self.log_closed_probe(probe.correlation);
+            return None;
+        }
+        Some(())
+    }
+
+    fn log_closed_probe(&self, correlation: u64) {
+        tracing::debug!(peer = %self.peer, conn = self.id, correlation, "net_startup_probe_link_closed");
+    }
+
     fn release(&self) {
         let mut held = lock(&self.held);
         if held.is_empty() || self.faults.holds(&self.peer) {
             return;
         }
         let released = held.len();
-        while let Some(frame) = held.pop_front() {
-            self.write(&frame);
+        let mut unsent = Vec::new();
+        while let Some(entry) = held.pop_front() {
+            match entry {
+                HeldFrame::Ordinary(frame, receipt) => self.write(&frame, receipt),
+                HeldFrame::Inspect(probe) => {
+                    if self.faults.muted()
+                        || lock(&self.tx)
+                            .as_ref()
+                            .and_then(|tx| self.send_inspect(tx, &probe))
+                            .is_none()
+                    {
+                        unsent.push(probe.correlation);
+                    }
+                }
+            }
+        }
+        drop(held);
+        if !unsent.is_empty() {
+            let mut pending = lock(&self.pending);
+            for correlation in unsent {
+                pending.remove(&correlation);
+            }
         }
         tracing::info!(peer = %self.peer, released, "net_hold_released_out");
+    }
+
+    fn inspect(&self, to: NodeId, partition: PartitionId, reply: mpsc::Sender<NodeStatus>) {
+        let correlation = self.correlation();
+        lock(&self.pending).insert(correlation, Waiter::Status(reply, None));
+        self.out(Frame::Msg(WireMsg::Inspect {
+            to,
+            partition,
+            reply: correlation,
+        }));
     }
 
     fn correlation(&self) -> u64 {
@@ -677,8 +774,8 @@ impl Net {
             .and_then(|route| route.conn.as_ref().map(|conn| conn.id))
     }
 
-    pub(crate) fn is_node(&self, node: NodeId) -> bool {
-        self.shared.label == Label::Node(node)
+    pub(crate) fn is_node_boot(&self, node: NodeId, boot: BootId) -> bool {
+        self.shared.label == Label::Node(node) && self.shared.boot == boot
     }
 
     /// The boot of a declared member on this exact, currently active data-node connection.
@@ -692,6 +789,45 @@ impl Net {
         (route.conn.as_ref()?.id == connection)
             .then_some(route.boot)
             .flatten()
+    }
+
+    /// A status response and its boot receipt come from the same authenticated link and call.
+    /// An older peer can answer the status request but cannot supply the receipt.
+    pub(crate) fn confirmed_startup_status(
+        &self,
+        owner: NodeId,
+        partition: PartitionId,
+        deadline: Instant,
+    ) -> Option<NodeStatus> {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let (reply, status) = mpsc::channel();
+        let (confirmed, boot) = mpsc::channel();
+        {
+            let routes = try_lock(&self.shared.routes)?;
+            let conn = Arc::clone(routes.get(&owner)?.conn.as_ref()?);
+            // close() must acquire pending after removing this route. Hold pending before
+            // releasing routes so close cannot drain the waiters and then miss this one.
+            let mut pending = try_lock(&conn.pending)?;
+            drop(routes);
+            let correlation = conn.correlation();
+            conn.try_inspect(StartupProbe {
+                to: owner,
+                partition,
+                correlation,
+                deadline,
+            })?;
+            #[cfg(test)]
+            conn.faults
+                .bind_startup_observer(conn.id, correlation, deadline);
+            pending.insert(correlation, Waiter::Status(reply, Some(confirmed)));
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        #[cfg(test)]
+        tests::before_startup_receive();
+        let status = status.recv_timeout(remaining).ok()?;
+        (Instant::now() < deadline && boot.try_recv().ok()? == self.shared.boot).then_some(status)
     }
 
     /// How each node's link stands.
@@ -845,13 +981,7 @@ impl Net {
                 let Some(conn) = &route.conn else {
                     return Err(LinkFault::Unreachable);
                 };
-                let correlation = conn.correlation();
-                lock(&conn.pending).insert(correlation, Waiter::Status(reply));
-                conn.out(Frame::Msg(WireMsg::Inspect {
-                    to,
-                    partition,
-                    reply: correlation,
-                }));
+                conn.inspect(to, partition, reply);
                 Ok(())
             }
         }
@@ -907,7 +1037,7 @@ impl Net {
         );
         let (tx, rx) = mpsc::channel();
         let correlation = conn.correlation();
-        lock(&conn.pending).insert(correlation, Waiter::Status(tx));
+        lock(&conn.pending).insert(correlation, Waiter::Status(tx, None));
         let handled = handle(
             &self.shared,
             &conn,
@@ -915,6 +1045,7 @@ impl Net {
                 correlation,
                 reply: WireReply::Status(Box::new(status)),
             },
+            None,
             None,
         );
         (handled, rx)
@@ -1223,21 +1354,48 @@ fn new_conn(shared: &Shared, peer: Label, tx: UnboundedSender<Envelope>) -> Opti
     Some(conn)
 }
 
+/// Arm the test hold only for the live request that the caller asked to observe.
+#[cfg(test)]
+fn startup_hold_observer(
+    shared: &Shared,
+    conn: &Conn,
+    frame: &Frame,
+    receipt: Option<BootId>,
+) -> Option<mpsc::Sender<()>> {
+    let Frame::Reply {
+        correlation,
+        reply: WireReply::Status(_),
+    } = frame
+    else {
+        return None;
+    };
+    if receipt != Some(shared.boot)
+        || !matches!(
+            lock(&conn.pending).get(correlation),
+            Some(Waiter::Status(_, Some(_)))
+        )
+    {
+        return None;
+    }
+    conn.faults
+        .hold_incoming_startup_receipt(conn.id, *correlation)
+}
+
 /// Read `inbound` until it ends, handling each frame in order. A hold keeps frames back here
 /// too, so a held link is held both ways.
 async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envelope>) -> String {
-    let mut held: VecDeque<(Frame, Option<Instant>)> = VecDeque::new();
+    let mut held = VecDeque::new();
     let mut tick = tokio::time::interval(faults::POLL);
     let mut probe = tokio::time::interval(PROBE_PERIOD);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             next = inbound.next() => {
-                let frame = match next {
+                let (frame, receipt) = match next {
                     None => return "the peer closed the link".to_owned(),
                     Some(Err(status)) => return format!("link error: {status}"),
                     Some(Ok(envelope)) => match wire::decode(&envelope.body) {
-                        Ok(frame) => frame,
+                        Ok(frame) => (frame, envelope.confirmed_peer_boot.map(BootId)),
                         Err(error) => return error.to_string(),
                     },
                 };
@@ -1248,6 +1406,8 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                 if shared.faults.muted() {
                     continue;
                 }
+                #[cfg(test)]
+                let observer = startup_hold_observer(&shared, &conn, &frame, receipt);
                 if !held.is_empty() || shared.faults.holds(&conn.peer) {
                     // A hold keeps data back, never the clock exchange: the peer's silence
                     // timer knows nothing of this side's hold, so a probe held past
@@ -1256,15 +1416,19 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                     // a round is never widened by it and its echo is a true clock sample.
                     match frame {
                         frame @ (Frame::ClockProbe { .. } | Frame::ClockEcho { .. }) => {
-                            if let Err(reason) = handle(&shared, &conn, frame, None) {
+                            if let Err(reason) = handle(&shared, &conn, frame, None, None) {
                                 return reason;
                             }
                         }
-                        frame => held.push_back((frame, peer_inspection)),
+                        frame => {
+                            held.push_back((frame, peer_inspection, receipt));
+                            #[cfg(test)]
+                            if let Some(observer) = observer { let _ = observer.send(()); }
+                        }
                     }
                     continue;
                 }
-                if let Err(reason) = handle(&shared, &conn, frame, peer_inspection) {
+                if let Err(reason) = handle(&shared, &conn, frame, peer_inspection, receipt) {
                     return reason;
                 }
             }
@@ -1277,7 +1441,7 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                 }
                 let id = conn.probe_sent.fetch_add(1, Ordering::Relaxed) + 1;
                 // Written straight to the stream, never behind a hold: see `echo`.
-                conn.write(&Frame::ClockProbe { id, sent: shared.clock.now() });
+                conn.write(&Frame::ClockProbe { id, sent: shared.clock.now() }, None);
                 if let Some(guard) = shared.clock.guard() {
                     guard.refresh();
                 }
@@ -1287,8 +1451,8 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                     continue;
                 }
                 let released = held.len();
-                while let Some((frame, peer_inspection)) = held.pop_front() {
-                    if let Err(reason) = handle(&shared, &conn, frame, peer_inspection) {
+                while let Some((frame, peer_inspection, receipt)) = held.pop_front() {
+                    if let Err(reason) = handle(&shared, &conn, frame, peer_inspection, receipt) {
                         return reason;
                     }
                 }
@@ -1302,11 +1466,14 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
 /// hold or held data: the echo is the peer's liveness, and a queued one would also widen the
 /// peer's round.
 fn echo(shared: &Shared, conn: &Conn, id: u64, sent: Tick) {
-    conn.write(&Frame::ClockEcho {
-        id,
-        sent,
-        at: shared.clock.now(),
-    });
+    conn.write(
+        &Frame::ClockEcho {
+            id,
+            sent,
+            at: shared.clock.now(),
+        },
+        None,
+    );
 }
 
 /// Take the echo of probe `id` as liveness, if it answers a probe this side sent and has not
@@ -1328,6 +1495,7 @@ fn handle(
     conn: &Arc<Conn>,
     frame: Frame,
     peer_inspection: Option<Instant>,
+    confirmed_peer_boot: Option<BootId>,
 ) -> Result<(), String> {
     match frame {
         Frame::Msg(msg) => {
@@ -1343,9 +1511,12 @@ fn handle(
                 (Waiter::Answer(tx), WireReply::Answer(answer)) => {
                     let _ = tx.send(answer.land());
                 }
-                (Waiter::Status(tx), WireReply::Status(status)) => {
+                (Waiter::Status(tx, confirmed), WireReply::Status(status)) => {
                     match NodeStatus::try_from(*status) {
                         Ok(status) => {
+                            if let (Some(sender), Some(boot)) = (confirmed, confirmed_peer_boot) {
+                                let _ = sender.send(boot);
+                            }
                             let _ = tx.send(status);
                         }
                         // The waiter is dropped, so the caller's channel closes now; the link
@@ -1671,12 +1842,14 @@ fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg, peer_inspection
             reply,
         } => {
             let (tx, rx) = mpsc::channel();
+            let (confirmation_tx, confirmation_rx) = mpsc::channel();
             let inspection = match (&conn.peer, peer_inspection) {
                 (Label::Node(peer), Some(received)) => Msg::InspectPeer {
                     partition,
                     peer: *peer,
                     connection: conn.id,
                     received,
+                    confirmed: confirmation_tx,
                     reply: tx,
                 },
                 _ => Msg::Inspect {
@@ -1699,10 +1872,14 @@ fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg, peer_inspection
                     Ok(status) => WireReply::Status(Box::new(wire::WireNodeStatus::from(&status))),
                     Err(_) => WireReply::Dropped,
                 };
-                conn.out(Frame::Reply {
+                let frame = Frame::Reply {
                     correlation: reply,
                     reply: reply_frame,
-                });
+                };
+                let receipt = confirmation_rx.try_recv().ok();
+                #[cfg(test)]
+                let receipt = conn.faults.apply_startup_receipt_override(receipt);
+                conn.out_with_receipt(frame, receipt);
             });
         }
     }
@@ -1723,6 +1900,7 @@ fn undecodable_call(to: NodeId, error: &str) -> ApiError {
         ),
         retry_after: None,
         too_large: None,
+        fenced_status_id: None,
         owner_fault: false,
     }
 }
@@ -1762,6 +1940,7 @@ fn own_hello(shared: &Shared) -> Hello {
 fn envelope(frame: &Frame) -> Envelope {
     Envelope {
         body: wire::encode(frame).into(),
+        confirmed_peer_boot: None,
     }
 }
 

@@ -112,6 +112,12 @@ starts it, and waits for a leader — no hand-written TOML required. `down` stop
 re-checks health, `logs -Node/--node <n>` tails a node's JSONL, `clean` removes it. See
 [`docs/quickstart-local.md`](docs/quickstart-local.md).
 
+### Sandbox pilot on three machines
+
+Run one control voter and one Gateway with an embedded rDB replica on each
+machine. The [three-machine guide](docs/rdb/sbx-three-host.md) covers bootstrapping,
+checking all three durable copies, and rejoining after a service stop.
+
 ## Embedding the library
 
 An embedding application builds a `ConfigNode` directly instead of running the daemon. This is

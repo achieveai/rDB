@@ -4140,6 +4140,7 @@ fn unavailable(detail: String, retry: RetryRule, no_mutation: bool) -> ApiError 
         detail: format!("control store: {detail}; {tail}"),
         retry_after: None,
         too_large: None,
+        fenced_status_id: None,
         owner_fault: false,
     }
 }
@@ -4421,6 +4422,7 @@ impl From<PromoteError> for ApiError {
             detail: error.to_string(),
             retry_after: None,
             too_large: None,
+            fenced_status_id: None,
             owner_fault: false,
         }
     }
