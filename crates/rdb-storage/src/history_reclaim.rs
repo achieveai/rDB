@@ -442,69 +442,76 @@ mod unix {
 
         #[config_log::retcd_test]
         fn refused_or_failed_admission_leaves_expired_files_in_place() {
-            let dir = config_testkit::fs::temp_dir();
-            let identity = (PartitionId(7), Generation(3));
-            let db = expired_history(dir.path(), identity);
-            let data_files = || {
-                db.live_files()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|f| {
-                        f.column_family_name == CF_HISTORY && f.num_entries > f.num_deletions
-                    })
-                    .map(|f| f.name)
-                    .collect::<std::collections::BTreeSet<_>>()
-            };
-            let before = data_files();
-            assert!(!before.is_empty());
-            for answer in [Ok(false), Err("headroom unknown".to_owned())] {
-                let result =
-                    compact_history(&db, dir.path(), identity, Seq(2), 0, |_| answer.clone());
-                assert_eq!(result, answer);
-                assert_eq!(data_files(), before);
-            }
-            // On the same writable DB, actually admitting the compaction retires those files.
-            assert!(compact_history(&db, dir.path(), identity, Seq(2), 0, |_| Ok(true)).unwrap());
-            assert!(data_files().is_disjoint(&before));
+            with_compaction_watchdog(|| {
+                let dir = config_testkit::fs::temp_dir();
+                let identity = (PartitionId(7), Generation(3));
+                let db = expired_history(dir.path(), identity);
+                let data_files = || {
+                    db.live_files()
+                        .unwrap()
+                        .into_iter()
+                        .filter(|f| {
+                            f.column_family_name == CF_HISTORY && f.num_entries > f.num_deletions
+                        })
+                        .map(|f| f.name)
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                let before = data_files();
+                assert!(!before.is_empty());
+                for answer in [Ok(false), Err("headroom unknown".to_owned())] {
+                    let result =
+                        compact_history(&db, dir.path(), identity, Seq(2), 0, |_| answer.clone());
+                    assert_eq!(result, answer);
+                    assert_eq!(data_files(), before);
+                }
+                // On the same writable DB, actually admitting the compaction retires those files.
+                assert!(
+                    compact_history(&db, dir.path(), identity, Seq(2), 0, |_| Ok(true)).unwrap()
+                );
+                assert!(data_files().is_disjoint(&before));
+            });
         }
 
         #[config_log::retcd_test]
         fn refused_compaction_with_expired_files_stays_pending() {
-            let dir = config_testkit::fs::temp_dir();
-            let identity = (PartitionId(7), Generation(3));
-            drop(expired_history(dir.path(), identity));
-            // RocksDB refuses manual compaction on a read-only handle. The C binding
-            // discards that error, so the remaining expired SST is our observable signal.
-            let db = DB::open_cf_for_read_only(
-                &rocksdb::Options::default(),
-                dir.path(),
-                [CF_HISTORY],
-                false,
-            )
-            .unwrap();
-            let expected_expired: u64 = db
-                .live_files()
-                .unwrap()
-                .iter()
-                .filter(|file| {
-                    file.column_family_name == CF_HISTORY && file.num_entries > file.num_deletions
-                })
-                .map(|file| file.size as u64)
-                .sum();
-            assert!(expected_expired >= MIN_EXPIRED_TABLE_BYTES);
-            let settled =
-                compact_history(&db, dir.path(), identity, Seq(2), 0, |_| Ok(true)).unwrap();
-            assert!(!settled);
-            let events = config_testkit::logs::lines_for_current_test(
-                module_path!(),
-                "refused_compaction_with_expired_files_stays_pending",
-            );
-            let remaining: Vec<_> = events
-                .iter()
-                .filter(|event| event["@m"] == "history_reclaim_expired_tables_remain")
-                .map(|event| event["remaining_expired_bytes"].as_u64())
-                .collect();
-            assert_eq!(remaining, [Some(expected_expired)]);
+            with_compaction_watchdog(|| {
+                let dir = config_testkit::fs::temp_dir();
+                let identity = (PartitionId(7), Generation(3));
+                drop(expired_history(dir.path(), identity));
+                // RocksDB refuses manual compaction on a read-only handle. The C binding
+                // discards that error, so the remaining expired SST is our observable signal.
+                let db = DB::open_cf_for_read_only(
+                    &rocksdb::Options::default(),
+                    dir.path(),
+                    [CF_HISTORY],
+                    false,
+                )
+                .unwrap();
+                let expected_expired: u64 = db
+                    .live_files()
+                    .unwrap()
+                    .iter()
+                    .filter(|file| {
+                        file.column_family_name == CF_HISTORY
+                            && file.num_entries > file.num_deletions
+                    })
+                    .map(|file| file.size as u64)
+                    .sum();
+                assert!(expected_expired >= MIN_EXPIRED_TABLE_BYTES);
+                let settled =
+                    compact_history(&db, dir.path(), identity, Seq(2), 0, |_| Ok(true)).unwrap();
+                assert!(!settled);
+                let events = config_testkit::logs::lines_for_current_test(
+                    module_path!(),
+                    "refused_compaction_with_expired_files_stays_pending",
+                );
+                let remaining: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["@m"] == "history_reclaim_expired_tables_remain")
+                    .map(|event| event["remaining_expired_bytes"].as_u64())
+                    .collect();
+                assert_eq!(remaining, [Some(expected_expired)]);
+            });
         }
 
         fn seed_floor(engine: &mut RocksEngine, id: Identity) -> TrimFloor {
@@ -531,6 +538,57 @@ mod unix {
 
         fn worker_timeout() -> std::time::Duration {
             std::time::Duration::from_secs(5) * config_testkit::poll::deadline_scale()
+        }
+
+        // RocksDB joins native pool threads during process exit. A timed-out Rust
+        // thread alone would still let a stuck compaction hang the whole test binary.
+        fn with_compaction_watchdog(work: impl FnOnce()) {
+            use std::{fs, process::Command, time::Duration};
+
+            const CHILD_DIR: &str = "RDB_HISTORY_COMPACTION_TEST_CHILD_DIR";
+            if let Some(dir) = std::env::var_os(CHILD_DIR) {
+                work();
+                fs::write(Path::new(&dir).join("completed"), []).unwrap();
+                return;
+            }
+            let dir = config_testkit::fs::temp_dir();
+            let output_path = dir.path().join("child-output");
+            let output = fs::File::create(&output_path).unwrap();
+            let current = std::thread::current();
+            let test = current.name().expect("libtest names its test thread");
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--test-threads=1"])
+                .env(CHILD_DIR, dir.path())
+                .env("RETCD_TEST_DATA_DIR", dir.path())
+                .stdout(output.try_clone().unwrap())
+                .stderr(output)
+                .spawn()
+                .expect("start native compaction test");
+            let wait = |child: &mut std::process::Child| {
+                let until = Instant::now() + worker_timeout();
+                loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        return Some(status);
+                    }
+                    if Instant::now() >= until {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let Some(status) = wait(&mut child) else {
+                child.kill().expect("kill timed-out native compaction test");
+                let reaped = wait(&mut child);
+                panic!(
+                    "native compaction test {test} timed out; child exit: {reaped:?}\n{}",
+                    fs::read_to_string(&output_path).unwrap()
+                );
+            };
+            assert!(
+                status.success() && dir.path().join("completed").is_file(),
+                "native compaction test {test} exited {status}: {}",
+                fs::read_to_string(output_path).unwrap()
+            );
         }
 
         fn inject_completion(

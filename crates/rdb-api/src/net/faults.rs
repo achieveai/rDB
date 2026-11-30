@@ -130,6 +130,13 @@ struct StartupReceiptOverride {
     replaced: usize,
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct StartupObserver {
+    queued: std::sync::mpsc::Sender<()>,
+    probe: Option<(u64, u64, std::time::Instant)>,
+}
+
 /// The faults one node applies, shared by its links and its control store.
 #[derive(Debug, Default)]
 pub struct Faults {
@@ -139,7 +146,7 @@ pub struct Faults {
     #[cfg(test)]
     startup_receipt: Mutex<Option<StartupReceiptOverride>>,
     #[cfg(test)]
-    startup_hold_observer: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    startup_hold_observer: Mutex<Option<StartupObserver>>,
     /// The last file text, so a change is logged once.
     last: Mutex<String>,
 }
@@ -179,14 +186,38 @@ impl Faults {
         &self,
         observer: Option<std::sync::mpsc::Sender<()>>,
     ) {
-        *super::lock(&self.startup_hold_observer) = observer;
+        *super::lock(&self.startup_hold_observer) = observer.map(|queued| StartupObserver {
+            queued,
+            probe: None,
+        });
     }
 
     #[cfg(test)]
-    pub(super) fn hold_incoming_startup_receipt(&self) -> Option<std::sync::mpsc::Sender<()>> {
-        let observer = super::lock(&self.startup_hold_observer).clone()?;
+    pub(super) fn bind_startup_observer(
+        &self,
+        connection: u64,
+        correlation: u64,
+        deadline: std::time::Instant,
+    ) {
+        if let Some(observer) = super::lock(&self.startup_hold_observer).as_mut() {
+            observer.probe = Some((connection, correlation, deadline));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_incoming_startup_receipt(
+        &self,
+        connection: u64,
+        correlation: u64,
+    ) -> Option<std::sync::mpsc::Sender<()>> {
+        let guard = super::lock(&self.startup_hold_observer);
+        let observer = guard.as_ref()?;
+        let (conn, reply, deadline) = observer.probe?;
+        if (connection, correlation) != (conn, reply) || std::time::Instant::now() >= deadline {
+            return None;
+        }
         self.apply("hold all");
-        Some(observer)
+        Some(observer.queued.clone())
     }
 
     /// No faults.
@@ -195,7 +226,7 @@ impl Faults {
         Arc::new(Self::default())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, FaultSet> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, FaultSet> {
         self.set
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

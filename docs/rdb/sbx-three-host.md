@@ -80,9 +80,10 @@ On each voter, create this layout. The voter resolves relative paths from
     └── voter-N.key
 ```
 
-On each voter, stage the three manifest files in a private directory. From the
-operator's `certs/control/`, copy `ca.pem` and that voter's certificate and key
-into the same staging directory. Keep the signing keys on the operator machine.
+Copy `manifest.toml`, `manifest.sig` and `manifest.pub` from the operator directory
+to a private staging directory on each voter. From the operator's `certs/control/`,
+copy `ca.pem` and that voter's certificate and key into the same staging directory.
+Keep the signing keys on the operator machine.
 
 Save this block as `voter.toml` in the staging directory. Set the ID, IP and certificate
 filenames for that voter.
@@ -124,23 +125,25 @@ prefix = ""
 access = ["read", "write"]
 ```
 
-From that directory, install the files as root. Set `voter_group` to the
-service account's dedicated group and `n` to this voter's ID. The group can
-read the key and traverse both directories. The service account must also own
-its data and log directories.
+From the staging directory, install the files and prepare the writable directories.
+Set `voter_user` and `voter_group` to the service account and its dedicated group.
+Set `n` to this voter's ID.
 
 ```bash
 n=1
+voter_user=rdb
 voter_group=rdb
 config_dir=/etc/rdb-pilot
 sudo install -d -o root -g "$voter_group" -m 0750 "$config_dir" "$config_dir/control"
 sudo install -o root -g "$voter_group" -m 0640 voter.toml policy.toml manifest.toml manifest.sig manifest.pub "$config_dir/"
 sudo install -o root -g "$voter_group" -m 0640 ca.pem "voter-$n.pem" "voter-$n.key" "$config_dir/control/"
+sudo install -d -o root -g "$voter_group" -m 0750 /var/lib/rdb-pilot /var/log/rdb-pilot
+sudo install -d -o "$voter_user" -g "$voter_group" -m 0700 /var/lib/rdb-pilot/control /var/log/rdb-pilot/control
 ```
 
 ## Start and restart
 
-1. Start voters 2 and 3 with this command. Start voter 1 with the same command
+1. As the voter service account, start voters 2 and 3 with this command. Start voter 1 with the same command
    plus `--form` for its first boot on an empty disk. Use the original disks
    and the command below on every later start.
 

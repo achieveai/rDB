@@ -713,6 +713,8 @@ pub fn inbound(msg: WireMsg) -> Result<Inbound, WireError> {
 /// which no type here has).
 #[must_use]
 pub fn encode(frame: &Frame) -> Vec<u8> {
+    #[cfg(test)]
+    super::tests::ENCODE_COUNT.with(|count| count.set(count.get() + 1));
     postcard::to_stdvec(frame).expect("every wire type serialises")
 }
 
