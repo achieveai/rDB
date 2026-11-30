@@ -4465,11 +4465,15 @@ fn startup_rejoin_requires_a_receipt_for_the_callers_boot() {
         (Some(BootId(10)), false),
         (Some(BootId(11)), true),
     ] {
-        std::thread::scope(|scope| {
-            let net_ref = &net;
-            let deadline = std::time::Instant::now() + PATIENCE;
-            let inspect = scope.spawn(move || {
-                net_ref.confirmed_startup_status(NodeId(2), PartitionId(1), deadline)
+        {
+            let (done, result) = mpsc::channel();
+            let net_client = Arc::clone(&net);
+            let patience = crate::host::test_patience(PATIENCE);
+            let deadline = std::time::Instant::now() + patience;
+            std::thread::spawn(move || {
+                let status =
+                    net_client.confirmed_startup_status(NodeId(2), PartitionId(1), deadline);
+                let _ = done.send(status.is_some());
             });
             let request = loop {
                 match outgoing.try_recv() {
@@ -4492,10 +4496,8 @@ fn startup_rejoin_requires_a_receipt_for_the_callers_boot() {
                 correlation,
                 reply: WireReply::Status(Box::new(wire::WireNodeStatus::from(&status()))),
             };
-            let mut envelope = super::envelope(&legacy);
-            envelope.confirmed_peer_boot = receipt.map(|boot| boot.0);
             conn.faults.apply("hold all");
-            conn.out_envelope(envelope);
+            conn.out_with_receipt(legacy.clone(), receipt);
             assert!(matches!(
                 outgoing.try_recv(),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty)
@@ -4515,50 +4517,76 @@ fn startup_rejoin_requires_a_receipt_for_the_callers_boot() {
                 response.confirmed_peer_boot.map(BootId),
             )
             .expect("status delivered");
-            assert_eq!(inspect.join().unwrap().is_some(), allowed);
-        });
+            assert_eq!(
+                result.recv_timeout(patience).expect("inspection finished"),
+                allowed
+            );
+        }
     }
 }
 
-/// Dispatch can hold the caller past its deadline. Even a matching answer already
-/// waiting in the channel cannot authorize a late startup reopen.
-#[test]
-fn startup_inspection_keeps_its_original_deadline_through_dispatch() {
-    use std::time::Instant;
-    let (_rt, net) = shutdown_rig();
-    let (id, _outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
-    let conn = super::lock(&net.shared.conns)[&id].clone();
-    std::thread::scope(|scope| {
-        let dispatch = super::lock(&conn.held);
-        let deadline = Instant::now() + crate::host::test_patience(Duration::from_millis(500));
-        let net_ref = &net;
-        let inspect = scope
-            .spawn(move || net_ref.confirmed_startup_status(NodeId(2), PartitionId(1), deadline));
-        let correlation = loop {
-            if let Some(id) = super::lock(&conn.pending).keys().next().copied() {
-                break id;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "inspection never entered dispatch"
-            );
-            std::thread::yield_now();
-        };
-        super::handle(
-            &net.shared,
-            &conn,
-            Frame::Reply {
-                correlation,
-                reply: WireReply::Status(Box::new(wire::WireNodeStatus::from(&status()))),
-            },
-            None,
-            Some(BootId(11)),
-        )
-        .unwrap();
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        drop(dispatch);
-        assert!(inspect.join().unwrap().is_none());
+/// Run on another thread so a regression that blocks on a held mutex fails its
+/// watchdog and unwinds the lock holder. Return the caller's own elapsed time.
+fn timed_startup_refusal(net: &Arc<Net>, budget: Duration) -> Duration {
+    let net = Arc::clone(net);
+    let (done, answer) = mpsc::channel();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let refused = net
+            .confirmed_startup_status(NodeId(2), PartitionId(1), start + budget)
+            .is_none();
+        let _ = done.send((refused, start.elapsed()));
     });
+    let (refused, elapsed) = answer
+        .recv_timeout(crate::host::test_patience(PATIENCE))
+        .expect("startup inspection blocked");
+    assert!(refused);
+    elapsed
+}
+
+#[test]
+fn startup_inspection_refuses_a_contended_route_within_its_budget() {
+    let (_rt, net) = shutdown_rig();
+    let (_id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
+    let budget = crate::host::test_patience(Duration::from_millis(500));
+    let _route = super::lock(&net.shared.routes);
+    assert!(timed_startup_refusal(&net, budget) < budget);
+    assert!(matches!(
+        outgoing.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn startup_inspection_refuses_a_contended_dispatch_within_its_budget() {
+    let (_rt, net) = shutdown_rig();
+    let (id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
+    let conn = super::lock(&net.shared.conns)[&id].clone();
+    let budget = crate::host::test_patience(Duration::from_millis(500));
+    let _dispatch = super::lock(&conn.held);
+    assert!(timed_startup_refusal(&net, budget) < budget);
+    assert!(super::lock(&conn.pending).is_empty());
+    assert!(matches!(
+        outgoing.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn startup_inspection_refuses_an_expired_deadline_without_dispatch() {
+    let (_rt, net) = shutdown_rig();
+    let (id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
+    let conn = super::lock(&net.shared.conns)[&id].clone();
+    let elapsed = timed_startup_refusal(&net, Duration::ZERO);
+    assert!(
+        elapsed < crate::host::test_patience(Duration::from_millis(100)),
+        "expired call took {elapsed:?}"
+    );
+    assert!(super::lock(&conn.pending).is_empty());
+    assert!(matches!(
+        outgoing.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 /// Node 2's link on `net` is gone: no route up, no connection left, and the link's stream

@@ -138,6 +138,8 @@ pub struct Faults {
     client_requests: AtomicU64,
     #[cfg(test)]
     startup_receipt: Mutex<Option<StartupReceiptOverride>>,
+    #[cfg(test)]
+    startup_hold_observer: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// The last file text, so a change is logged once.
     last: Mutex<String>,
 }
@@ -169,6 +171,22 @@ impl Faults {
             }
             None => Some(boot),
         }
+    }
+
+    /// Let the public-gate test pause eligible incoming replies using the ordinary link hold.
+    #[cfg(test)]
+    pub(crate) fn watch_held_startup_receipts(
+        &self,
+        observer: Option<std::sync::mpsc::Sender<()>>,
+    ) {
+        *super::lock(&self.startup_hold_observer) = observer;
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_incoming_startup_receipt(&self) -> Option<std::sync::mpsc::Sender<()>> {
+        let observer = super::lock(&self.startup_hold_observer).clone()?;
+        self.apply("hold all");
+        Some(observer)
     }
 
     /// No faults.
@@ -214,6 +232,15 @@ impl Faults {
         );
         self.cut.store(set.cut_control, Ordering::SeqCst);
         *self.lock() = set;
+    }
+
+    /// Hold and mute in a single nonblocking read for the startup inspection path.
+    pub(super) fn try_send_state(&self, peer: &Label) -> Option<(bool, bool)> {
+        let set = super::try_lock(&self.set)?;
+        Some((
+            set.hold_all || matches!(peer, Label::Node(node) if set.held.contains(node)),
+            set.mute,
+        ))
     }
 
     /// Whether frames to or from `peer` wait.

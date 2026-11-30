@@ -272,7 +272,7 @@ struct Conn {
     pending: Mutex<BTreeMap<u64, Waiter>>,
     next: AtomicU64,
     /// Frames a hold keeps back, oldest first.
-    held: Mutex<VecDeque<Envelope>>,
+    held: Mutex<VecDeque<(Frame, Option<BootId>)>>,
     faults: Arc<Faults>,
     /// Run once between the two halves of [`close`], so a row can place a call in between.
     #[cfg(test)]
@@ -290,26 +290,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Nonblocking access for the deadline-bound startup probe.
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 impl Conn {
-    /// Send `frame`, unless a hold keeps it back. Order is kept: once anything is held, every
-    /// later frame waits behind it.
     fn out(&self, frame: Frame) {
-        self.out_envelope(envelope(&frame));
+        self.out_with_receipt(frame, None);
     }
 
-    fn out_envelope(&self, message: Envelope) {
+    /// Queue unencoded frames in order. Keep any boot receipt with its status reply.
+    fn out_with_receipt(&self, frame: Frame, receipt: Option<BootId>) {
         let mut held = lock(&self.held);
         if !held.is_empty() || self.faults.holds(&self.peer) {
-            held.push_back(message);
+            held.push_back((frame, receipt));
             return;
         }
-        self.write(message);
+        self.write(&frame, receipt);
     }
 
-    fn write(&self, message: Envelope) {
+    fn write(&self, frame: &Frame, receipt: Option<BootId>) {
         if self.faults.muted() {
             return;
         }
+        let mut message = envelope(frame);
+        message.confirmed_peer_boot = receipt.map(|boot| boot.0);
         let sent = lock(&self.tx)
             .as_ref()
             .is_some_and(|tx| tx.send(message).is_ok());
@@ -318,28 +328,35 @@ impl Conn {
         }
     }
 
-    /// Send what a hold kept, if the hold is lifted.
+    /// A startup probe can retry a busy link. Never block behind a backlog or its release.
+    fn try_inspect(&self, frame: Frame) -> Option<()> {
+        let mut held = try_lock(&self.held)?;
+        let (hold, mute) = self.faults.try_send_state(&self.peer)?;
+        if hold || !held.is_empty() {
+            held.push_back((frame, None));
+            return Some(());
+        }
+        if mute {
+            return None;
+        }
+        try_lock(&self.tx)?.as_ref()?.send(envelope(&frame)).ok()
+    }
+
     fn release(&self) {
         let mut held = lock(&self.held);
         if held.is_empty() || self.faults.holds(&self.peer) {
             return;
         }
         let released = held.len();
-        while let Some(message) = held.pop_front() {
-            self.write(message);
+        while let Some((frame, receipt)) = held.pop_front() {
+            self.write(&frame, receipt);
         }
         tracing::info!(peer = %self.peer, released, "net_hold_released_out");
     }
 
-    fn inspect(
-        &self,
-        to: NodeId,
-        partition: PartitionId,
-        reply: mpsc::Sender<NodeStatus>,
-        confirmed: Option<mpsc::Sender<BootId>>,
-    ) {
+    fn inspect(&self, to: NodeId, partition: PartitionId, reply: mpsc::Sender<NodeStatus>) {
         let correlation = self.correlation();
-        lock(&self.pending).insert(correlation, Waiter::Status(reply, confirmed));
+        lock(&self.pending).insert(correlation, Waiter::Status(reply, None));
         self.out(Frame::Msg(WireMsg::Inspect {
             to,
             partition,
@@ -721,22 +738,25 @@ impl Net {
         partition: PartitionId,
         deadline: Instant,
     ) -> Option<NodeStatus> {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let (reply, status) = mpsc::channel();
         let (confirmed, boot) = mpsc::channel();
         {
-            let routes = match self.shared.routes.try_lock() {
-                Ok(routes) => routes,
-                Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return None,
-            };
-            if Instant::now() >= deadline {
-                return None;
-            }
-            routes
-                .get(&owner)?
-                .conn
-                .as_ref()?
-                .inspect(owner, partition, reply, Some(confirmed));
+            let routes = try_lock(&self.shared.routes)?;
+            let conn = Arc::clone(routes.get(&owner)?.conn.as_ref()?);
+            // close() must acquire pending after removing this route. Hold pending before
+            // releasing routes so close cannot drain the waiters and then miss this one.
+            let mut pending = try_lock(&conn.pending)?;
+            drop(routes);
+            let correlation = conn.correlation();
+            conn.try_inspect(Frame::Msg(WireMsg::Inspect {
+                to: owner,
+                partition,
+                reply: correlation,
+            }))?;
+            pending.insert(correlation, Waiter::Status(reply, Some(confirmed)));
         }
         let remaining = deadline.checked_duration_since(Instant::now())?;
         let status = status.recv_timeout(remaining).ok()?;
@@ -894,7 +914,7 @@ impl Net {
                 let Some(conn) = &route.conn else {
                     return Err(LinkFault::Unreachable);
                 };
-                conn.inspect(to, partition, reply, None);
+                conn.inspect(to, partition, reply);
                 Ok(())
             }
         }
@@ -1292,6 +1312,14 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                 if shared.faults.muted() {
                     continue;
                 }
+                #[cfg(test)]
+                let observer = match &frame {
+                    Frame::Reply { correlation, reply: WireReply::Status(_) }
+                        if receipt.is_some() && matches!(lock(&conn.pending).get(correlation), Some(Waiter::Status(_, Some(_)))) => {
+                            shared.faults.hold_incoming_startup_receipt()
+                        }
+                    _ => None,
+                };
                 if !held.is_empty() || shared.faults.holds(&conn.peer) {
                     // A hold keeps data back, never the clock exchange: the peer's silence
                     // timer knows nothing of this side's hold, so a probe held past
@@ -1304,7 +1332,11 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                                 return reason;
                             }
                         }
-                        frame => held.push_back((frame, peer_inspection, receipt)),
+                        frame => {
+                            held.push_back((frame, peer_inspection, receipt));
+                            #[cfg(test)]
+                            if let Some(observer) = observer { let _ = observer.send(()); }
+                        }
                     }
                     continue;
                 }
@@ -1321,7 +1353,7 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
                 }
                 let id = conn.probe_sent.fetch_add(1, Ordering::Relaxed) + 1;
                 // Written straight to the stream, never behind a hold: see `echo`.
-                conn.write(envelope(&Frame::ClockProbe { id, sent: shared.clock.now() }));
+                conn.write(&Frame::ClockProbe { id, sent: shared.clock.now() }, None);
                 if let Some(guard) = shared.clock.guard() {
                     guard.refresh();
                 }
@@ -1346,11 +1378,14 @@ async fn read(shared: Arc<Shared>, conn: Arc<Conn>, mut inbound: Streaming<Envel
 /// hold or held data: the echo is the peer's liveness, and a queued one would also widen the
 /// peer's round.
 fn echo(shared: &Shared, conn: &Conn, id: u64, sent: Tick) {
-    conn.write(envelope(&Frame::ClockEcho {
-        id,
-        sent,
-        at: shared.clock.now(),
-    }));
+    conn.write(
+        &Frame::ClockEcho {
+            id,
+            sent,
+            at: shared.clock.now(),
+        },
+        None,
+    );
 }
 
 /// Take the echo of probe `id` as liveness, if it answers a probe this side sent and has not
@@ -1749,15 +1784,14 @@ fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg, peer_inspection
                     Ok(status) => WireReply::Status(Box::new(wire::WireNodeStatus::from(&status))),
                     Err(_) => WireReply::Dropped,
                 };
-                let mut message = envelope(&Frame::Reply {
+                let frame = Frame::Reply {
                     correlation: reply,
                     reply: reply_frame,
-                });
+                };
                 let receipt = confirmation_rx.try_recv().ok();
                 #[cfg(test)]
                 let receipt = conn.faults.apply_startup_receipt_override(receipt);
-                message.confirmed_peer_boot = receipt.map(|boot| boot.0);
-                conn.out_envelope(message);
+                conn.out_with_receipt(frame, receipt);
             });
         }
     }

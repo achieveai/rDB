@@ -65,6 +65,23 @@ mod unix {
             }
         }
 
+        fn record_spawn(
+            &mut self,
+            identity: Identity,
+            floor: Seq,
+            now: Tick,
+            started: std::io::Result<Task>,
+        ) {
+            match started {
+                Ok(handle) => self.attempt = Some((identity, floor, handle)),
+                Err(error) => {
+                    self.retry_later(identity, floor, now);
+                    tracing::warn!(%error, "history_reclaim_worker_failed");
+                }
+            }
+            self.next = Some(now.plus_millis(CHECK_MILLIS));
+        }
+
         fn retry_later(&mut self, identity: Identity, floor: Seq, now: Tick) {
             let delay_millis = self
                 .retries
@@ -196,7 +213,7 @@ mod unix {
             let memtable = self.storage_options().effective_memtable_budget_bytes() as u64;
             let subscriber = tracing::dispatcher::get_default(Clone::clone);
             let parent = tracing::Span::current();
-            match std::thread::Builder::new()
+            let started = std::thread::Builder::new()
                 .name("rdb-history-reclaim".into())
                 .spawn(move || {
                     let _claim = claim;
@@ -213,14 +230,9 @@ mod unix {
                             )
                         })
                     })
-                }) {
-                Ok(handle) => self.history_reclaim.attempt = Some((identity, floor, handle)),
-                Err(error) => {
-                    self.history_reclaim.retry_later(identity, floor, now);
-                    tracing::warn!(%error, "history_reclaim_worker_failed");
-                }
-            }
-            self.history_reclaim.next = Some(now.plus_millis(CHECK_MILLIS));
+                });
+            self.history_reclaim
+                .record_spawn(identity, floor, now, started);
         }
     }
 
@@ -395,44 +407,81 @@ mod unix {
         };
         use rdb_sim::storage::history::canonical_history;
 
-        #[config_log::retcd_test]
-        fn refused_compaction_with_expired_files_stays_pending() {
+        fn expired_history(path: &Path, identity: Identity) -> DB {
             use rocksdb::{ColumnFamilyDescriptor, DBCompressionType, Options};
 
-            let dir = config_testkit::fs::temp_dir();
             let mut options = Options::default();
             options.create_if_missing(true);
             options.create_missing_column_families(true);
             options.set_compression_type(DBCompressionType::None);
             options.set_disable_auto_compactions(true);
-            let identity = (PartitionId(7), Generation(3));
             let key = encode_key(
                 identity.0,
                 identity.1,
                 Namespace::History,
                 &1u64.to_be_bytes(),
             );
-            {
-                let history_cf = ColumnFamilyDescriptor::new(CF_HISTORY, options.clone());
-                let db = DB::open_cf_descriptors(&options, dir.path(), [history_cf]).unwrap();
-                let history = db.cf_handle(CF_HISTORY).unwrap();
-                db.put_cf(history, &key, vec![1; 2 << 20]).unwrap();
-                db.flush_cf(history).unwrap();
-                db.delete_range_cf(
-                    history,
-                    key,
-                    encode_key(
-                        identity.0,
-                        identity.1,
-                        Namespace::History,
-                        &2u64.to_be_bytes(),
-                    ),
-                )
-                .unwrap();
+            let history_cf = ColumnFamilyDescriptor::new(CF_HISTORY, options.clone());
+            let db = DB::open_cf_descriptors(&options, path, [history_cf]).unwrap();
+            let history = db.cf_handle(CF_HISTORY).unwrap();
+            db.put_cf(history, &key, vec![1; 2 << 20]).unwrap();
+            db.flush_cf(history).unwrap();
+            db.delete_range_cf(
+                history,
+                key,
+                encode_key(
+                    identity.0,
+                    identity.1,
+                    Namespace::History,
+                    &2u64.to_be_bytes(),
+                ),
+            )
+            .unwrap();
+            db
+        }
+
+        #[config_log::retcd_test]
+        fn refused_or_failed_admission_leaves_expired_files_in_place() {
+            let dir = config_testkit::fs::temp_dir();
+            let identity = (PartitionId(7), Generation(3));
+            let db = expired_history(dir.path(), identity);
+            let data_files = || {
+                db.live_files()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|f| {
+                        f.column_family_name == CF_HISTORY && f.num_entries > f.num_deletions
+                    })
+                    .map(|f| f.name)
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let before = data_files();
+            assert!(!before.is_empty());
+            for answer in [Ok(false), Err("headroom unknown".to_owned())] {
+                let result =
+                    compact_history(&db, dir.path(), identity, Seq(2), 0, |_| answer.clone());
+                assert_eq!(result, answer);
+                assert_eq!(data_files(), before);
             }
+            // On the same writable DB, actually admitting the compaction retires those files.
+            assert!(compact_history(&db, dir.path(), identity, Seq(2), 0, |_| Ok(true)).unwrap());
+            assert!(data_files().is_disjoint(&before));
+        }
+
+        #[config_log::retcd_test]
+        fn refused_compaction_with_expired_files_stays_pending() {
+            let dir = config_testkit::fs::temp_dir();
+            let identity = (PartitionId(7), Generation(3));
+            drop(expired_history(dir.path(), identity));
             // RocksDB refuses manual compaction on a read-only handle. The C binding
             // discards that error, so the remaining expired SST is our observable signal.
-            let db = DB::open_cf_for_read_only(&options, dir.path(), [CF_HISTORY], false).unwrap();
+            let db = DB::open_cf_for_read_only(
+                &rocksdb::Options::default(),
+                dir.path(),
+                [CF_HISTORY],
+                false,
+            )
+            .unwrap();
             let expected_expired: u64 = db
                 .live_files()
                 .unwrap()
@@ -480,6 +529,10 @@ mod unix {
             floor
         }
 
+        fn worker_timeout() -> std::time::Duration {
+            std::time::Duration::from_secs(5) * config_testkit::poll::deadline_scale()
+        }
+
         fn inject_completion(
             engine: &mut RocksEngine,
             identity: Identity,
@@ -488,8 +541,7 @@ mod unix {
             result: fn() -> Result<bool, String>,
         ) {
             engine.history_reclaim.attempt = Some((identity, floor, std::thread::spawn(result)));
-            let deadline = Instant::now()
-                + std::time::Duration::from_secs(5) * config_testkit::poll::deadline_scale();
+            let deadline = Instant::now() + worker_timeout();
             while engine.history_reclaim.attempt.is_some() {
                 assert!(Instant::now() < deadline, "timed out collecting job");
                 engine.reclaim_history_idle(now, &[identity]);
@@ -504,8 +556,16 @@ mod unix {
                 .take()
                 .expect("scheduled cleanup");
             assert_eq!((chosen, through), (identity, floor));
-            // Finish the actual job before injecting its outcome into the scheduler.
-            task.join().unwrap().unwrap();
+            // Even if RocksDB stalls, the waiting test can exit without joining that worker.
+            let (finished, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = finished.send(task.join());
+            });
+            result
+                .recv_timeout(worker_timeout())
+                .expect("scheduled cleanup timed out")
+                .expect("scheduled worker panicked")
+                .expect("scheduled cleanup failed");
         }
 
         #[config_log::retcd_test]
@@ -537,6 +597,47 @@ mod unix {
                     take_scheduled(&mut engine, identity, floor.seq);
                 }
             }
+        }
+
+        #[config_log::retcd_test]
+        fn failed_spawn_defers_only_its_floor_and_success_clears_its_retry() {
+            let dir = config_testkit::fs::temp_dir();
+            let mut engine = RocksEngine::open_with(
+                dir.path(),
+                StorageOptions {
+                    history_reclaim_max_sst_bytes: Some(u64::MAX),
+                    ..StorageOptions::default()
+                },
+            )
+            .unwrap();
+            let first = (PartitionId(1), Generation(1));
+            let other = (PartitionId(2), Generation(1));
+            let floor = seed_floor(&mut engine, first).seq;
+            seed_floor(&mut engine, other);
+            for now in [Tick::ZERO, Tick(CHECK_MILLIS)] {
+                engine.history_reclaim.record_spawn(
+                    first,
+                    floor,
+                    now,
+                    Err(std::io::Error::other("cannot spawn worker")),
+                );
+            }
+
+            let halfway = Tick(2 * CHECK_MILLIS);
+            engine.reclaim_history_idle(halfway, &[first]);
+            assert!(engine.history_reclaim.attempt.is_none());
+            engine.reclaim_history_idle(halfway, &[first, other]);
+            take_scheduled(&mut engine, other, floor);
+            let due = Tick(3 * CHECK_MILLIS);
+            engine.reclaim_history_idle(due, &[first]);
+            take_scheduled(&mut engine, first, floor);
+            inject_completion(&mut engine, first, floor, due, || Ok(true));
+            assert!(!engine.history_reclaim.retries.contains_key(&first));
+            engine.reclaim_history_idle(due.plus_millis(MAX_RETRY_MILLIS), &[first]);
+            assert!(
+                engine.history_reclaim.attempt.is_none(),
+                "settled floor must stay idle"
+            );
         }
 
         #[config_log::retcd_test]

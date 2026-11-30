@@ -80,12 +80,11 @@ On each voter, create this layout. The voter resolves relative paths from
     └── voter-N.key
 ```
 
-Copy the three manifest files from the operator directory. From `certs/control/`,
-copy `ca.pem` and only that voter's certificate and key to `/etc/rdb-pilot/control/`.
-Replace `N` with 1, 2 or 3. Let the voter service account read its key and own
-its data and log directories. Keep the signing keys on the operator machine.
+On each voter, stage the three manifest files in a private directory. From the
+operator's `certs/control/`, copy `ca.pem` and that voter's certificate and key
+into the same staging directory. Keep the signing keys on the operator machine.
 
-Save this block as `/etc/rdb-pilot/voter.toml`. Set the ID, IP and certificate
+Save this block as `voter.toml` in the staging directory. Set the ID, IP and certificate
 filenames for that voter.
 
 ```toml
@@ -116,13 +115,27 @@ signing_key_pub = "manifest.pub"
 
 Use a dedicated control cluster. With the generated client certificate, the
 following policy grants the `rdb` principal its control records. Save it as
-`/etc/rdb-pilot/policy.toml` on each voter.
+`policy.toml` in the same staging directory.
 
 ```toml
 [[grant]]
 principal = "rdb"
 prefix = ""
 access = ["read", "write"]
+```
+
+From that directory, install the files as root. Set `voter_group` to the
+service account's dedicated group and `n` to this voter's ID. The group can
+read the key and traverse both directories. The service account must also own
+its data and log directories.
+
+```bash
+n=1
+voter_group=rdb
+config_dir=/etc/rdb-pilot
+sudo install -d -o root -g "$voter_group" -m 0750 "$config_dir" "$config_dir/control"
+sudo install -o root -g "$voter_group" -m 0640 voter.toml policy.toml manifest.toml manifest.sig manifest.pub "$config_dir/"
+sudo install -o root -g "$voter_group" -m 0640 ca.pem "voter-$n.pem" "voter-$n.key" "$config_dir/control/"
 ```
 
 ## Start and restart
