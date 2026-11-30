@@ -543,10 +543,22 @@ mod unix {
         // RocksDB joins native pool threads during process exit. A timed-out Rust
         // thread alone would still let a stuck compaction hang the whole test binary.
         fn with_compaction_watchdog(work: impl FnOnce()) {
-            use std::{fs, process::Command, time::Duration};
+            use rustix::process::{getpid, kill_process, Signal};
+            use std::{
+                fs,
+                io::{self, Read},
+                process::{Child, Command, ExitStatus, Stdio},
+                time::Duration,
+            };
 
             const CHILD_DIR: &str = "RDB_HISTORY_COMPACTION_TEST_CHILD_DIR";
             if let Some(dir) = std::env::var_os(CHILD_DIR) {
+                // Only the parent holds the write end. Even SIGKILL closes it. Stop
+                // the whole child directly, since native shutdown may itself be stuck.
+                std::thread::spawn(|| {
+                    let _ = io::stdin().read_exact(&mut [0]);
+                    kill_process(getpid(), Signal::KILL).expect("stop orphaned compaction test");
+                });
                 work();
                 fs::write(Path::new(&dir).join("completed"), []).unwrap();
                 return;
@@ -560,29 +572,54 @@ mod unix {
                 .args(["--exact", test, "--test-threads=1"])
                 .env(CHILD_DIR, dir.path())
                 .env("RETCD_TEST_DATA_DIR", dir.path())
+                .stdin(Stdio::piped())
                 .stdout(output.try_clone().unwrap())
                 .stderr(output)
                 .spawn()
                 .expect("start native compaction test");
-            let wait = |child: &mut std::process::Child| {
+            // Keep the write end open until success or the watchdog fires.
+            let parent_pipe = child.stdin.take().unwrap();
+            let wait = |child: &mut Child| -> io::Result<ExitStatus> {
                 let until = Instant::now() + worker_timeout();
                 loop {
-                    if let Some(status) = child.try_wait().unwrap() {
-                        return Some(status);
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status);
                     }
                     if Instant::now() >= until {
-                        return None;
+                        return Err(io::ErrorKind::TimedOut.into());
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
             };
-            let Some(status) = wait(&mut child) else {
-                child.kill().expect("kill timed-out native compaction test");
-                let reaped = wait(&mut child);
-                panic!(
-                    "native compaction test {test} timed out; child exit: {reaped:?}\n{}",
-                    fs::read_to_string(&output_path).unwrap()
-                );
+            let status = match wait(&mut child) {
+                Ok(status) => status,
+                Err(error) => {
+                    drop(parent_pipe);
+                    let output = fs::read_to_string(&output_path).unwrap_or_default();
+                    let (done, reaped) = std::sync::mpsc::channel();
+                    let no_child = Some(rustix::io::Errno::CHILD.raw_os_error());
+                    // Retain the fixture even if the foreground watchdog gives up. A
+                    // failed kill or wait can be transient, including an interrupted wait.
+                    std::thread::spawn(move || loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                drop(dir);
+                                let _ = done.send(status);
+                                return;
+                            }
+                            Ok(None) => {
+                                let _ = child.kill();
+                            }
+                            Err(e) if e.raw_os_error() == no_child => return,
+                            Err(_) => {}
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    });
+                    let exit = reaped.recv_timeout(worker_timeout());
+                    panic!(
+                        "native compaction test {test}: {error}; child exit: {exit:?}\n{output}"
+                    );
+                }
             };
             assert!(
                 status.success() && dir.path().join("completed").is_file(),

@@ -134,12 +134,18 @@ n=1
 voter_user=rdb
 voter_group=rdb
 config_dir=/etc/rdb-pilot
+getent group "$voter_group" >/dev/null || sudo groupadd --system "$voter_group"
+id -u "$voter_user" >/dev/null 2>&1 || sudo useradd --system --gid "$voter_group" --no-create-home --shell /usr/sbin/nologin "$voter_user"
 sudo install -d -o root -g "$voter_group" -m 0750 "$config_dir" "$config_dir/control"
 sudo install -o root -g "$voter_group" -m 0640 voter.toml policy.toml manifest.toml manifest.sig manifest.pub "$config_dir/"
 sudo install -o root -g "$voter_group" -m 0640 ca.pem "voter-$n.pem" "voter-$n.key" "$config_dir/control/"
 sudo install -d -o root -g "$voter_group" -m 0750 /var/lib/rdb-pilot /var/log/rdb-pilot
 sudo install -d -o "$voter_user" -g "$voter_group" -m 0700 /var/lib/rdb-pilot/control /var/log/rdb-pilot/control
+sudo -u "$voter_user" openssl pkey -in "$config_dir/control/voter-$n.key" -noout
 ```
+
+After the key check succeeds, remove the extra `voter-$n.key` copy from this
+voter's private staging directory. Keep the installed key and the operator's original.
 
 ## Start and restart
 
@@ -220,7 +226,9 @@ and temporary compaction output. The startup example budgets a nominal
 
 For a backup, pause Sandbox writes while taking the matching data and signed
 control cut. The limit per data archive is **256 MiB** by default and **512 MiB**
-with the matching larger-archive option on capture and restore. Check the
+with `--large-workspace-archive`. On `mcp-gateway-rdb-backup`, place the flag
+before the action on capture or seal, export, validate and restore. Pass the
+same flag to `rdb_restore_control` for the paired control restore. Check the
 measured cut size before a maintenance window.
 [Paired backup and fresh restore](../runbooks/backup-restore.md#restore-a-signed-control-backup-paired-with-sbx-data)
 

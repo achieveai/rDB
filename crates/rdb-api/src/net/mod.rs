@@ -196,6 +196,9 @@ const QUEUE_CAP: usize = 10_000;
 /// turns it on alone with `RUST_LOG=info,rdb_api::net::request=debug` ([`faults`]).
 pub const REQUEST_LOG_TARGET: &str = "rdb_api::net::request";
 
+/// Startup inspection refusals are selectable on their own, or with other request diagnostics.
+const STARTUP_PROBE_LOG_TARGET: &str = "rdb_api::net::request::startup";
+
 /// Generated stubs for `proto/rdb_net.proto`.
 #[allow(missing_docs, clippy::all, clippy::pedantic)]
 pub mod pb {
@@ -360,16 +363,25 @@ impl Conn {
             held.push_back(HeldFrame::Inspect(probe));
             return Some(());
         }
-        self.send_inspect(tx, &probe)
+        self.send_inspect(Some(tx), &probe)
     }
 
-    fn send_inspect(&self, tx: &UnboundedSender<Envelope>, probe: &StartupProbe) -> Option<()> {
+    fn send_inspect(
+        &self,
+        tx: Option<&UnboundedSender<Envelope>>,
+        probe: &StartupProbe,
+    ) -> Option<()> {
+        let Some(tx) = tx else {
+            self.log_closed_probe(probe.correlation);
+            return None;
+        };
         let request = envelope(&Frame::Msg(WireMsg::Inspect {
             to: probe.to,
             partition: probe.partition,
             reply: probe.correlation,
         }));
         if Instant::now() >= probe.deadline {
+            tracing::debug!(target: STARTUP_PROBE_LOG_TARGET, peer = %self.peer, conn = self.id, correlation = probe.correlation, "net_startup_probe_expired");
             return None;
         }
         if tx.send(request).is_err() {
@@ -380,7 +392,7 @@ impl Conn {
     }
 
     fn log_closed_probe(&self, correlation: u64) {
-        tracing::debug!(peer = %self.peer, conn = self.id, correlation, "net_startup_probe_link_closed");
+        tracing::debug!(target: STARTUP_PROBE_LOG_TARGET, peer = %self.peer, conn = self.id, correlation, "net_startup_probe_link_closed");
     }
 
     fn release(&self) {
@@ -394,12 +406,13 @@ impl Conn {
             match entry {
                 HeldFrame::Ordinary(frame, receipt) => self.write(&frame, receipt),
                 HeldFrame::Inspect(probe) => {
-                    if self.faults.muted()
-                        || lock(&self.tx)
-                            .as_ref()
-                            .and_then(|tx| self.send_inspect(tx, &probe))
-                            .is_none()
-                    {
+                    let sent = if self.faults.muted() {
+                        tracing::debug!(target: STARTUP_PROBE_LOG_TARGET, peer = %self.peer, conn = self.id, correlation = probe.correlation, "net_held_startup_probe_muted");
+                        None
+                    } else {
+                        self.send_inspect(lock(&self.tx).as_ref(), &probe)
+                    };
+                    if sent.is_none() {
                         unsent.push(probe.correlation);
                     }
                 }

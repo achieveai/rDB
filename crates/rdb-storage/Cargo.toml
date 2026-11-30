@@ -19,6 +19,9 @@ tracing = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
 [dev-dependencies]
 # The example's canonical batches come from the M7 oracle's own builder, so the bytes written
 # are the bytes T1 commits (rdb-sim `canonical_history`).
