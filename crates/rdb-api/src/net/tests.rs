@@ -4591,8 +4591,16 @@ fn startup_inspection_refuses_an_expired_deadline_without_dispatch() {
 
 thread_local! {
     // Count actual postcard encodes on this test thread, including discarded encodings.
-    pub(super) static ENCODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENCODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAUSE_ENCODE_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     static BEFORE_STARTUP_RECEIVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn on_encode() {
+    ENCODE_COUNT.set(ENCODE_COUNT.get() + 1);
+    if let Some(deadline) = PAUSE_ENCODE_UNTIL.take() {
+        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
 }
 
 pub(super) fn before_startup_receive() {
@@ -4684,10 +4692,35 @@ fn startup_inspection_checks_its_deadline_before_enqueue_and_send() {
                 correlation: 1,
                 deadline
             })
-            .is_none());
+            .is_err());
         assert!(super::lock(&conn.held).is_empty(), "expired probe was held");
         assert!(outgoing.try_recv().is_err(), "expired probe was sent");
     }
+}
+
+#[config_log::retcd_test]
+fn startup_inspection_expires_while_encoding() {
+    let (_rt, net) = shutdown_rig();
+    let (id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
+    let conn = super::lock(&net.shared.conns)[&id].clone();
+    let deadline =
+        std::time::Instant::now() + crate::host::test_patience(Duration::from_millis(100));
+    PAUSE_ENCODE_UNTIL.set(Some(deadline));
+    assert!(
+        conn.try_inspect(super::StartupProbe {
+            to: NodeId(2),
+            partition: PartitionId(1),
+            correlation: 42,
+            deadline,
+        })
+        .is_err(),
+        "probe sent after encoding exhausted its budget"
+    );
+    assert!(
+        PAUSE_ENCODE_UNTIL.get().is_none(),
+        "probe must reach the encoder"
+    );
+    assert!(outgoing.try_recv().is_err());
 }
 
 #[test]
@@ -4720,24 +4753,32 @@ fn startup_inspection_refuses_contended_pending_fault_and_transmit_locks() {
 
 #[test]
 fn startup_inspection_leaves_no_waiter_on_muted_or_closed_transmit() {
-    for fault in ["mute", "closed sender", "closed receiver"] {
-        let (_rt, net) = shutdown_rig();
-        let (id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
-        let conn = super::lock(&net.shared.conns)[&id].clone();
-        match fault {
-            "mute" => conn.faults.apply("mute"),
-            "closed sender" => {
-                super::lock(&conn.tx).take();
+    for held in [false, true] {
+        for fault in ["mute", "closed sender", "closed receiver"] {
+            let (_rt, net) = shutdown_rig();
+            let (id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
+            let conn = super::lock(&net.shared.conns)[&id].clone();
+            let hold = if held { "hold all" } else { "" };
+            conn.faults.apply(hold);
+            match fault {
+                "mute" => conn.faults.apply(&format!("{hold}\nmute")),
+                "closed sender" => {
+                    super::lock(&conn.tx).take();
+                }
+                _ => outgoing.close(),
             }
-            _ => outgoing.close(),
+            let budget = crate::host::test_patience(Duration::from_millis(500));
+            assert!(timed_startup_refusal(&net, budget) < budget, "{fault}");
+            assert!(
+                super::lock(&conn.pending).is_empty(),
+                "{fault} retained a waiter"
+            );
+            assert!(
+                super::lock(&conn.held).is_empty(),
+                "{fault} kept a held probe"
+            );
+            assert!(outgoing.try_recv().is_err(), "{fault} sent a probe");
         }
-        let budget = crate::host::test_patience(Duration::from_millis(500));
-        assert!(timed_startup_refusal(&net, budget) < budget, "{fault}");
-        assert!(
-            super::lock(&conn.pending).is_empty(),
-            "{fault} retained a waiter"
-        );
-        assert!(outgoing.try_recv().is_err(), "{fault} sent a probe");
     }
 }
 
@@ -4769,6 +4810,13 @@ fn startup_inspection_queues_behind_an_existing_hold_and_releases_in_order() {
     assert_eq!(next(), marker(41));
     let correlation = inspect_id(next());
     assert_eq!(next(), marker(42));
+    assert!(
+        matches!(
+            outgoing.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "unexpected trailing release"
+    );
     super::handle(
         &net.shared,
         &conn,
@@ -4787,14 +4835,112 @@ fn startup_inspection_discards_an_expired_held_probe_on_release() {
     let (id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
     let conn = super::lock(&net.shared.conns)[&id].clone();
     conn.faults.apply("hold all");
-    let _elapsed =
-        timed_startup_refusal(&net, crate::host::test_patience(Duration::from_millis(80)));
+    let budget = crate::host::test_patience(PATIENCE);
+    let (waiting, sent) = mpsc::channel();
+    let answer = inspect_with_receive_hook(&net, budget, move |_| {
+        let _ = waiting.send(());
+    });
+    sent.recv_timeout(budget).unwrap();
     assert_eq!(super::lock(&conn.held).len(), 1);
     assert_eq!(super::lock(&conn.pending).len(), 1);
+    expire_held_probe(&conn);
     conn.faults.apply("");
     conn.release();
+    assert!(answer.recv_timeout(budget).unwrap().is_none());
     assert!(outgoing.try_recv().is_err(), "expired inspection escaped");
     assert!(super::lock(&conn.pending).is_empty());
+}
+
+fn expire_held_probe(conn: &super::Conn) {
+    let mut held = super::lock(&conn.held);
+    let Some(super::HeldFrame::Inspect(probe)) = held.front_mut() else {
+        panic!("startup probe must already be held");
+    };
+    probe.deadline = std::time::Instant::now();
+}
+
+fn assert_startup_refusal(test: &str, conn: &super::Conn, correlation: u64, expected: &str) {
+    let lines: Vec<_> = config_testkit::logs::lines_for_current_test(module_path!(), test)
+        .into_iter()
+        .filter(|line| {
+            line["conn"] == conn.id
+                && line["correlation"] == correlation
+                && matches!(
+                    line["@m"].as_str(),
+                    Some(
+                        "net_startup_probe_expired"
+                            | "net_held_startup_probe_muted"
+                            | "net_startup_probe_link_closed"
+                    )
+                )
+        })
+        .collect();
+    assert_eq!(lines.len(), 1, "expected one {expected} event: {lines:?}");
+    assert_eq!(lines[0]["@m"], expected);
+    assert_eq!(lines[0]["@l"], "Debug");
+    assert_eq!(lines[0]["@logger"], super::STARTUP_PROBE_LOG_TARGET);
+    assert_eq!(lines[0]["peer"], conn.peer.to_string());
+}
+
+#[config_log::retcd_test]
+fn startup_refuses_a_closed_link_before_enqueue_and_logs_once() {
+    const TEST: &str = "startup_refuses_a_closed_link_before_enqueue_and_logs_once";
+    let (_rt, net) = shutdown_rig();
+    let (id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
+    let conn = super::lock(&net.shared.conns)[&id].clone();
+    outgoing.close();
+    let deadline = std::time::Instant::now() + crate::host::test_patience(PATIENCE);
+    assert!(net
+        .confirmed_startup_status(NodeId(2), PartitionId(1), deadline)
+        .is_none());
+    assert!(super::lock(&conn.pending).is_empty());
+    assert!(super::lock(&conn.held).is_empty());
+    assert!(outgoing.try_recv().is_err());
+    assert_startup_refusal(TEST, &conn, 1, "net_startup_probe_link_closed");
+}
+
+#[config_log::retcd_test]
+fn startup_dropped_held_probes_log_each_refusal_once() {
+    const TEST: &str = "startup_dropped_held_probes_log_each_refusal_once";
+    let (_rt, net) = shutdown_rig();
+    let (id, mut outgoing) = net.link_up_unsocketed(NodeId(2), BootId(22));
+    let conn = super::lock(&net.shared.conns)[&id].clone();
+    let budget = crate::host::test_patience(PATIENCE);
+    for (reason, expected) in [
+        ("expired", "net_startup_probe_expired"),
+        ("muted", "net_held_startup_probe_muted"),
+        ("closed sender", "net_startup_probe_link_closed"),
+        ("closed receiver", "net_startup_probe_link_closed"),
+    ] {
+        conn.faults.apply("hold all");
+        let (waiting, sent) = mpsc::channel();
+        let answer = inspect_with_receive_hook(&net, budget, move |_| {
+            let _ = waiting.send(());
+        });
+        sent.recv_timeout(budget).unwrap();
+        let correlation = *super::lock(&conn.pending)
+            .keys()
+            .next()
+            .expect("registered");
+        let mut disconnected = None;
+        match reason {
+            "expired" => expire_held_probe(&conn),
+            "closed sender" => disconnected = super::lock(&conn.tx).take(),
+            "closed receiver" => outgoing.close(),
+            _ => {}
+        }
+        conn.faults
+            .apply(if reason == "muted" { "mute" } else { "" });
+        conn.release();
+        if let Some(sender) = disconnected {
+            *super::lock(&conn.tx) = Some(sender);
+        }
+        conn.release();
+        assert!(answer.recv_timeout(budget).unwrap().is_none());
+        assert!(super::lock(&conn.pending).is_empty());
+        assert!(outgoing.try_recv().is_err());
+        assert_startup_refusal(TEST, &conn, correlation, expected);
+    }
 }
 
 #[test]
@@ -4829,6 +4975,22 @@ fn startup_receipt_observer_ignores_earlier_correlations_and_wrong_boots() {
     };
     assert!(observe(old, 11).is_none(), "stale reply spent the hold");
     assert!(observe(current, 12).is_none(), "wrong boot spent the hold");
+    // Both links have the same peer, boot and pending correlation. Only one owns this probe.
+    let (tx, _wire) = tokio::sync::mpsc::unbounded_channel();
+    let other = super::new_conn(&net.shared, conn.peer.clone(), tx).unwrap();
+    let (status, _answer) = mpsc::channel();
+    let (boot, _receipt) = mpsc::channel();
+    super::lock(&other.pending).insert(current, super::Waiter::Status(status, Some(boot)));
+    assert!(
+        super::startup_hold_observer(
+            &net.shared,
+            &other,
+            &startup_reply(current),
+            Some(BootId(11))
+        )
+        .is_none(),
+        "other connection spent the hold"
+    );
     assert!(!conn.faults.holds(&conn.peer));
     assert!(
         observe(current, 11).is_some(),
@@ -4836,6 +4998,14 @@ fn startup_receipt_observer_ignores_earlier_correlations_and_wrong_boots() {
     );
     assert!(conn.faults.holds(&conn.peer));
     conn.faults.apply("");
+    // An outstanding matching waiter can outlive the observer's bound deadline.
+    conn.faults
+        .bind_startup_observer(id, current, std::time::Instant::now());
+    assert!(
+        observe(current, 11).is_none(),
+        "expired observer spent the hold"
+    );
+    assert!(!conn.faults.holds(&conn.peer));
     super::handle(
         &net.shared,
         &conn,

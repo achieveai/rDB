@@ -135,7 +135,8 @@ rest of a crate's debug lines:
 | Target | Events |
 |---|---|
 | `rdb_api::host::write` | `reply`, `client_call`, `client_compile`, `txn_dispatch`, `step_view`, `authority_view` (a renewal; a new grant, seq, fence or a view past its horizon is `info`), `publication_fact` (a status; a mode change or quarantine is `info`) |
-| `rdb_api::net::request` | `net_client_request` |
+| `rdb_api::net::request` | `net_client_request` and the startup probe refusals below |
+| `rdb_api::net::request::startup` | `net_startup_probe_expired`, `net_startup_probe_link_closed`, `net_held_startup_probe_muted` |
 | `rdb_storage::engine::batch` | `batch_commit` |
 | `rdb_server::write` | `rdb_server_write` |
 

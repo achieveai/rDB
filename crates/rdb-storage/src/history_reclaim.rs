@@ -543,52 +543,143 @@ mod unix {
         // RocksDB joins native pool threads during process exit. A timed-out Rust
         // thread alone would still let a stuck compaction hang the whole test binary.
         fn with_compaction_watchdog(work: impl FnOnce()) {
-            use std::{fs, process::Command, time::Duration};
+            run_compaction_watchdog(worker_timeout(), work)
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+
+        const COMPACTION_CHILD_READY: &str = "native compaction child ready";
+
+        fn run_compaction_watchdog(
+            work_budget: std::time::Duration,
+            work: impl FnOnce(),
+        ) -> Result<(), String> {
+            use rustix::process::{getpid, kill_process, Signal};
+            use std::{
+                fs,
+                io::{self, Read},
+                process::{Child, Command, ExitStatus, Stdio},
+                sync::mpsc,
+                time::Duration,
+            };
 
             const CHILD_DIR: &str = "RDB_HISTORY_COMPACTION_TEST_CHILD_DIR";
+            const OUTPUT_FILE: &str = "child-output";
             if let Some(dir) = std::env::var_os(CHILD_DIR) {
+                // Only the parent holds the write end. Even SIGKILL closes it. Stop
+                // the whole child directly, since native shutdown may itself be stuck.
+                std::thread::spawn(|| {
+                    let _ = io::stdin().read_exact(&mut [0]);
+                    kill_process(getpid(), Signal::KILL).expect("stop orphaned compaction test");
+                });
+                eprintln!("{COMPACTION_CHILD_READY}");
+                fs::write(Path::new(&dir).join("ready"), []).unwrap();
                 work();
                 fs::write(Path::new(&dir).join("completed"), []).unwrap();
-                return;
+                return Ok(());
             }
             let dir = config_testkit::fs::temp_dir();
-            let output_path = dir.path().join("child-output");
+            let child_dir = dir.path().to_path_buf();
+            let output_path = child_dir.join(OUTPUT_FILE);
+            let ready_path = child_dir.join("ready");
             let output = fs::File::create(&output_path).unwrap();
             let current = std::thread::current();
             let test = current.name().expect("libtest names its test thread");
+            let (abort, aborted) = mpsc::channel::<Child>();
+            let (done, reaped) = mpsc::channel();
+            // Start the reaper before any child exists. It owns the scratch directory on
+            // timeout and reads the final output after the child stops writing.
+            let reaper = std::thread::Builder::new()
+                .spawn(move || {
+                    let Ok(mut child) = aborted.recv() else {
+                        return;
+                    };
+                    let no_child = Some(rustix::io::Errno::CHILD.raw_os_error());
+                    let status = loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => break Some(status),
+                            Ok(None) => {
+                                let _ = child.kill();
+                            }
+                            Err(e) if e.raw_os_error() == no_child => break None,
+                            Err(_) => {}
+                        }
+                        // A failed kill or wait can be transient.
+                        std::thread::sleep(Duration::from_millis(50));
+                    };
+                    let output =
+                        fs::read_to_string(dir.path().join(OUTPUT_FILE)).unwrap_or_default();
+                    drop(dir);
+                    let _ = done.send((status, output));
+                })
+                .expect("start native compaction test reaper");
             let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--test-threads=1"])
-                .env(CHILD_DIR, dir.path())
-                .env("RETCD_TEST_DATA_DIR", dir.path())
+                .args(["--exact", test, "--test-threads=1", "--nocapture"])
+                .env(CHILD_DIR, &child_dir)
+                .env("RETCD_TEST_DATA_DIR", &child_dir)
+                .stdin(Stdio::piped())
                 .stdout(output.try_clone().unwrap())
                 .stderr(output)
                 .spawn()
                 .expect("start native compaction test");
-            let wait = |child: &mut std::process::Child| {
-                let until = Instant::now() + worker_timeout();
+            // Keep the write end open until success or the watchdog fires.
+            let parent_pipe = child.stdin.take().unwrap();
+            let wait = |child: &mut Child| -> io::Result<ExitStatus> {
+                let mut until = Instant::now() + worker_timeout();
+                let mut ready = false;
                 loop {
-                    if let Some(status) = child.try_wait().unwrap() {
-                        return Some(status);
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status);
+                    }
+                    if !ready && ready_path.is_file() {
+                        ready = true;
+                        until = Instant::now() + work_budget;
                     }
                     if Instant::now() >= until {
-                        return None;
+                        return Err(io::ErrorKind::TimedOut.into());
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
             };
-            let Some(status) = wait(&mut child) else {
-                child.kill().expect("kill timed-out native compaction test");
-                let reaped = wait(&mut child);
-                panic!(
-                    "native compaction test {test} timed out; child exit: {reaped:?}\n{}",
-                    fs::read_to_string(&output_path).unwrap()
-                );
+            let status = match wait(&mut child) {
+                Ok(status) => status,
+                Err(error) => {
+                    drop(parent_pipe);
+                    abort.send(child).expect("hand off compaction child");
+                    let reaping = match reaped.recv_timeout(worker_timeout()) {
+                        Ok((Some(status), output)) => format!("child exit: {status}\n{output}"),
+                        Ok((None, output)) => format!("child already reaped\n{output}"),
+                        Err(error) => format!("waiting for child exit: {error}"),
+                    };
+                    return Err(format!("native compaction test {test}: {error}; {reaping}"));
+                }
             };
+            let result = if status.success() && child_dir.join("completed").is_file() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "native compaction test {test} exited {status}: {}",
+                    fs::read_to_string(output_path).unwrap()
+                ))
+            };
+            drop(abort);
+            reaper.join().expect("stop native compaction test reaper");
+            result
+        }
+
+        #[config_log::retcd_test]
+        fn watchdog_reaps_a_blocked_child_and_keeps_its_diagnostics() {
+            let budget =
+                std::time::Duration::from_millis(200) * config_testkit::poll::deadline_scale();
+            let error = run_compaction_watchdog(budget, || loop {
+                std::thread::park();
+            })
+            .expect_err("a blocked child must time out");
             assert!(
-                status.success() && dir.path().join("completed").is_file(),
-                "native compaction test {test} exited {status}: {}",
-                fs::read_to_string(output_path).unwrap()
+                error.contains(&std::io::ErrorKind::TimedOut.to_string()),
+                "{error}"
             );
+            assert!(error.contains("child exit: signal: 9"), "{error}");
+            assert!(error.contains(COMPACTION_CHILD_READY), "{error}");
         }
 
         fn inject_completion(
