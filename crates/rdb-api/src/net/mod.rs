@@ -193,7 +193,8 @@ const CONNECT: Duration = Duration::from_secs(2);
 const QUEUE_CAP: usize = 10_000;
 
 /// The target of `net_client_request`, one debug line per client call (#158). Fault discovery
-/// turns it on alone with `RUST_LOG=info,rdb_api::net::request=debug` ([`faults`]).
+/// enables it and the startup probe diagnostics with `RUST_LOG=info,rdb_api::net::request=debug`
+/// ([`faults`]).
 pub const REQUEST_LOG_TARGET: &str = "rdb_api::net::request";
 
 /// Startup inspection refusals are selectable on their own, or with other request diagnostics.
@@ -272,6 +273,13 @@ struct StartupProbe {
     deadline: Instant,
 }
 
+enum StartupProbeRefusal {
+    Unlogged,
+    Expired,
+    LinkClosed,
+    HeldMuted,
+}
+
 /// Normal frames stay in order until release. A startup inspection also expires.
 enum HeldFrame {
     Ordinary(Frame, Option<BootId>),
@@ -345,23 +353,25 @@ impl Conn {
     }
 
     /// A startup probe can retry a busy link. Never block behind a backlog or its release.
-    fn try_inspect(&self, probe: StartupProbe) -> Option<()> {
-        let mut held = try_lock(&self.held)?;
-        let (hold, mute) = self.faults.try_send_state(&self.peer)?;
+    fn try_inspect(&self, probe: StartupProbe) -> Result<(), StartupProbeRefusal> {
+        let mut held = try_lock(&self.held).ok_or(StartupProbeRefusal::Unlogged)?;
+        let (hold, mute) = self
+            .faults
+            .try_send_state(&self.peer)
+            .ok_or(StartupProbeRefusal::Unlogged)?;
         if mute {
-            return None;
+            return Err(StartupProbeRefusal::Unlogged);
         }
-        let tx = try_lock(&self.tx)?;
+        let tx = try_lock(&self.tx).ok_or(StartupProbeRefusal::Unlogged)?;
         let Some(tx) = tx.as_ref().filter(|tx| !tx.is_closed()) else {
-            self.log_closed_probe(probe.correlation);
-            return None;
+            return Err(StartupProbeRefusal::LinkClosed);
         };
         if hold || !held.is_empty() {
             if Instant::now() >= probe.deadline {
-                return None;
+                return Err(StartupProbeRefusal::Unlogged);
             }
             held.push_back(HeldFrame::Inspect(probe));
-            return Some(());
+            return Ok(());
         }
         self.send_inspect(Some(tx), &probe)
     }
@@ -370,29 +380,28 @@ impl Conn {
         &self,
         tx: Option<&UnboundedSender<Envelope>>,
         probe: &StartupProbe,
-    ) -> Option<()> {
-        let Some(tx) = tx else {
-            self.log_closed_probe(probe.correlation);
-            return None;
-        };
+    ) -> Result<(), StartupProbeRefusal> {
+        let tx = tx.ok_or(StartupProbeRefusal::LinkClosed)?;
         let request = envelope(&Frame::Msg(WireMsg::Inspect {
             to: probe.to,
             partition: probe.partition,
             reply: probe.correlation,
         }));
         if Instant::now() >= probe.deadline {
-            tracing::debug!(target: STARTUP_PROBE_LOG_TARGET, peer = %self.peer, conn = self.id, correlation = probe.correlation, "net_startup_probe_expired");
-            return None;
+            return Err(StartupProbeRefusal::Expired);
         }
-        if tx.send(request).is_err() {
-            self.log_closed_probe(probe.correlation);
-            return None;
-        }
-        Some(())
+        tx.send(request)
+            .map_err(|_| StartupProbeRefusal::LinkClosed)
     }
 
-    fn log_closed_probe(&self, correlation: u64) {
-        tracing::debug!(target: STARTUP_PROBE_LOG_TARGET, peer = %self.peer, conn = self.id, correlation, "net_startup_probe_link_closed");
+    fn log_probe_refusal(&self, correlation: u64, reason: StartupProbeRefusal) {
+        let message = match reason {
+            StartupProbeRefusal::Unlogged => return,
+            StartupProbeRefusal::Expired => "net_startup_probe_expired",
+            StartupProbeRefusal::LinkClosed => "net_startup_probe_link_closed",
+            StartupProbeRefusal::HeldMuted => "net_held_startup_probe_muted",
+        };
+        tracing::debug!(target: STARTUP_PROBE_LOG_TARGET, peer = %self.peer, conn = self.id, correlation, "{message}");
     }
 
     fn release(&self) {
@@ -407,13 +416,12 @@ impl Conn {
                 HeldFrame::Ordinary(frame, receipt) => self.write(&frame, receipt),
                 HeldFrame::Inspect(probe) => {
                     let sent = if self.faults.muted() {
-                        tracing::debug!(target: STARTUP_PROBE_LOG_TARGET, peer = %self.peer, conn = self.id, correlation = probe.correlation, "net_held_startup_probe_muted");
-                        None
+                        Err(StartupProbeRefusal::HeldMuted)
                     } else {
                         self.send_inspect(lock(&self.tx).as_ref(), &probe)
                     };
-                    if sent.is_none() {
-                        unsent.push(probe.correlation);
+                    if let Err(reason) = sent {
+                        unsent.push((probe.correlation, reason));
                     }
                 }
             }
@@ -421,9 +429,12 @@ impl Conn {
         drop(held);
         if !unsent.is_empty() {
             let mut pending = lock(&self.pending);
-            for correlation in unsent {
-                pending.remove(&correlation);
+            for (correlation, _) in &unsent {
+                pending.remove(correlation);
             }
+        }
+        for (correlation, reason) in unsent {
+            self.log_probe_refusal(correlation, reason);
         }
         tracing::info!(peer = %self.peer, released, "net_hold_released_out");
     }
@@ -825,12 +836,16 @@ impl Net {
             let mut pending = try_lock(&conn.pending)?;
             drop(routes);
             let correlation = conn.correlation();
-            conn.try_inspect(StartupProbe {
+            if let Err(reason) = conn.try_inspect(StartupProbe {
                 to: owner,
                 partition,
                 correlation,
                 deadline,
-            })?;
+            }) {
+                drop(pending);
+                conn.log_probe_refusal(correlation, reason);
+                return None;
+            }
             #[cfg(test)]
             conn.faults
                 .bind_startup_observer(conn.id, correlation, deadline);
@@ -1741,8 +1756,8 @@ fn receive(shared: &Arc<Shared>, conn: &Arc<Conn>, msg: WireMsg, peer_inspection
         WireMsg::Client { call, .. } => {
             let n = shared.faults.next_client_request();
             let identity = call.identity();
-            // One per client call, so debug (#158), under a target of its own so fault
-            // discovery turns on this line alone: `RUST_LOG=info,rdb_api::net::request=debug`.
+            // One per client call, so debug (#158). Fault discovery enables this line and
+            // startup probe refusals with `RUST_LOG=info,rdb_api::net::request=debug`.
             tracing::debug!(
                 target: REQUEST_LOG_TARGET,
                 n,

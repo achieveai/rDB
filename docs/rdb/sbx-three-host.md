@@ -127,25 +127,43 @@ access = ["read", "write"]
 
 From the staging directory, install the files and prepare the writable directories.
 Set `voter_user` and `voter_group` to the service account and its dedicated group.
-Set `n` to this voter's ID.
+Set `n` to this voter's ID. The block removes the staged key after a successful
+install and key check. Keep the operator's original in a separate location.
 
 ```bash
-n=1
-voter_user=rdb
-voter_group=rdb
-config_dir=/etc/rdb-pilot
-getent group "$voter_group" >/dev/null || sudo groupadd --system "$voter_group"
-id -u "$voter_user" >/dev/null 2>&1 || sudo useradd --system --gid "$voter_group" --no-create-home --shell /usr/sbin/nologin "$voter_user"
-sudo install -d -o root -g "$voter_group" -m 0750 "$config_dir" "$config_dir/control"
-sudo install -o root -g "$voter_group" -m 0640 voter.toml policy.toml manifest.toml manifest.sig manifest.pub "$config_dir/"
-sudo install -o root -g "$voter_group" -m 0640 ca.pem "voter-$n.pem" "voter-$n.key" "$config_dir/control/"
-sudo install -d -o root -g "$voter_group" -m 0750 /var/lib/rdb-pilot /var/log/rdb-pilot
-sudo install -d -o "$voter_user" -g "$voter_group" -m 0700 /var/lib/rdb-pilot/control /var/log/rdb-pilot/control
-sudo -u "$voter_user" openssl pkey -in "$config_dir/control/voter-$n.key" -noout
+(
+  set -e
+  n=1
+  voter_user=rdb
+  voter_group=rdb
+  config_dir=/etc/rdb-pilot
+  getent group "$voter_group" >/dev/null || sudo groupadd --system "$voter_group"
+  id -u "$voter_user" >/dev/null 2>&1 || sudo useradd --system --gid "$voter_group" --no-create-home --shell /usr/sbin/nologin "$voter_user"
+  groups=$(id -nG "$voter_user")
+  case " $groups " in
+    *" $voter_group "*) ;;
+    *) printf '%s must belong to %s\n' "$voter_user" "$voter_group" >&2; exit 1 ;;
+  esac
+  certificate_key=$(sudo openssl x509 -in "voter-$n.pem" -noout -pubkey)
+  staged_key=$(sudo openssl pkey -in "voter-$n.key" -pubout)
+  if [[ "$certificate_key" != "$staged_key" ]]; then
+    printf 'The staged key does not match the voter certificate.\n' >&2
+    exit 1
+  fi
+  sudo install -d -o root -g "$voter_group" -m 0750 "$config_dir" "$config_dir/control"
+  sudo install -o root -g "$voter_group" -m 0640 voter.toml policy.toml manifest.toml manifest.sig manifest.pub "$config_dir/"
+  sudo install -o root -g "$voter_group" -m 0640 ca.pem "voter-$n.pem" "voter-$n.key" "$config_dir/control/"
+  sudo install -d -o root -g "$voter_group" -m 0750 /var/lib/rdb-pilot /var/log/rdb-pilot
+  sudo install -d -o "$voter_user" -g "$voter_group" -m 0700 /var/lib/rdb-pilot/control /var/log/rdb-pilot/control
+  certificate_key=$(sudo -u "$voter_user" openssl x509 -in "$config_dir/control/voter-$n.pem" -noout -pubkey)
+  installed_key=$(sudo -u "$voter_user" openssl pkey -in "$config_dir/control/voter-$n.key" -pubout)
+  if [[ "$certificate_key" != "$installed_key" ]]; then
+    printf 'The installed key does not match the voter certificate.\n' >&2
+    exit 1
+  fi
+  rm -- "voter-$n.key"
+)
 ```
-
-After the key check succeeds, remove the extra `voter-$n.key` copy from this
-voter's private staging directory. Keep the installed key and the operator's original.
 
 ## Start and restart
 
