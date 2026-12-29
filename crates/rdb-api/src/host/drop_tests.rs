@@ -13369,8 +13369,9 @@ fn t61_a_held_tail_under_an_unknown_l_is_given_up_and_the_next_offer_rebuilds_th
 /// transfer's progress, and [`crate::db::error::REBUILDING_STEP`], which `next_step` treats as
 /// the detail's own step. Released, node 3 is rebuilt from node 2's snapshot, node 2 commits
 /// writable above G (`DegradedRf2` on copies 2 and 3: copy 1 stays down, ruling R21 a1), and
-/// the same put, sent again as a new write, lands; until then each send is refused
-/// `PROTECTION_PAUSED` or `RECOVERY_READ_ONLY`, never anything else.
+/// the same put, sent again as a new write once node 2 has adopted that generation, lands; until
+/// then each such send is refused `PROTECTION_PAUSED` or `RECOVERY_READ_ONLY`, never anything
+/// else.
 /// Not here (ruling R21 b1): `survivor_behind_retention`. Node 3 comes back on an empty disk,
 /// so F1 takes it as a shadow and never pair-probes it; A4's kernel rows
 /// (`recovery_f1.rs`) pin that path.
@@ -13486,13 +13487,18 @@ fn t61_s1_r9a_a_write_in_the_rebuild_window_is_refused_read_only_with_a_poll_hin
     assert!(installed[0]["at"].as_u64() >= Some(floor), "{installed:?}");
     // Writes resume: node 2 commits writable above G (`DegradedRf2` on copies 2 and 3, copy 1
     // being down), and the same put, sent again as a new write, lands there.
+    // The commit comes before node 2 adopts it, and a put is stamped with the adopted generation:
+    // one sent in between names G and is refused `GenerationChanged`. So wait for both.
     let (resumed, mode, members) = super::seal_tests::only_until(
         &mut trio,
         &[1, 2],
-        "node 2 committed writable above the read-only generation",
+        "node 2 committed and adopted a writable generation above the read-only one",
         |trio| {
-            let committed = trio.nodes[1].0.committed.get(&p)?;
-            (committed.new_generation > generation && committed.mode != PartitionMode::ReadOnly)
+            let host = &trio.nodes[1].0;
+            let committed = host.committed.get(&p)?;
+            (committed.new_generation > generation
+                && committed.mode != PartitionMode::ReadOnly
+                && host.adopted(p).generation == committed.new_generation)
                 .then(|| {
                     let members: Vec<u32> = committed
                         .committed
