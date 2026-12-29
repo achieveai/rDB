@@ -11359,7 +11359,8 @@ quit
             ..parse(std::iter::empty()).expect("defaults")
         };
         let args = Args { dir, ..args };
-        run(&args, Db::open);
+        // The run is meant to abort; the parent reads this process's status, not this code.
+        let _ = run(&args, Db::open);
     }
 
     const ABORT_CHILD_DIR: &str = "RDB_DEV_ABORT_CHILD_DIR";

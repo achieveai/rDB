@@ -683,12 +683,8 @@ impl Planner {
         }
         let mut after = others.clone();
         after.push(to);
-        if self.usable_domains(&after) >= after.len()
-            && others.iter().any(|&c| self.node(c).domain == target.domain)
-        {
-            return false;
-        }
-        true
+        self.usable_domains(&after) < after.len()
+            || !others.iter().any(|&c| self.node(c).domain == target.domain)
     }
 
     /// Whether `node` may hold a primary. Callers only offer nodes that hold a copy of the

@@ -844,9 +844,8 @@ fn m10_s2_b10_a_rejoin_whose_barrier_never_completes_is_abandoned() {
     let mailbox = trio.nodes[2].1.clone();
     trio.links.register(NodeId(3), mailbox, reboot);
     let rebooted = trio.clock.now();
-    for node in 0..2 {
-        trio.nodes[node]
-            .1
+    for node in &trio.nodes[..2] {
+        node.1
             .send(Msg::PeerBooted {
                 node: NodeId(3),
                 boot: reboot,
@@ -5839,9 +5838,8 @@ fn s5_29b_a_live_owners_aborted_plan_leaves_a_sealed_copy_the_next_plan_moves_ab
     let reboot = BootId(trio.nodes[2].0.boot.0 + 1);
     let mailbox = trio.nodes[2].1.clone();
     trio.links.register(NodeId(3), mailbox, reboot);
-    for node in 0..2 {
-        trio.nodes[node]
-            .1
+    for node in &trio.nodes[..2] {
+        node.1
             .send(Msg::PeerBooted {
                 node: NodeId(3),
                 boot: reboot,
