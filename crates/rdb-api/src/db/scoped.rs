@@ -26,7 +26,7 @@ use rdb_value::Expected;
 use super::async_db::{blocking, put_answer, read_answer, reused_answer};
 use super::{
     app_request_id, ApiError, AsyncDb, Db, GetOk, Limit, ObjectEntry, ObjectPage,
-    PrefixDeleteError, PutError, PutOk, ReadOk, TooLarge, TxnPut, MAX_SCOPED_ID,
+    PrefixDeleteError, PutError, PutOk, ReadOk, TooLarge, TxnDelete, TxnPut, MAX_SCOPED_ID,
 };
 use crate::host::{Change, Look};
 
@@ -102,6 +102,15 @@ pub struct ScopedWrite {
     pub if_version: Option<u64>,
 }
 
+/// One delete of [`ScopedDb::txn_with_deletes`]: an id in the transaction's workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedDelete {
+    /// The object id, inside the scope and workspace.
+    pub id: Bytes,
+    /// Delete only if the object is at this version; as [`TxnDelete::if_version`].
+    pub if_version: Option<u64>,
+}
+
 /// One tenant scope of a [`Db`], async (#147). Every call takes a workspace `group` and an
 /// object `id` inside the scope, and none takes a scope, a key, an affinity group or a raw
 /// request id. Made by [`AsyncDb::scoped`]. Cloning is cheap.
@@ -170,6 +179,13 @@ impl ScopedDb {
     #[must_use]
     pub const fn scope(&self) -> &Scope {
         &self.scope
+    }
+
+    /// Whether `db` made this handle, or shares the `Db` of the one that did. A version read
+    /// through one database says nothing about another's.
+    #[must_use]
+    pub fn is_of(&self, db: &AsyncDb) -> bool {
+        Arc::ptr_eq(&self.db, db.shared())
     }
 
     /// The affinity group workspace `group` is placed on: [`scope_affinity`].
@@ -332,12 +348,50 @@ impl ScopedDb {
         puts: Vec<ScopedWrite>,
         deadline: Duration,
     ) -> Result<ScopedOk, ScopedPutError> {
-        let objects = self.objects(group, &puts).map_err(refused)?;
+        let objects = self
+            .objects(group, puts.iter().map(|put| &put.id))
+            .map_err(refused)?;
         let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
         let answer = put_answer(
             blocking(move || db.txn(&txn_puts(affinity, &objects, &puts), deadline)).await,
         );
         self.sealed(group, answer)
+    }
+
+    /// One transaction of `puts` and `deletes` in workspace `group`; as
+    /// [`Db::txn_with_deletes`]. `Ok(None)`: no puts, and nothing was there to delete.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::txn_with_deletes`], and `TOO_LARGE` for an id over [`MAX_SCOPED_ID`].
+    pub async fn txn_with_deletes(
+        &self,
+        group: u64,
+        puts: Vec<ScopedWrite>,
+        deletes: Vec<ScopedDelete>,
+        deadline: Duration,
+    ) -> Result<Option<ScopedOk>, ScopedPutError> {
+        let put_objects = self
+            .objects(group, puts.iter().map(|put| &put.id))
+            .map_err(refused)?;
+        let delete_objects = self
+            .objects(group, deletes.iter().map(|delete| &delete.id))
+            .map_err(refused)?;
+        let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
+        let answer = blocking(move || {
+            let deletes: Vec<_> = delete_objects
+                .iter()
+                .zip(&deletes)
+                .map(|(object, delete)| TxnDelete {
+                    group: affinity,
+                    object,
+                    if_version: delete.if_version,
+                })
+                .collect();
+            db.txn_with_deletes(&txn_puts(affinity, &put_objects, &puts), &deletes, deadline)
+        })
+        .await;
+        self.sealed_change(group, put_answer(answer))
     }
 
     /// [`Self::txn`] under the app's request number `n`, as [`Db::txn_as`].
@@ -352,7 +406,9 @@ impl ScopedDb {
         puts: Vec<ScopedWrite>,
         deadline: Duration,
     ) -> Result<ScopedOk, ScopedPutError> {
-        let objects = self.objects(group, &puts).map_err(refused)?;
+        let objects = self
+            .objects(group, puts.iter().map(|put| &put.id))
+            .map_err(refused)?;
         let (db, affinity, request) = (
             Arc::clone(&self.db),
             self.affinity(group),
@@ -366,10 +422,12 @@ impl ScopedDb {
         self.sealed(group, answer)
     }
 
-    fn objects(&self, group: u64, puts: &[ScopedWrite]) -> Result<Vec<Bytes>, ApiError> {
-        puts.iter()
-            .map(|put| scoped_id(&self.scope, group, &put.id))
-            .collect()
+    fn objects<'a>(
+        &self,
+        group: u64,
+        ids: impl Iterator<Item = &'a Bytes>,
+    ) -> Result<Vec<Bytes>, ApiError> {
+        ids.map(|id| scoped_id(&self.scope, group, id)).collect()
     }
 
     /// What became of the app's request `n` in workspace `group`; as [`Db::status_in`], asked

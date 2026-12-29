@@ -1,0 +1,28 @@
+[package]
+name = "rdb-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Word search over text an app stores in rDB (ADR-rdb-0030): a throwaway in-memory index that catches up with the stored text on each search"
+
+# The arrow points one way: no crate depends on `rdb-search` (ADR-rdb-0030).
+[dependencies]
+rdb-api = { workspace = true }
+tantivy = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+# Facade only; `search_demo` installs the JSONL subscriber through `config-log` (ADR-0013).
+tracing = { workspace = true }
+
+[dev-dependencies]
+# `search_demo --control` talks to an external rEtcd over gRPC.
+config-client = { workspace = true }
+config-core = { workspace = true }
+config-log = { workspace = true }
+# `#[retcd_test]` expands to `::config_log::testing::test_span(..)`, so both are needed.
+config-log-macros = { workspace = true }
+# `search_demo` without `--control` runs on an in-memory rEtcd.
+config-testkit = { workspace = true }
+# A thread-local collecting layer lets a row read the debug events a query logs.
+tracing-subscriber = { workspace = true }

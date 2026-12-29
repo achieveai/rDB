@@ -20191,7 +20191,7 @@ fn list_answer(
     let at = parse(root.as_bytes())
         .map_err(|error| Fault::from(format!("a list's own root key does not parse: {error}")))?;
     let listed = list_objects(
-        view,
+        &view.cursor(),
         at.tenant,
         at.affinity,
         &at.object_id,

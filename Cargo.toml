@@ -18,6 +18,7 @@ members = [
     "crates/rdb-value",
     "crates/rdb-api",
     "crates/rdb-pilot",
+    "crates/rdb-search",
     "crates/rdb-server",
 ]
 
@@ -62,6 +63,9 @@ cbor4ii = { version = "=1.2.3", default-features = false, features = ["use_alloc
 # A second, independent CBOR reader for rdb-value's tests only (ADR-rdb-0012 Verification;
 # s2-design §5). Exact pin; it ships in no product crate.
 ciborium = "=0.2.2"
+# rdb-search's in-memory word index (ADR-rdb-0030). Exact pin. No default features, so no mmap
+# directory, no zstd and no stemmer.
+tantivy = { version = "=0.27.0", default-features = false }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 
 # --- common ---

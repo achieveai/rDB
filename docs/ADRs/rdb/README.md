@@ -45,6 +45,7 @@ ADR that supersedes.
 | [0027](0027-history-trim-floor-and-snapshot-rebuild.md) | History trim floor and snapshot rebuild — History kept from a per-lineage floor; a copy behind it is rebuilt from a state snapshot (extends 0010) | Proposed |
 | [0028](0028-reopen-heal-on-a-majority-within-one-os-boot.md) | Reopen heal on a majority within one OS boot — only with `live_readd` on (extends 0009, amends 0022) | Proposed |
 | [0029](0029-change-feed-as-built.md) | The change feed as built (supersedes 0020's Decision) | **Accepted** |
+| [0030](0030-pushed-text-search.md) | Pushed-text search — the app stores text in rDB, a throwaway index beside it answers with ids | Proposed |
 
 0015 is held for RocksDB Merge (spec §4.3.4), deferred: ADR-rdb-0011 and ADR-rdb-0012 name it, and M8
 enables no Merge family. 0017 and 0018 are unallocated. The gap is deliberate: 0019 was numbered to sit with the validation

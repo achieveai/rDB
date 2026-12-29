@@ -8026,3 +8026,95 @@ fn f87_2_a_feed_storage_fault_is_typed_only_when_it_is_damage() {
         );
     }
 }
+
+/// Listing ids costs one seek per chain level for the page, not one per id and level: every
+/// reopen adds a level, so the old walk made each list slower than the last (full-text search
+/// lists every id after any write). 8 levels, 200 documents spread over them. Counted by
+/// RocksDB itself: memtable seeks, one per iterator seek, and the bytes point reads returned.
+/// Red if the list arm hands `list_objects` the plain view: 1,600 seeks.
+/// Unit (~100 ms): one engine, no thread.
+#[config_log::retcd_test]
+fn a_list_page_seeks_once_per_level_not_once_per_id() {
+    use rdb_core::contracts::ids::AffinityId;
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+
+    const LEVELS: u64 = 8;
+    const IDS: u64 = 200;
+    let id = |n: u64| format!("{n:04}").into_bytes();
+    let key = |n: u64| rdb_value::keys::root_key(TenantId(1), AffinityId(1), &id(n));
+
+    let dir = config_testkit::fs::temp_dir();
+    let path = dir.path().join("node");
+    reopened_with_marks(&path, LEVELS, &[]);
+    {
+        let raw = rocksdb::DB::open_cf(
+            &rocksdb::Options::default(),
+            &path,
+            rdb_storage::keys::COLUMN_FAMILIES,
+        )
+        .expect("raw open");
+        let cf = raw
+            .cf_handle(rdb_storage::keys::cf_for(Namespace::User))
+            .expect("cf");
+        let sealed = rdb_value::envelope::seal(rdb_value::envelope::Kind::Document, b"x")
+            .expect("a small payload");
+        for n in 0..IDS {
+            // Frame: kind 0 (value) | version u64 BE | bytes.
+            let mut framed = vec![0];
+            framed.extend_from_slice(&(n + 1).to_be_bytes());
+            framed.extend_from_slice(&sealed);
+            let level = Generation(1 + n % LEVELS);
+            let stored = rdb_storage::keys::encode_key(
+                PartitionId(1),
+                level,
+                Namespace::User,
+                key(n).as_bytes(),
+            );
+            raw.put_cf(cf, stored, framed).expect("raw put");
+        }
+    }
+    let engine = RocksEngine::open(&path).expect("reopen");
+    let view = engine
+        .snapshot(PartitionId(1), Generation(LEVELS), STEP_VIEW)
+        .expect("view");
+    assert_eq!(view.depth() as u64, LEVELS);
+
+    let root = rdb_value::keys::root_key(TenantId(1), AffinityId(1), b"0");
+    let mut perf = PerfContext::default();
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    perf.reset();
+    let answer = list_answer(
+        NodeId(1),
+        &view,
+        &root,
+        None,
+        1_000,
+        false,
+        ReadServiceOutcome::Served,
+    );
+    let seeks = perf.metric(PerfMetric::SeekOnMemtableCount);
+    let read_by_key = perf.metric(PerfMetric::GetReadBytes);
+    set_perf_stats(PerfStatsLevel::Disable);
+
+    let Ok(Answer::Read {
+        seen: Seen::Objects { objects, full },
+        ..
+    }) = answer
+    else {
+        panic!("not a page: {answer:?}");
+    };
+    assert!(!full);
+    let listed: Vec<_> = objects
+        .iter()
+        .map(|o| (o.id.clone(), o.root.expect("a root").0))
+        .collect();
+    let want: Vec<_> = (0..IDS).map(|n| (id(n), n + 1)).collect();
+    assert_eq!(listed, want);
+    // The counter works: a page that read nothing would count nothing.
+    assert!(seeks >= LEVELS, "{seeks} seeks: the counter is off");
+    assert_eq!(
+        (seeks, read_by_key),
+        (LEVELS, 0),
+        "seeks, and bytes read by key, for one page"
+    );
+}

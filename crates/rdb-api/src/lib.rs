@@ -54,9 +54,10 @@ mod test_store;
 pub use db::{
     app_request_id, ApiError, AsyncDb, Db, DbConfig, GetOk, Limit, NodeAddresses, NotReady,
     ObjectEntry, ObjectPage, OpenError, PartitionReady, PrefixDeleteError, PutError, PutOk, ReadOk,
-    RestartReason, ScopedDb, ScopedOk, ScopedPutError, ScopedSent, ScopedWrite, Source,
-    StorageOptions, Timeouts, TooLarge, TxnPut, TxnWrite, MAX_KEY, MAX_OBJECT_ID, MAX_OPS,
-    MAX_PAGE, MAX_SCOPED_ID, MAX_TXN_DEADLINE, MAX_VALUE, MAX_WRITE, TENANT,
+    RestartReason, ScopedDb, ScopedDelete, ScopedOk, ScopedPutError, ScopedSent, ScopedWrite,
+    Source, StorageOptions, Timeouts, TooLarge, TxnDelete, TxnPut, TxnWrite, MAX_KEY,
+    MAX_OBJECT_ID, MAX_OPS, MAX_PAGE, MAX_SCOPED_ID, MAX_TXN_DEADLINE, MAX_VALUE, MAX_WRITE,
+    TENANT,
 };
 pub use feed::{FeedCursor, FeedPage, FeedRecord, FeedWrite};
 pub use host::{Change, ListEdit, Look, PossibleLoss, PossibleLossReason, Seen};
