@@ -867,13 +867,85 @@ pub fn list_objects(
     limit: usize,
     rootless: bool,
 ) -> Result<(Vec<Listed>, bool), ListError> {
+    let mut found = Vec::new();
+    let full = walk_objects(
+        snapshot,
+        tenant,
+        affinity,
+        prefix,
+        after,
+        limit,
+        |id, root| {
+            let root = match root {
+                Some((version, bytes)) => {
+                    let opened = crate::envelope::open(bytes).map_err(|e| ListError::Root {
+                        id: id.clone(),
+                        why: e.to_string(),
+                    })?;
+                    Some((version, opened.kind))
+                }
+                None if rootless => None,
+                None => return Ok(false),
+            };
+            found.push(Listed { id, root });
+            Ok(true)
+        },
+    )?;
+    Ok((found, full))
+}
+
+/// An object id, and the version of its root.
+pub type IdVersion = (Vec<u8>, u64);
+
+/// The id and root version of each object [`list_objects`] finds without `rootless`, in the same
+/// order and pages. The stored value is never opened, so this does not notice a damaged one:
+/// reading that object still does.
+///
+/// # Errors
+/// [`ListError`]: a damaged key in the range, or a root with no version.
+pub fn list_versions(
+    snapshot: &dyn SnapshotRead,
+    tenant: TenantId,
+    affinity: AffinityId,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+) -> Result<(Vec<IdVersion>, bool), ListError> {
+    let mut found = Vec::new();
+    let full = walk_objects(
+        snapshot,
+        tenant,
+        affinity,
+        prefix,
+        after,
+        limit,
+        |id, root| {
+            found.extend(root.map(|(version, _)| (id, version)));
+            Ok(root.is_some())
+        },
+    )?;
+    Ok((found, full))
+}
+
+/// The walk of [`list_objects`] and [`list_versions`]. `see` takes each object's id, with its
+/// root's version and stored bytes when it has one, and answers whether the object counts. True
+/// when `limit` objects counted.
+fn walk_objects(
+    snapshot: &dyn SnapshotRead,
+    tenant: TenantId,
+    affinity: AffinityId,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+    mut see: impl FnMut(Vec<u8>, Option<(u64, &[u8])>) -> Result<bool, ListError>,
+) -> Result<bool, ListError> {
     let start = scoped_key(tenant, affinity, &esc_body(prefix)).to_vec();
     let mut from = match after {
         Some(after) => start.clone().max(skip_key(tenant, affinity, after)),
         None => start.clone(),
     };
-    let mut found = Vec::new();
-    while found.len() < limit {
+    let mut counted = 0;
+    while counted < limit {
         let Some((key, bytes)) = snapshot.scan(Namespace::User, &from, 1).into_iter().next() else {
             break;
         };
@@ -889,29 +961,18 @@ pub fn list_objects(
             })?;
         // A root sorts first among its object's records (`sub` 0x00), so a first record that is
         // not one means the object has none.
-        if rest == [SUB_ROOT] {
-            let damaged = |why: String| ListError::Root {
+        let root = if rest == [SUB_ROOT] {
+            let version = snapshot.version(Namespace::User, &key);
+            let version = version.ok_or_else(|| ListError::Root {
                 id: id.clone(),
-                why,
-            };
-            let version = snapshot
-                .version(Namespace::User, &key)
-                .ok_or_else(|| damaged("a value with no version".to_owned()))?;
-            let kind = crate::envelope::open(&bytes)
-                .map_err(|e| damaged(e.to_string()))?
-                .kind;
-            from = skip_key(tenant, affinity, &id);
-            found.push(Listed {
-                id,
-                root: Some((version, kind)),
-            });
+                why: "a value with no version".to_owned(),
+            })?;
+            Some((version, &bytes[..]))
         } else {
-            from = skip_key(tenant, affinity, &id);
-            if rootless {
-                found.push(Listed { id, root: None });
-            }
-        }
+            None
+        };
+        from = skip_key(tenant, affinity, &id);
+        counted += usize::from(see(id, root)?);
     }
-    let full = found.len() == limit;
-    Ok((found, full))
+    Ok(counted == limit)
 }

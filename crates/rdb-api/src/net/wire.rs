@@ -1588,6 +1588,7 @@ impl TryFrom<&Look> for WireLook {
                 limit: *limit as u64,
                 rootless: *rootless,
             },
+            Look::Versions { .. } => return Err(WireError::LocalOnly("a list of versions")),
         })
     }
 }
@@ -1812,6 +1813,7 @@ impl TryFrom<&Seen> for WireSeen {
                     .collect(),
                 full: *full,
             },
+            Seen::Versions { .. } => return Err(WireError::LocalOnly("a list of versions")),
         })
     }
 }

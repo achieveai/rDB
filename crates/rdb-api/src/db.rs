@@ -549,6 +549,19 @@ pub struct ObjectPage {
     pub at: Seq,
 }
 
+/// A page of [`Db::list_versions_in`]: objects with a root, in id order, from one view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionPage {
+    /// The id, whole, and the root's version of each object.
+    pub entries: Vec<(Bytes, u64)>,
+    /// As [`ObjectPage::next`].
+    pub next: Option<Bytes>,
+    /// The storage generation of the view.
+    pub generation: Generation,
+    /// The position of the view.
+    pub at: Seq,
+}
+
 /// A [`Db::delete_prefix_in`] that stopped (#147): how many objects it emptied first, and why it
 /// stopped. It is not atomic: run it again to finish, once the cause is gone. Its message says
 /// so only when a rerun can finish ([`Self::rerun_can_finish`]).
@@ -5729,7 +5742,8 @@ impl Db {
     /// `INVALID_ARGUMENT` (`KindMismatch`) when `look` does not fit the object's kind.
     /// `INCOMPATIBLE_VERSION` (retry `Quarantine`) when a record the read meets was written by a
     /// newer build, named before anything else about that record (M9 S7); a page that stops
-    /// before that record answers as usual.
+    /// before that record answers as usual. `INVALID_ARGUMENT` for a [`Look::Versions`]: use
+    /// [`Self::list_versions_in`].
     pub fn read(&self, object: &[u8], look: Look) -> Result<ReadOk, ApiError> {
         if let Some(error) = self.refuse_groupless("read", "use read_in") {
             return Err(error);
@@ -5749,6 +5763,11 @@ impl Db {
         object: &[u8],
         look: Look,
     ) -> Result<ReadOk, ApiError> {
+        if matches!(look, Look::Versions { .. }) {
+            return Err(ApiError::invalid(
+                "a read takes no versions look; use list_versions_in",
+            ));
+        }
         self.read_call(ClientCall::Get {
             identity: self.identity(),
             group,
@@ -5893,6 +5912,49 @@ impl Db {
             next,
             generation,
             at,
+        })
+    }
+
+    /// The id and version of each object [`Self::list_in`] lists, in the same order, pages and
+    /// limits, without its kind. **It does not notice a damaged value**, because it never opens
+    /// one; reading that object still does. Only a process that runs the partition's owner can
+    /// ask: the look has no wire form.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_in`], but `CORRUPT_HISTORY` only for a damaged key or a value with no
+    /// version. `NOT_PRIMARY`, with nothing read, when the owner runs in another process.
+    pub fn list_versions_in(
+        &self,
+        group: AffinityId,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<VersionPage, ApiError> {
+        let read = self.read_call(ClientCall::Get {
+            identity: self.identity(),
+            group,
+            object: Bytes::copy_from_slice(prefix),
+            look: Look::Versions {
+                after: after.map(Bytes::copy_from_slice),
+                limit,
+            },
+        })?;
+        let Seen::Versions { objects, full } = read.seen else {
+            return Err(ApiError::host(&format!(
+                "a list of versions was answered with {:?}",
+                read.seen
+            )));
+        };
+        let entries: Vec<_> = objects
+            .into_iter()
+            .map(|(id, version)| (Bytes::from(id), version))
+            .collect();
+        Ok(VersionPage {
+            next: entries.last().filter(|_| full).map(|(id, _)| id.clone()),
+            entries,
+            generation: read.generation,
+            at: read.at,
         })
     }
 
@@ -9168,7 +9230,8 @@ fn byte_string(read: ReadOk) -> Result<GetOk, ApiError> {
         | Seen::Members(_)
         | Seen::Items(_)
         | Seen::Range { .. }
-        | Seen::Objects { .. } => {
+        | Seen::Objects { .. }
+        | Seen::Versions { .. } => {
             return Err(ApiError::invalid(
                 "the object is not a byte string; read it with Db::read",
             ))
@@ -10794,7 +10857,8 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
             Look::Members { limit, .. }
             | Look::Items { limit, .. }
             | Look::ItemsAfter { limit, .. }
-            | Look::List { limit, .. },
+            | Look::List { limit, .. }
+            | Look::Versions { limit, .. },
         ) => *limit,
         Some(Look::Doc | Look::Range { .. }) | None => 0,
     };
@@ -10810,9 +10874,14 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
         Some(Look::Members {
             after: Some(after), ..
         }) => key_refusal(after, *identity, None, "read"),
-        Some(Look::List {
-            after: Some(after), ..
-        }) if after.len() > MAX_OBJECT_ID => Some(limit_refused(
+        Some(
+            Look::List {
+                after: Some(after), ..
+            }
+            | Look::Versions {
+                after: Some(after), ..
+            },
+        ) if after.len() > MAX_OBJECT_ID => Some(limit_refused(
             *identity,
             "object_id",
             Limit::ObjectId,
@@ -10825,7 +10894,7 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
                 request.0
             ),
         )),
-        Some(Look::List { .. }) => None,
+        Some(Look::List { .. } | Look::Versions { .. }) => None,
         Some(
             Look::Members { after: None, .. }
             | Look::Doc

@@ -284,6 +284,30 @@ fn new_scope_variants_are_appended_and_an_unknown_tag_is_refused() {
     assert!(matches!(frame, wire::WireError::Decode(_)), "{frame}");
 }
 
+/// A list of versions has no wire form, asked or answered: a peer that does not know the variant
+/// is never sent one. Cut: encode the look as a `List`, and the first is no refusal.
+#[test]
+fn a_list_of_versions_has_no_wire_form() {
+    let look = Look::Versions {
+        after: None,
+        limit: 1,
+    };
+    let seen = Seen::Versions {
+        objects: vec![(b"a".to_vec(), 1)],
+        full: true,
+    };
+    let refused = [
+        wire::WireLook::try_from(&look).expect_err("a look"),
+        wire::WireSeen::try_from(&seen).expect_err("an answer"),
+    ];
+    for refused in refused {
+        assert!(
+            matches!(refused, wire::WireError::LocalOnly("a list of versions")),
+            "{refused}"
+        );
+    }
+}
+
 /// #134: a call the node could not decode is not an owner fault, so no takeover step: its
 /// detail already says to check both sides run the same build, and its step is "retrying will
 /// not help". It keeps that across the wire. Cut: build it with `ApiError::owner_fault`: red.
@@ -2058,6 +2082,54 @@ async fn r4_t30_a_list_from_an_app_not_on_the_admin_list_is_refused_and_lists_no
         "nothing was listed",
     )
     .await;
+}
+
+/// A list of versions asked over a link, by an app that may list: the sender itself answers
+/// `NOT_PRIMARY` with nothing read, so the caller reads who the owner is again. The link stays
+/// up: the call posted after it is the first that node 1's node sees.
+/// Cut: drop the client arm from `Net::send`, red: the post is refused `Unreachable`, as for a
+/// link that is down. Integration (~150 ms).
+#[config_log::retcd_test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_versions_over_a_link_is_answered_not_primary_and_the_link_stays_up() {
+    let call = ClientCall::Get {
+        identity: identity(9, 1),
+        group: crate::db::DEFAULT_GROUP,
+        object: Bytes::new(),
+        look: Look::Versions {
+            after: None,
+            limit: 10,
+        },
+    };
+    let (got, answer) = app_admin_call("admin", call).await;
+    assert!(
+        matches!(
+            got,
+            Msg::Client(Client {
+                call: ClientCall::Status { .. },
+                ..
+            })
+        ),
+        "the call after it reaches node 1's node: {got:?}"
+    );
+    let Answer::Error { error, request } = answer else {
+        panic!("a refusal: {answer:?}");
+    };
+    assert_eq!(request, None);
+    assert_eq!(
+        (error.kind, error.no_mutation),
+        (ErrorKind::NotPrimary, true),
+        "{error}"
+    );
+    for part in [
+        "a list of versions",
+        "only the process of node 1, the owner of partition 1, serves it",
+        "nothing was read",
+        "ask in that process",
+    ] {
+        assert!(error.detail.contains(part), "{part:?} in {error}");
+    }
+    // Not the step of a refused write: nobody wrote.
+    assert_eq!(error.next_step(), None, "{error}");
 }
 
 /// #80 S4 (PR #244 review, net/mod.rs): as the move row, for `admin refill`: an app not on the

@@ -5013,6 +5013,8 @@ fn read_line(answer: Result<ReadOk, ApiError>) {
                 ));
             }
         }
+        // `Db::read` refuses the look that answers this.
+        rdb_api::Seen::Versions { .. } => say("a list of versions"),
         // `blob version=V size=S chunks=N upload=U`, then `bytes="..."` for a non-empty range.
         rdb_api::Seen::Range { blob, bytes } => {
             let m = &blob.manifest;

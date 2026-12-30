@@ -5368,6 +5368,62 @@ fn newer_build_document() -> Bytes {
     Bytes::from(bytes)
 }
 
+/// A list of versions never opens a value, so a damaged document and a newer build's are listed
+/// at their versions, where the objects list refuses the page. Reading either still refuses it.
+/// Cut: answer `Look::Versions` from `list_objects`, red: the versions are refused too.
+/// Integration (~1 s): Trio, a write and two raw damage writes.
+#[config_log::retcd_test]
+fn a_list_of_versions_lists_damaged_documents_that_a_read_refuses() {
+    let dir = config_testkit::fs::temp_dir();
+    let mut trio = Trio::new(dir.path(), Trio::fast);
+    trio.bootstrap();
+    trio.ready();
+    let doc = Change::Doc(Delta(vec![Op::Replace(int(1))]));
+    let good = trio
+        .write(compile_change(1, b"a", doc, Some(Expected::Absent)))
+        .expect("a sound document");
+    let mut damaged = rdb_value::envelope::seal(rdb_value::envelope::Kind::Document, &[0xf6])
+        .expect("a null fits")
+        .to_vec();
+    *damaged.last_mut().expect("a payload") ^= 1;
+    let mut versions = vec![(b"a".to_vec(), good)];
+    for (request, object, value, kind) in [
+        (2, b"b", Bytes::from(damaged), ErrorKind::CorruptHistory),
+        (
+            3,
+            b"c",
+            newer_build_document(),
+            ErrorKind::IncompatibleVersion,
+        ),
+    ] {
+        let version = trio
+            .sent(damage_write(request, object, value))
+            .expect("stored as it is");
+        versions.push((object.to_vec(), version));
+        let read = trio.look(request + 10, object, Look::Doc);
+        assert_eq!(read.map_err(|error| error.kind).err(), Some(kind));
+    }
+
+    let look = Look::Versions {
+        after: None,
+        limit: 10,
+    };
+    match trio.look(20, b"", look) {
+        Ok(Seen::Versions { objects, full }) => assert_eq!((objects, full), (versions, false)),
+        other => panic!("not a page of versions: {other:?}"),
+    }
+    let look = Look::List {
+        after: None,
+        limit: 10,
+        rootless: false,
+    };
+    let list = trio.look(21, b"", look);
+    assert_eq!(
+        list.map_err(|error| error.kind).err(),
+        Some(ErrorKind::CorruptHistory)
+    );
+}
+
 fn clear_call(request: u64, object: &'static [u8]) -> ClientCall {
     compile_change(request, object, Change::Clear, None)
 }
@@ -8087,9 +8143,11 @@ fn a_list_page_seeks_once_per_level_not_once_per_id() {
         NodeId(1),
         &view,
         &root,
-        None,
-        1_000,
-        false,
+        &Look::List {
+            after: None,
+            limit: 1_000,
+            rootless: false,
+        },
         ReadServiceOutcome::Served,
     );
     let seeks = perf.metric(PerfMetric::SeekOnMemtableCount);

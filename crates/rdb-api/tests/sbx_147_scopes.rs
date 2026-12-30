@@ -14,7 +14,7 @@ use config_core::ConfigStore;
 use rdb_api::{
     affinity_hash, partition_of, AffinityId, AsyncDb, Change, Db, DbConfig, ErrorKind, Limit,
     ListEdit, Look, ObjectKind, Scope, ScopedDb, ScopedWrite, Seen, Timeouts, TooLarge, TxnStatus,
-    MAX_PAGE, MAX_SCOPED_ID, TENANT,
+    MAX_OBJECT_ID, MAX_PAGE, MAX_SCOPED_ID, TENANT,
 };
 use rdb_core::contracts::txn::scoped_key;
 use rdb_core::{Generation, Namespace, PartitionId, SnapshotHandle, SnapshotRead as _};
@@ -402,6 +402,106 @@ fn sbx_147_h_list_ranges_end_at_a_scopes_last_key() {
         let second = c.list(0, Bytes::new(), first.next, 1).await.expect("list");
         assert_eq!(second.entries[0].id, b(b"x2"));
         assert_eq!(second.entries[0].kind, ObjectKind::Document);
+    });
+}
+
+/// #147 row w: a list of versions answers what the list does, by the app's own ids, page by page,
+/// and stays in its scope and workspace. Its limits and id lengths are refused as the list's, and
+/// no read takes the look. Cut: hand back the stored ids; drop `Look::Versions` from
+/// `read_refusal`'s limit; drop the refusal from a read, which then answers a page of stored ids.
+#[config_log::retcd_test]
+fn sbx_147_w_a_list_of_versions_is_the_list_with_its_scope_and_limits() {
+    let w = world(true);
+    let [a, _, c, d] = w.pinned();
+    w.on(async {
+        for id in [&b"x1"[..], b"x2", b"x3"] {
+            c.put(0, b(id), b(b"C"), None).await.expect("put");
+        }
+        c.put(0, b(b"x1"), b(b"C again"), None).await.expect("put");
+        for (scope, group, id) in [(&c, 1, b"x0"), (&d, 0, b"x1"), (&a, 0, b"x9")] {
+            scope.put(group, b(id), b(b"-"), None).await.expect("put");
+        }
+
+        for (scope, group, prefix, len) in [
+            (&c, 0, &b""[..], 3),
+            (&c, 0, b"x2", 1),
+            (&c, 1, b"", 1),
+            (&a, 0, b"", 1),
+            (&a, 1, b"", 0),
+        ] {
+            for limit in [1, 2, MAX_PAGE] {
+                let (mut after, mut seen) = (None, 0);
+                loop {
+                    let list = scope.list(group, b(prefix), after.clone(), limit).await;
+                    let list = list.expect("list");
+                    let page = scope
+                        .list_versions(group, b(prefix), after, limit)
+                        .await
+                        .expect("list_versions");
+                    let want: Vec<_> = list
+                        .entries
+                        .into_iter()
+                        .map(|e| (e.id, e.version))
+                        .collect();
+                    seen += want.len();
+                    assert_eq!(page.entries, want, "{group} {prefix:?} limit {limit}");
+                    assert_eq!(page.next, list.next, "{group} {prefix:?} limit {limit}");
+                    assert_eq!((page.generation, page.at), (list.generation, list.at));
+                    after = page.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(seen, len, "{group} {prefix:?} limit {limit}");
+            }
+        }
+
+        // Every refusal, as the list's own.
+        let long = Bytes::from(vec![b'x'; MAX_SCOPED_ID + 1]);
+        for (prefix, after, limit) in [
+            (b(b""), None, MAX_PAGE + 1),
+            (long.clone(), None, 1),
+            (b(b""), Some(long), 1),
+        ] {
+            let list = c.list(0, prefix.clone(), after.clone(), limit).await;
+            let list = list.map(|_| ()).expect_err("over a limit");
+            let refused = c.list_versions(0, prefix, after, limit).await;
+            let refused = refused.expect_err("over a limit");
+            assert_eq!(
+                (refused.kind, refused.too_large()),
+                (list.kind, list.too_large()),
+                "{refused}"
+            );
+        }
+        let look = Look::Versions {
+            after: None,
+            limit: 10,
+        };
+        let refused = c.read(0, b(b"x1"), look.clone()).await.expect_err("a read");
+        assert_eq!(refused.kind, ErrorKind::InvalidArgument, "{refused}");
+        assert!(
+            refused.detail.contains("use list or list_versions"),
+            "{refused}"
+        );
+        let db = Arc::clone(&w.db);
+        tokio::task::spawn_blocking(move || {
+            let long = vec![b'x'; MAX_OBJECT_ID + 1];
+            for refused in [
+                db.read_in(PIN, b"", look.clone()).map(|_| ()),
+                db.list_versions_in(PIN, b"", None, MAX_PAGE + 1)
+                    .map(|_| ()),
+                db.list_versions_in(PIN, b"", Some(&long), 1).map(|_| ()),
+            ] {
+                let refused = refused.expect_err("refused");
+                let whose = refused.too_large().map(|over| over.limit);
+                assert!(
+                    whose == Some(Limit::ObjectId) || refused.kind == ErrorKind::InvalidArgument,
+                    "{refused}"
+                );
+            }
+        })
+        .await
+        .expect("no panic");
     });
 }
 

@@ -55,7 +55,7 @@ pub use db::{
     app_request_id, ApiError, AsyncDb, Db, DbConfig, GetOk, Limit, NodeAddresses, NotReady,
     ObjectEntry, ObjectPage, OpenError, PartitionReady, PrefixDeleteError, PutError, PutOk, ReadOk,
     RestartReason, ScopedDb, ScopedDelete, ScopedOk, ScopedPutError, ScopedSent, ScopedWrite,
-    Source, StorageOptions, Timeouts, TooLarge, TxnDelete, TxnPut, TxnWrite, MAX_KEY,
+    Source, StorageOptions, Timeouts, TooLarge, TxnDelete, TxnPut, TxnWrite, VersionPage, MAX_KEY,
     MAX_OBJECT_ID, MAX_OPS, MAX_PAGE, MAX_SCOPED_ID, MAX_TXN_DEADLINE, MAX_VALUE, MAX_WRITE,
     TENANT,
 };

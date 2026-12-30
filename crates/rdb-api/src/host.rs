@@ -91,7 +91,7 @@ use rdb_storage::{
 use rdb_value::blob::{Blob, Upload};
 use rdb_value::collection::{CollectionKind, ElemOp, Members};
 use rdb_value::delta::{ApplyError, Delta};
-use rdb_value::keys::{list_objects, parse, root_key, Listed, RootKey};
+use rdb_value::keys::{list_objects, list_versions, parse, root_key, Listed, RootKey};
 use rdb_value::list::{Items, ListOp, Start, Token, DEFAULT_BLOCK_MAX};
 use rdb_value::repair::Cleared;
 use rdb_value::value::Value;
@@ -1366,6 +1366,16 @@ pub enum Look {
         /// List objects with no root too.
         rootless: bool,
     },
+    /// The id and version of each object a [`Look::List`] without `rootless` lists, in the same
+    /// order and pages ([`crate::Db::list_versions_in`]). It does not notice a damaged value:
+    /// reading that object still does. It is answered only in the process of the partition's
+    /// owner, and [`crate::Db::read_in`] takes none.
+    Versions {
+        /// Start after this object id.
+        after: Option<Bytes>,
+        /// The most objects to return.
+        limit: usize,
+    },
 }
 
 /// What a read saw.
@@ -1378,6 +1388,13 @@ pub enum Seen {
     Objects {
         /// The objects, in id order.
         objects: Vec<Listed>,
+        /// The page is full.
+        full: bool,
+    },
+    /// A page of object ids and versions ([`Look::Versions`]); `full` as in [`Self::Objects`].
+    Versions {
+        /// The objects, in id order.
+        objects: Vec<(Vec<u8>, u64)>,
         /// The page is full.
         full: bool,
     },
@@ -18765,21 +18782,8 @@ impl Host {
             return Err(Fault::from("read reply with no step view".to_owned()));
         };
         let (generation, at) = (view.generation(), view.at());
-        if let Look::List {
-            after,
-            limit,
-            rootless,
-        } = look
-        {
-            return list_answer(
-                self.node,
-                view,
-                root,
-                after.as_deref(),
-                *limit,
-                *rootless,
-                outcome,
-            );
+        if matches!(look, Look::List { .. } | Look::Versions { .. }) {
+            return list_answer(self.node, view, root, look, outcome);
         }
         let Some((version, digest)) = value else {
             return Ok(Answer::Read {
@@ -20134,7 +20138,7 @@ fn object_answer_unchecked(
                 read => read.map(Seen::Items),
             }
         }
-        Look::List { .. } => {
+        Look::List { .. } | Look::Versions { .. } => {
             return Err(Fault::from(
                 "a list is answered from the read reply, never as one object".to_owned(),
             ))
@@ -20176,34 +20180,41 @@ fn object_answer_unchecked(
     })
 }
 
-/// A [`Look::List`] page from `view`: the objects of `root`'s group whose id starts with `root`'s
-/// object id. Stored damage in the range refuses the page as `CORRUPT_HISTORY` with one warn
-/// line; the outer error faults the node, as [`object_answer`]'s does.
+/// A [`Look::List`] or [`Look::Versions`] page from `view`: the objects of `root`'s group whose
+/// id starts with `root`'s object id. Stored damage the look notices refuses the page as
+/// `CORRUPT_HISTORY` with one warn line; the outer error faults the node, as
+/// [`object_answer`]'s does.
 fn list_answer(
     node: NodeId,
     view: &RocksSnapshot,
     root: &RootKey,
-    after: Option<&[u8]>,
-    limit: usize,
-    rootless: bool,
+    look: &Look,
     outcome: ReadServiceOutcome,
 ) -> Result<Answer, Fault> {
     let at = parse(root.as_bytes())
         .map_err(|error| Fault::from(format!("a list's own root key does not parse: {error}")))?;
-    let listed = list_objects(
-        &view.cursor(),
-        at.tenant,
-        at.affinity,
-        &at.object_id,
-        after,
-        limit,
-        rootless,
-    );
+    let (cursor, tenant, group, prefix) = (view.cursor(), at.tenant, at.affinity, &at.object_id);
+    let listed = match look {
+        Look::List {
+            after,
+            limit,
+            rootless,
+        } => {
+            let after = after.as_deref();
+            list_objects(&cursor, tenant, group, prefix, after, *limit, *rootless)
+                .map(|(objects, full)| Seen::Objects { objects, full })
+        }
+        Look::Versions { after, limit } => {
+            list_versions(&cursor, tenant, group, prefix, after.as_deref(), *limit)
+                .map(|(objects, full)| Seen::Versions { objects, full })
+        }
+        _ => return Err(Fault::from(format!("{look:?} is not a list"))),
+    };
     view_whole(view, "list")?;
     Ok(match listed {
-        Ok((objects, full)) => Answer::Read {
+        Ok(seen) => Answer::Read {
             outcome,
-            seen: Seen::Objects { objects, full },
+            seen,
             generation: view.generation(),
             at: view.at(),
             recovery_mode: false,

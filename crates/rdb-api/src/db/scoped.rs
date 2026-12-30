@@ -26,7 +26,8 @@ use rdb_value::Expected;
 use super::async_db::{blocking, put_answer, read_answer, reused_answer};
 use super::{
     app_request_id, ApiError, AsyncDb, Db, GetOk, Limit, ObjectEntry, ObjectPage,
-    PrefixDeleteError, PutError, PutOk, ReadOk, TooLarge, TxnDelete, TxnPut, MAX_SCOPED_ID,
+    PrefixDeleteError, PutError, PutOk, ReadOk, TooLarge, TxnDelete, TxnPut, VersionPage,
+    MAX_SCOPED_ID,
 };
 use crate::host::{Change, Look};
 
@@ -134,6 +135,18 @@ impl AsyncDb {
             scope,
             pinned: None,
         }
+    }
+}
+
+/// The app's own id of an object a scoped list answered; an id that does not start with the
+/// scope's `head` is a fault, never an answer.
+fn stripped(head: &[u8], id: Bytes) -> Result<Bytes, ApiError> {
+    if id.starts_with(head) {
+        Ok(id.slice(head.len()..))
+    } else {
+        Err(ApiError::host(&format!(
+            "a scoped list answered id {id:02x?}, outside its scope"
+        )))
     }
 }
 
@@ -270,16 +283,16 @@ impl ScopedDb {
     }
 
     /// Read `look` of `id` in workspace `group`; as [`Db::read_in`]. A [`Look::List`] is
-    /// refused: use [`Self::list`].
+    /// refused: use [`Self::list`]. So is a [`Look::Versions`]: use [`Self::list_versions`].
     ///
     /// # Errors
     ///
     /// As [`Db::read_in`], `TOO_LARGE` for an id over [`MAX_SCOPED_ID`], and `INVALID_ARGUMENT`
     /// for a list look.
     pub async fn read(&self, group: u64, id: Bytes, look: Look) -> Result<ReadOk, ApiError> {
-        if matches!(look, Look::List { .. }) {
+        if matches!(look, Look::List { .. } | Look::Versions { .. }) {
             return Err(ApiError::invalid(
-                "a scoped read takes no list look; use list",
+                "a scoped read takes no list look; use list or list_versions",
             ));
         }
         let object = scoped_id(&self.scope, group, &id)?;
@@ -522,15 +535,7 @@ impl ScopedDb {
         let page = read_answer(
             blocking(move || db.list_in(affinity, &prefix, after.as_deref(), limit)).await,
         )?;
-        let strip = |id: Bytes| {
-            if id.starts_with(&head) {
-                Ok(id.slice(head.len()..))
-            } else {
-                Err(ApiError::host(&format!(
-                    "a scoped list answered id {id:02x?}, outside its scope"
-                )))
-            }
-        };
+        let strip = |id| stripped(&head, id);
         Ok(ObjectPage {
             entries: page
                 .entries
@@ -545,6 +550,41 @@ impl ScopedDb {
             next: page.next.map(strip).transpose()?,
             generation: page.generation,
             at: page.at,
+        })
+    }
+
+    /// The id and version of each object [`Self::list`] lists; as [`Db::list_versions_in`]. The
+    /// ids returned are the app's own. **It does not notice a damaged value**; reading that
+    /// object still does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::list_versions_in`], and `TOO_LARGE` for a `prefix` or `after` over
+    /// [`MAX_SCOPED_ID`].
+    pub async fn list_versions(
+        &self,
+        group: u64,
+        prefix: Bytes,
+        after: Option<Bytes>,
+        limit: usize,
+    ) -> Result<VersionPage, ApiError> {
+        let head = self.scope.prefix(group);
+        let prefix = scoped_id(&self.scope, group, &prefix)?;
+        let after = after
+            .map(|after| scoped_id(&self.scope, group, &after))
+            .transpose()?;
+        let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
+        let page = read_answer(
+            blocking(move || db.list_versions_in(affinity, &prefix, after.as_deref(), limit)).await,
+        )?;
+        Ok(VersionPage {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|(id, version)| Ok((stripped(&head, id)?, version)))
+                .collect::<Result<_, ApiError>>()?,
+            next: page.next.map(|id| stripped(&head, id)).transpose()?,
+            ..page
         })
     }
 
