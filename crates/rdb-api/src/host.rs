@@ -1376,6 +1376,12 @@ pub enum Look {
         /// The most objects to return.
         limit: usize,
     },
+    /// The version of each of these objects ([`crate::Db::versions_of_in`]). No value is opened,
+    /// and it is answered only where [`Self::Versions`] is.
+    VersionsOf {
+        /// The object ids.
+        ids: Vec<Bytes>,
+    },
 }
 
 /// What a read saw.
@@ -1398,6 +1404,9 @@ pub enum Seen {
         /// The page is full.
         full: bool,
     },
+    /// The version of each object asked for, in that order ([`Look::VersionsOf`]). `None`: it has
+    /// no root.
+    VersionsOf(Vec<Option<u64>>),
     /// A document and its version.
     Doc(Document),
     /// A page of a map or set, with its root.
@@ -18782,7 +18791,10 @@ impl Host {
             return Err(Fault::from("read reply with no step view".to_owned()));
         };
         let (generation, at) = (view.generation(), view.at());
-        if matches!(look, Look::List { .. } | Look::Versions { .. }) {
+        if matches!(
+            look,
+            Look::List { .. } | Look::Versions { .. } | Look::VersionsOf { .. }
+        ) {
             return list_answer(self.node, view, root, look, outcome);
         }
         let Some((version, digest)) = value else {
@@ -20138,7 +20150,7 @@ fn object_answer_unchecked(
                 read => read.map(Seen::Items),
             }
         }
-        Look::List { .. } | Look::Versions { .. } => {
+        Look::List { .. } | Look::Versions { .. } | Look::VersionsOf { .. } => {
             return Err(Fault::from(
                 "a list is answered from the read reply, never as one object".to_owned(),
             ))
@@ -20181,7 +20193,8 @@ fn object_answer_unchecked(
 }
 
 /// A [`Look::List`] or [`Look::Versions`] page from `view`: the objects of `root`'s group whose
-/// id starts with `root`'s object id. Stored damage the look notices refuses the page as
+/// id starts with `root`'s object id. Or the [`Look::VersionsOf`] objects of that group. Stored
+/// damage the look notices refuses the page as
 /// `CORRUPT_HISTORY` with one warn line; the outer error faults the node, as
 /// [`object_answer`]'s does.
 fn list_answer(
@@ -20207,6 +20220,13 @@ fn list_answer(
         Look::Versions { after, limit } => {
             list_versions(&cursor, tenant, group, prefix, after.as_deref(), *limit)
                 .map(|(objects, full)| Seen::Versions { objects, full })
+        }
+        Look::VersionsOf { ids } => {
+            let version = |id: &Bytes| {
+                let key = root_key(tenant, group, id);
+                cursor.version(Namespace::User, key.as_bytes())
+            };
+            Ok(Seen::VersionsOf(ids.iter().map(version).collect()))
         }
         _ => return Err(Fault::from(format!("{look:?} is not a list"))),
     };

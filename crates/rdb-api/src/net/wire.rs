@@ -1589,6 +1589,7 @@ impl TryFrom<&Look> for WireLook {
                 rootless: *rootless,
             },
             Look::Versions { .. } => return Err(WireError::LocalOnly("a list of versions")),
+            Look::VersionsOf { .. } => return Err(WireError::LocalOnly("a read of versions")),
         })
     }
 }
@@ -1814,6 +1815,7 @@ impl TryFrom<&Seen> for WireSeen {
                 full: *full,
             },
             Seen::Versions { .. } => return Err(WireError::LocalOnly("a list of versions")),
+            Seen::VersionsOf(_) => return Err(WireError::LocalOnly("a read of versions")),
         })
     }
 }

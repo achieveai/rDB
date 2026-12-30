@@ -80,6 +80,8 @@ pub use rdb_core::contracts::ids::{
 pub use rdb_core::contracts::txn::{Durability, Outcome, TxnRequest, TxnResult, TxnStatus};
 // The value types an app builds a change from, by name only (S4 A-8): no `rdb_value` internals.
 pub use rdb_value::blob::{Blob, Manifest, Upload};
+// For a crate that stores records of its own as byte strings (ADR-rdb-0030).
+pub use rdb_value::cbor;
 pub use rdb_value::collection::{Collection, CollectionKind, ElemOp, Member, Members};
 pub use rdb_value::delta::{Delta, Op};
 pub use rdb_value::list::{Item, Items, List, Token};

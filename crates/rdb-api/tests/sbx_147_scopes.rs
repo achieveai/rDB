@@ -480,7 +480,7 @@ fn sbx_147_w_a_list_of_versions_is_the_list_with_its_scope_and_limits() {
         let refused = c.read(0, b(b"x1"), look.clone()).await.expect_err("a read");
         assert_eq!(refused.kind, ErrorKind::InvalidArgument, "{refused}");
         assert!(
-            refused.detail.contains("use list or list_versions"),
+            refused.detail.contains("use list, list_versions"),
             "{refused}"
         );
         let db = Arc::clone(&w.db);
@@ -499,6 +499,71 @@ fn sbx_147_w_a_list_of_versions_is_the_list_with_its_scope_and_limits() {
                     "{refused}"
                 );
             }
+        })
+        .await
+        .expect("no panic");
+    });
+}
+
+/// #147 row x: the versions of many ids come from one view, in the order asked, each of the app's
+/// own object in its scope and workspace. One too many, one too long and a read with the look are
+/// refused. Cut: drop `Look::VersionsOf` from `read_refusal`'s page, or from a read's refusal.
+#[config_log::retcd_test]
+fn sbx_147_x_versions_of_many_ids_are_of_its_scope_and_in_order() {
+    let w = world(true);
+    let [a, _, c, d] = w.pinned();
+    w.on(async {
+        let mut versions = Vec::new();
+        for (scope, group) in [(&c, 0), (&c, 1), (&d, 0)] {
+            let put = scope.put(group, b(b"same"), b(b"-"), None).await;
+            versions.push(put.expect("put").ok.seq.0);
+        }
+        let last = c.put(0, b(b"last"), b(b"-"), None).await.expect("put");
+        let map = c.write(0, b(b"map"), Change::Map(Vec::new()), None).await;
+        let map = map.expect("a map").expect("written");
+        c.put(0, b(b"gone"), b(b"-"), None).await.expect("put");
+        c.write(0, b(b"gone"), Change::Delete, None)
+            .await
+            .expect("delete");
+
+        let ids = [&b"map"[..], b"never", b"same", b"gone", b"last", b"same"].map(b);
+        let (same, last, map) = (versions[0], last.ok.seq.0, map.ok.seq.0);
+        assert_eq!(
+            c.versions_of(0, &ids).await.expect("versions"),
+            [Some(map), None, Some(same), None, Some(last), Some(same)]
+        );
+        for (scope, group, want) in [
+            (&c, 1, Some(versions[1])),
+            (&d, 0, Some(versions[2])),
+            (&a, 0, None),
+        ] {
+            let got = scope.versions_of(group, &ids[2..3]).await;
+            assert_eq!(got.expect("versions"), [want], "{group}");
+        }
+        assert_eq!(c.versions_of(0, &[]).await.expect("none asked"), []);
+
+        let most = vec![b(b"never"); MAX_PAGE + 1];
+        let full = c.versions_of(0, &most[1..]).await.expect("a full page");
+        assert_eq!(full, [None; MAX_PAGE]);
+        let refused = c.versions_of(0, &most).await.expect_err("one too many");
+        assert_eq!(refused.kind, ErrorKind::InvalidArgument, "{refused}");
+        let long = [b(b"same"), b(&[b'x'; MAX_SCOPED_ID + 1])];
+        let refused = c.versions_of(0, &long).await.expect_err("an id too long");
+        assert_eq!(refused.kind, ErrorKind::TooLarge, "{refused}");
+        let look = Look::VersionsOf { ids: ids.into() };
+        let refused = c.read(0, b(b""), look.clone()).await.expect_err("a read");
+        assert!(refused.detail.contains("or versions_of"), "{refused}");
+        let db = Arc::clone(&w.db);
+        tokio::task::spawn_blocking(move || {
+            let refused = db.read_in(PIN, b"", look).expect_err("a read");
+            assert!(refused.detail.contains("or versions_of_in"), "{refused}");
+            let long = vec![b(b"same"), b(&[b'x'; MAX_OBJECT_ID + 1])];
+            let refused = db.versions_of_in(PIN, long).expect_err("an id too long");
+            assert_eq!(
+                refused.too_large().map(|over| over.limit),
+                Some(Limit::ObjectId),
+                "{refused}"
+            );
         })
         .await
         .expect("no panic");

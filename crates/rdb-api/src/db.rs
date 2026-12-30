@@ -5742,8 +5742,8 @@ impl Db {
     /// `INVALID_ARGUMENT` (`KindMismatch`) when `look` does not fit the object's kind.
     /// `INCOMPATIBLE_VERSION` (retry `Quarantine`) when a record the read meets was written by a
     /// newer build, named before anything else about that record (M9 S7); a page that stops
-    /// before that record answers as usual. `INVALID_ARGUMENT` for a [`Look::Versions`]: use
-    /// [`Self::list_versions_in`].
+    /// before that record answers as usual. `INVALID_ARGUMENT` for a [`Look::Versions`] or a
+    /// [`Look::VersionsOf`]: use [`Self::list_versions_in`] or [`Self::versions_of_in`].
     pub fn read(&self, object: &[u8], look: Look) -> Result<ReadOk, ApiError> {
         if let Some(error) = self.refuse_groupless("read", "use read_in") {
             return Err(error);
@@ -5763,9 +5763,9 @@ impl Db {
         object: &[u8],
         look: Look,
     ) -> Result<ReadOk, ApiError> {
-        if matches!(look, Look::Versions { .. }) {
+        if matches!(look, Look::Versions { .. } | Look::VersionsOf { .. }) {
             return Err(ApiError::invalid(
-                "a read takes no versions look; use list_versions_in",
+                "a read takes no versions look; use list_versions_in or versions_of_in",
             ));
         }
         self.read_call(ClientCall::Get {
@@ -5956,6 +5956,34 @@ impl Db {
             generation: read.generation,
             at: read.at,
         })
+    }
+
+    /// The version of each of `ids`, at most [`MAX_PAGE`], from one view and in their order.
+    /// `None`: no such object, or one with no root. As [`Self::list_versions_in`] it opens no
+    /// value, and only a process that runs the partition's owner can ask.
+    ///
+    /// # Errors
+    ///
+    /// A §5.4 refusal, or `UNAVAILABLE` when no answer came in time. `INVALID_ARGUMENT` for too
+    /// many ids, and `TOO_LARGE` for one over [`MAX_OBJECT_ID`]. `NOT_PRIMARY`, with nothing read,
+    /// when the owner runs in another process.
+    pub fn versions_of_in(
+        &self,
+        group: AffinityId,
+        ids: Vec<Bytes>,
+    ) -> Result<Vec<Option<u64>>, ApiError> {
+        let read = self.read_call(ClientCall::Get {
+            identity: self.identity(),
+            group,
+            object: Bytes::new(),
+            look: Look::VersionsOf { ids },
+        })?;
+        match read.seen {
+            Seen::VersionsOf(versions) => Ok(versions),
+            seen => Err(ApiError::host(&format!(
+                "a read of versions was answered with {seen:?}"
+            ))),
+        }
     }
 
     fn list_page(
@@ -9231,7 +9259,8 @@ fn byte_string(read: ReadOk) -> Result<GetOk, ApiError> {
         | Seen::Items(_)
         | Seen::Range { .. }
         | Seen::Objects { .. }
-        | Seen::Versions { .. } => {
+        | Seen::Versions { .. }
+        | Seen::VersionsOf(_) => {
             return Err(ApiError::invalid(
                 "the object is not a byte string; read it with Db::read",
             ))
@@ -10860,6 +10889,7 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
             | Look::List { limit, .. }
             | Look::Versions { limit, .. },
         ) => *limit,
+        Some(Look::VersionsOf { ids }) => ids.len(),
         Some(Look::Doc | Look::Range { .. }) | None => 0,
     };
     if page > MAX_PAGE {
@@ -10894,6 +10924,22 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
                 request.0
             ),
         )),
+        Some(Look::VersionsOf { ids }) => {
+            let long = ids.iter().find(|id| id.len() > MAX_OBJECT_ID)?;
+            Some(limit_refused(
+                *identity,
+                "object_id",
+                Limit::ObjectId,
+                long.len(),
+                MAX_OBJECT_ID,
+                format!(
+                    "the version of an id of {} bytes, over the {MAX_OBJECT_ID}-byte limit; \
+                     request {} not read",
+                    long.len(),
+                    request.0
+                ),
+            ))
+        }
         Some(Look::List { .. } | Look::Versions { .. }) => None,
         Some(
             Look::Members { after: None, .. }

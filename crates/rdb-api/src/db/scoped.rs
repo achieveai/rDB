@@ -201,6 +201,13 @@ impl ScopedDb {
         Arc::ptr_eq(&self.db, db.shared())
     }
 
+    /// Whether this process's declared node was removed; as [`Db::removed`]. Every call is then
+    /// refused `INVALID_ARGUMENT`.
+    #[must_use]
+    pub fn removed(&self) -> bool {
+        self.db.removed()
+    }
+
     /// The affinity group workspace `group` is placed on: [`scope_affinity`].
     #[must_use]
     pub fn affinity(&self, group: u64) -> AffinityId {
@@ -283,16 +290,20 @@ impl ScopedDb {
     }
 
     /// Read `look` of `id` in workspace `group`; as [`Db::read_in`]. A [`Look::List`] is
-    /// refused: use [`Self::list`]. So is a [`Look::Versions`]: use [`Self::list_versions`].
+    /// refused: use [`Self::list`]. So are a [`Look::Versions`] and a [`Look::VersionsOf`]: use
+    /// [`Self::list_versions`] and [`Self::versions_of`].
     ///
     /// # Errors
     ///
     /// As [`Db::read_in`], `TOO_LARGE` for an id over [`MAX_SCOPED_ID`], and `INVALID_ARGUMENT`
     /// for a list look.
     pub async fn read(&self, group: u64, id: Bytes, look: Look) -> Result<ReadOk, ApiError> {
-        if matches!(look, Look::List { .. } | Look::Versions { .. }) {
+        if matches!(
+            look,
+            Look::List { .. } | Look::Versions { .. } | Look::VersionsOf { .. }
+        ) {
             return Err(ApiError::invalid(
-                "a scoped read takes no list look; use list or list_versions",
+                "a scoped read takes no list look; use list, list_versions or versions_of",
             ));
         }
         let object = scoped_id(&self.scope, group, &id)?;
@@ -586,6 +597,22 @@ impl ScopedDb {
             next: page.next.map(|id| stripped(&head, id)).transpose()?,
             ..page
         })
+    }
+
+    /// The version of each of `ids` in workspace `group`, from one view and in their order; as
+    /// [`Db::versions_of_in`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::versions_of_in`], and `TOO_LARGE` for an id over [`MAX_SCOPED_ID`].
+    pub async fn versions_of(
+        &self,
+        group: u64,
+        ids: &[Bytes],
+    ) -> Result<Vec<Option<u64>>, ApiError> {
+        let ids = self.objects(group, ids.iter())?;
+        let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
+        read_answer(blocking(move || db.versions_of_in(affinity, ids)).await)
     }
 
     /// Delete every object of workspace `group` whose id starts with `prefix`; as

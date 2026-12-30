@@ -20,8 +20,21 @@ fn text(id: &str, version: u64, text: &str) -> Changed {
     Changed {
         id: Bytes::copy_from_slice(id.as_bytes()),
         version,
-        text: Some(text.to_owned()),
+        found: Found::Text(text.to_owned()),
     }
+}
+
+/// Two documents of one group each, whose facts [`with_facts`] says are read.
+const A: &str = "the first group.";
+const B: &str = "the other group.";
+
+fn with_facts() -> WorkspaceIndex {
+    let mut index = new_index();
+    for id in [A, B] {
+        let group = group_of(id.as_bytes()).expect("a group");
+        index.set_facts(group, 1, GroupState::Live);
+    }
+    index
 }
 
 /// The ids and versions of every document that holds the words of `query`, in id order.
@@ -104,40 +117,41 @@ fn removed_words_leave_memory_once_over_30_percent_of_the_segment_is_deleted() {
 /// last words find it. A remove takes it out, and a remove of what is not there counts nothing.
 #[retcd_test]
 fn an_edit_replaces_the_words_and_a_remove_drops_them() {
-    let mut index = new_index();
+    let mut index = with_facts();
     index
-        .apply(&[], vec![text("a", 1, "Alpha one"), text("b", 1, "alpha")])
+        .apply(&[], vec![text(A, 1, "Alpha one"), text(B, 1, "alpha")])
         .expect("two documents");
     assert_eq!(
         found(&index, "ALPHA"),
-        [("a".to_owned(), 1), ("b".to_owned(), 1)]
+        [(A.to_owned(), 1), (B.to_owned(), 1)]
     );
     for version in 2..=6 {
-        let new = text("a", version, &format!("beta round{version}"));
+        let new = text(A, version, &format!("beta round{version}"));
         index.apply(&[], vec![new]).expect("an edit");
-        assert_eq!(found(&index, "beta"), [("a".to_owned(), version)]);
+        assert_eq!(found(&index, "beta"), [(A.to_owned(), version)]);
     }
     assert_eq!(found(&index, "one"), []);
     assert_eq!(found(&index, "round5"), []);
-    assert_eq!(found(&index, "alpha"), [("b".to_owned(), 1)]);
+    assert_eq!(found(&index, "alpha"), [(B.to_owned(), 1)]);
     assert_eq!(index.documents(), 2);
     // Each counts its text, its id twice, and the rest.
     assert_eq!(
         index.charge(),
-        (11 + 2 + PER_DOCUMENT) + (5 + 2 + PER_DOCUMENT)
+        (11 + 32 + PER_DOCUMENT) + (5 + 32 + PER_DOCUMENT)
     );
     assert_eq!(
-        (index.len_at(b"a", 6), index.len_at(b"a", 5)),
+        (index.len_at(A.as_bytes(), 6), index.len_at(A.as_bytes(), 5)),
         (Some(11), None)
     );
 
-    let gone = [Bytes::from("a"), Bytes::from("never")];
+    let gone = [Bytes::from(A), Bytes::from("never")];
     assert_eq!(index.apply(&gone, Vec::new()).expect("a remove"), 1);
     assert_eq!(found(&index, "beta"), []);
-    assert_eq!((index.documents(), index.charge()), (1, 7 + PER_DOCUMENT));
+    assert_eq!((index.documents(), index.charge()), (1, 37 + PER_DOCUMENT));
     index
-        .apply(&[Bytes::from("b")], Vec::new())
+        .apply(&[Bytes::from(B)], Vec::new())
         .expect("the last");
+    index.keep_groups(&BTreeSet::new());
     assert!(index.is_empty());
     assert_eq!(index.charge(), 0);
 }
@@ -146,24 +160,28 @@ fn an_edit_replaces_the_words_and_a_remove_drops_them() {
 /// its version, so it is not read again, and is counted apart.
 #[retcd_test]
 fn an_unreadable_value_drops_the_old_words_and_is_remembered() {
-    let mut index = new_index();
+    let mut index = with_facts();
     index
-        .apply(&[], vec![text("a", 1, "alpha"), text("b", 1, "alpha")])
+        .apply(&[], vec![text(A, 1, "alpha"), text(B, 1, "alpha")])
         .expect("two documents");
     let broken = Changed {
-        text: None,
-        ..text("a", 2, "")
+        found: Found::Unreadable,
+        ..text(A, 2, "")
     };
     index.apply(&[], vec![broken]).expect("an unreadable value");
-    assert_eq!(found(&index, "alpha"), [("b".to_owned(), 1)]);
+    assert_eq!(found(&index, "alpha"), [(B.to_owned(), 1)]);
     assert_eq!((index.documents(), index.unreadable()), (1, 1));
-    assert_eq!(index.len_at(b"a", 2), Some(0), "known, so not read again");
-    assert_eq!(index.charge(), (2 + PER_DOCUMENT) + (7 + PER_DOCUMENT));
+    assert_eq!(
+        index.len_at(A.as_bytes(), 2),
+        Some(0),
+        "known, so not read again"
+    );
+    assert_eq!(index.charge(), (32 + PER_DOCUMENT) + (37 + PER_DOCUMENT));
     index
-        .apply(&[], vec![text("a", 3, "gamma")])
+        .apply(&[], vec![text(A, 3, "gamma")])
         .expect("text again");
     assert_eq!((index.documents(), index.unreadable()), (2, 0));
-    assert_eq!(found(&index, "gamma"), [("a".to_owned(), 3)]);
+    assert_eq!(found(&index, "gamma"), [(A.to_owned(), 3)]);
 }
 
 /// The ids one page answers for: after the page before, through its own last id, and through the
@@ -204,4 +222,88 @@ fn a_search_needs_every_word_and_counts_past_the_limit() {
     assert!(hits.windows(2).all(|pair| pair[0].score >= pair[1].score));
     assert_eq!(found(&index, "Red BLUE"), [("blue".to_owned(), 1)]);
     assert_eq!(found(&index, "blue green"), []);
+}
+
+/// The documents `message` recalls, best first.
+fn recalled(index: &WorkspaceIndex, message: &str) -> Vec<String> {
+    let mut found = index.recall(words(message)).expect("a recall");
+    std::iter::from_fn(|| index.next_of(&mut found))
+        .map(|hit| String::from_utf8(hit.expect("a hit").id.to_vec()).expect("a text id"))
+        .collect()
+}
+
+/// Which documents a message recalls. One word is enough only for a message of at most three, and
+/// words that nobody stored count for that; else two. They need 30% of the weight, and rare words
+/// weigh most. The best one comes first.
+#[retcd_test]
+fn a_message_recalls_what_holds_enough_of_its_rare_words() {
+    let mut index = new_index();
+    let mut batch: Vec<_> = (0..20)
+        .map(|n| text(&format!("d{n:02}"), 1, "the usual words of it"))
+        .collect();
+    batch.push(text("boat", 1, "the harbour repair of the boat"));
+    batch.push(text("both", 1, "harbour and invoice"));
+    batch.push(text("bill", 1, "the invoice"));
+    index.apply(&[], batch).expect("a batch");
+    for (message, want) in [
+        ("harbour", &["both", "boat"][..]),
+        ("harbour qqq zzz", &["both", "boat"]),
+        ("harbour qqq zzz yyy", &[]),
+        ("harbour harbour harbour harbour", &["both", "boat"]),
+        ("is a harbour invoice paid", &["both"]),
+        // `the` and `usual` are two words, and weigh next to nothing here.
+        ("the usual harbour repair boat", &["boat"]),
+        ("qqq", &[]),
+        ("", &[]),
+    ] {
+        assert_eq!(recalled(&index, message), want, "{message:?}");
+    }
+    // `bill` holds two of these, and the rare one is most of their weight.
+    assert_eq!(recalled(&index, "the invoice"), ["bill", "both"]);
+}
+
+/// Only the 12 rarest words count. Here 12 are in one document and 8 more in two others, which
+/// would have 30% of the weight of all 20.
+#[retcd_test]
+fn a_long_message_is_its_twelve_rarest_words() {
+    let mut index = new_index();
+    let many = |letter: &str, count| -> String {
+        let words = (0..count).map(|n| format!("{letter}{n} "));
+        words.collect()
+    };
+    let (rare, common) = (many("r", 12), many("c", 8));
+    let mut batch: Vec<_> = (0..20)
+        .map(|n| text(&format!("d{n:02}"), 1, "something else"))
+        .collect();
+    batch.push(text("rare", 1, &rare));
+    batch.push(text("common", 1, &common));
+    batch.push(text("common too", 1, &common));
+    index.apply(&[], batch).expect("a batch");
+    assert_eq!(recalled(&index, &format!("{common}{rare}")), ["rare"]);
+    let fewer = many("r", 11);
+    assert_eq!(
+        recalled(&index, &format!("{common}{fewer}")),
+        ["rare"],
+        "the 12th is one common word, and a document needs two"
+    );
+    assert_eq!(recalled(&index, &common).len(), 2);
+}
+
+/// A word that only removed documents held is a word nobody stored: it takes no part of the weight,
+/// although the index may still hold it.
+#[retcd_test]
+fn the_words_of_a_removed_document_weigh_nothing() {
+    let mut index = new_index();
+    let mut batch: Vec<_> = (0..20)
+        .map(|n| text(&format!("d{n:02}"), 1, "something else"))
+        .collect();
+    batch.push(text("gone", 1, "ghost wraith"));
+    batch.push(text("here", 1, "harbour"));
+    index.apply(&[], batch).expect("a batch");
+    let message = "ghost wraith harbour";
+    assert_eq!(recalled(&index, message), ["gone", "here"]);
+    let gone = [Bytes::from("gone")];
+    assert_eq!(index.apply(&gone, Vec::new()).expect("a remove"), 1);
+    assert_eq!(held(&index, "ghost"), 1, "still in the segment");
+    assert_eq!(recalled(&index, message), ["here"]);
 }

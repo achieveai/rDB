@@ -7,13 +7,14 @@ use std::sync::mpsc;
 
 use config_log::retcd_test;
 use rdb_api::{
-    Change, Db, DbConfig, Delta, Generation, NodeId, Op, OwnerEpoch, OwnerToken, Scope, ScopedOk,
-    Timeouts, Value,
+    Change, Db, DbConfig, Delta, ElemOp, Generation, NodeId, Op, OwnerEpoch, OwnerToken, Scope,
+    ScopedDelete, ScopedOk, Timeouts, Value,
 };
 
 use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
+use super::stored::tests::hex;
 use super::*;
 
 const TOKEN: OwnerToken = OwnerToken {
@@ -31,17 +32,26 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("runtime")
 }
 
-fn text(id: &str, version: u64, text: &str) -> Changed {
+/// The group of every document here that does not name another.
+const G: Group = *b"the group of all";
+
+/// The document `rest` of [`G`].
+fn id(rest: &str) -> Bytes {
+    Bytes::from([&G[..], rest.as_bytes()].concat())
+}
+
+fn text(rest: &str, version: u64, text: &str) -> Changed {
     Changed {
-        id: Bytes::copy_from_slice(id.as_bytes()),
+        id: id(rest),
         version,
-        text: Some(text.to_owned()),
+        found: Found::Text(text.to_owned()),
     }
 }
 
 /// An index that holds document `a`.
 fn one_document() -> WorkspaceIndex {
     let mut index = WorkspaceIndex::new(TOKEN).expect("an empty index");
+    index.set_facts(G, 1, GroupState::Live);
     index.apply(&[], vec![text("a", 1, "alpha")]).expect("a");
     index
 }
@@ -109,8 +119,8 @@ fn many_short_texts_count_for_their_documents_and_push_others_out() {
             .run(None, |index| index.apply(&[], new))
             .await
             .expect("a thousand");
-        // Each: one byte of text, two of its four-byte id, and 256.
-        let counted = MIN_CHARGE + 1_000 * (1 + 8 + 256);
+        // Each: one byte of text, two of its twenty-byte id, and 256.
+        let counted = MIN_CHARGE + 1_000 * (1 + 40 + 256);
         assert_eq!(held.charge.load(Ordering::Relaxed), counted);
         assert_eq!(open.close_unused(b"many", MIN_CHARGE + counted).len(), 0);
         assert_eq!(
@@ -119,7 +129,7 @@ fn many_short_texts_count_for_their_documents_and_push_others_out() {
         );
         assert!(!open.indexes.contains_key(b"old".as_slice()));
 
-        let gone: Vec<_> = ids.into_iter().map(Bytes::from).collect();
+        let gone: Vec<_> = ids.iter().map(|rest| id(rest)).collect();
         let (held, _) = held
             .run(None, move |index| index.apply(&gone, Vec::new()))
             .await
@@ -145,7 +155,7 @@ fn index_work_that_fails_or_loses_its_caller_leaves_no_half_changed_index() {
         };
 
         let failed = hold().await.run(None, |index| {
-            index.apply(&[Bytes::from("a")], Vec::new())?;
+            index.apply(&[id("a")], Vec::new())?;
             Err::<(), _>(SearchError::Index("test".to_owned()))
         });
         let failed = failed.await.map(|_| ());
@@ -166,7 +176,7 @@ fn index_work_that_fails_or_loses_its_caller_leaves_no_half_changed_index() {
         let (release, released) = mpsc::channel::<()>();
         let permit = Arc::clone(&work).acquire_owned().await.expect("open");
         let mut call = Box::pin(hold().await.run(Some(permit), move |index| {
-            index.apply(&[Bytes::from("a")], Vec::new())?;
+            index.apply(&[id("a")], Vec::new())?;
             started.send(()).expect("the row waits");
             released.recv().expect("the row releases it");
             index.apply(&[], vec![text("b", 2, "beta")])
@@ -181,9 +191,35 @@ fn index_work_that_fails_or_loses_its_caller_leaves_no_half_changed_index() {
         release.send(()).expect("the work waits");
         let index = slot.lock().await;
         let index = index.as_ref().expect("whole, so put back");
-        assert_eq!(index.len_at(b"b", 2), Some(4), "both halves of the work");
+        assert_eq!(
+            index.len_at(&id("b"), 2),
+            Some(4),
+            "both halves of the work"
+        );
         assert_eq!(index.documents(), 1);
     });
+}
+
+/// Three nodes of `partitions` partitions under `dir`, all in this process.
+fn config(dir: &std::path::Path, partitions: u32) -> DbConfig {
+    DbConfig {
+        failover: None,
+        partitions: Some(partitions),
+        ack_floor: true,
+        dir: dir.to_path_buf(),
+        hold: Vec::new(),
+        timeouts: Timeouts::default(),
+        dedup_cap: None,
+        dedup_retention: None,
+        local: rdb_api::db::ALL_NODES.to_vec(),
+        links: None,
+        client: rdb_api::db::DEFAULT_CLIENT,
+        boot: None,
+        storage: rdb_api::StorageOptions::default(),
+        addresses: None,
+        history_budget_bytes: None,
+        history_keep: None,
+    }
 }
 
 /// A database of three nodes in this process, and a [`Search`] over it.
@@ -198,29 +234,13 @@ impl World {
     fn open(partitions: u32, limits: Limits) -> Self {
         let rt = runtime();
         let dir = config_testkit::fs::temp_dir();
-        let config = DbConfig {
-            failover: None,
-            partitions: Some(partitions),
-            ack_floor: true,
-            dir: dir.path().to_path_buf(),
-            hold: Vec::new(),
-            timeouts: Timeouts::default(),
-            dedup_cap: None,
-            dedup_retention: None,
-            local: rdb_api::db::ALL_NODES.to_vec(),
-            links: None,
-            client: rdb_api::db::DEFAULT_CLIENT,
-            boot: None,
-            storage: rdb_api::StorageOptions::default(),
-            addresses: None,
-            history_budget_bytes: None,
-            history_keep: None,
-        };
         let store = Arc::new(config_testkit::MemStore::new());
         let handle = rt.handle().clone();
         let db = rt.block_on(async {
             let db = AsyncDb::new(Arc::new(
-                Db::open(config, store, handle).await.expect("open"),
+                Db::open(config(dir.path(), partitions), store, handle)
+                    .await
+                    .expect("open"),
             ));
             db.wait_ready(LONG).await.expect("ready");
             db
@@ -249,6 +269,58 @@ impl World {
     }
 }
 
+fn document(rest: &str, text: &str) -> Document {
+    Document {
+        rest: Bytes::copy_from_slice(rest.as_bytes()),
+        when: None,
+        tags: Vec::new(),
+        text: text.to_owned(),
+    }
+}
+
+/// A delete that leaves no mark, past the helpers.
+fn unmarked(rest: &str) -> ScopedDelete {
+    ScopedDelete {
+        id: text_key(&id(rest)),
+        if_version: None,
+    }
+}
+
+/// Runs `step`, on a thread of its own, each of the first `times` that the search or a write logs
+/// `message`. The call that logs it waits for the step.
+struct At {
+    message: &'static str,
+    step: Mutex<(usize, Box<dyn FnMut() + Send>)>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for At {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target().starts_with("rdb_search")
+            && fields(event).contains(&format!("message={} ", self.message))
+        {
+            let (times, step) = &mut *lock(&self.step);
+            if *times > 0 {
+                *times -= 1;
+                std::thread::scope(|scope| scope.spawn(step).join().expect("the step"));
+            }
+        }
+    }
+}
+
+/// What runs `step` when a call under it logs `message`; see [`At`].
+fn at(
+    message: &'static str,
+    times: usize,
+    step: impl FnMut() + Send + 'static,
+) -> impl tracing::Subscriber {
+    let step = Mutex::new((times, Box::new(step) as Box<dyn FnMut() + Send>));
+    tracing_subscriber::registry().with(At { message, step })
+}
+
 /// One scope, and one workspace of it.
 #[derive(Clone)]
 struct Tenant {
@@ -259,18 +331,17 @@ struct Tenant {
 
 impl Tenant {
     async fn put(&self, id: &str, text: &str) -> u64 {
-        let puts = vec![text_put(id.as_bytes(), text, None)];
-        self.db
-            .txn(self.workspace, puts, LONG)
+        let documents = [document(id, text)];
+        push(&self.db, self.workspace, G, &[], &documents, LONG)
             .await
-            .expect("put")
-            .ok
-            .seq
-            .0
+            .expect("a push");
+        let key = text_key(&self::id(id));
+        let got = self.db.get(self.workspace, key).await.expect("a read");
+        got.value.expect("stored").0
     }
 
     async fn delete(&self, id: &str) {
-        let deletes = vec![text_delete(id.as_bytes(), None)];
+        let deletes = vec![unmarked(id)];
         let sent: Option<ScopedOk> = self
             .db
             .txn_with_deletes(self.workspace, Vec::new(), deletes, LONG)
@@ -285,13 +356,73 @@ impl Tenant {
             .await
     }
 
+    async fn recall(&self, said: &str) -> Result<Recalled, SearchError> {
+        let ask = Ask { said, limit: 10 };
+        self.search
+            .recall(&self.db, self.workspace, &ask, LONG)
+            .await
+    }
+
+    /// Push `documents` to `group`.
+    async fn push(&self, group: Group, documents: &[Document]) -> Result<(), PushError> {
+        push(&self.db, self.workspace, group, &[], documents, LONG).await
+    }
+
+    /// The documents `said` recalls, best first, each as the first byte of its group and its rest.
+    async fn recalled(&self, said: &str) -> String {
+        let recalled = self.recall(said).await.expect("an answer");
+        let ids: Vec<_> = recalled
+            .hits
+            .iter()
+            .map(|hit| {
+                let rest = String::from_utf8_lossy(&hit.id[16..]);
+                format!("{}{rest}", char::from(hit.id[0]))
+            })
+            .collect();
+        ids.join(" ")
+    }
+
+    /// Store `value` as it is, past the helpers.
+    async fn raw(&self, id: Bytes, value: impl AsRef<[u8]>) {
+        let value = Bytes::copy_from_slice(value.as_ref());
+        let put = self.db.put(self.workspace, id, value, None).await;
+        put.expect("a plain put");
+    }
+
+    /// What is stored at `id`.
+    async fn stored(&self, id: Bytes) -> Option<Bytes> {
+        let got = self.db.get(self.workspace, id).await.expect("a read");
+        got.value.map(|(_, value)| value)
+    }
+
+    async fn delete_group(&self, group: Group) -> Result<Deleted, PushError> {
+        delete_group(&self.db, self.workspace, group, LONG).await
+    }
+
+    /// Hide `group` and stop there, before any of its texts is deleted.
+    async fn hide(&self, group: Group) {
+        let hidden = Arc::new(tokio::sync::Notify::new());
+        let told = Arc::clone(&hidden);
+        let telling = at("group_hidden", 1, move || told.notify_one());
+        tokio::select! {
+            biased;
+            () = hidden.notified() => {}
+            deleted = self.delete_group(group).with_subscriber(telling) => {
+                panic!("not stopped: {deleted:?}")
+            }
+        }
+    }
+
     /// The answer to `words`, and its ids in order.
     async fn found(&self, words: &str) -> (String, Answer) {
         let answer = self.query(words, LONG).await.expect("an answer");
         let mut ids: Vec<_> = answer
             .hits
             .iter()
-            .map(|hit| String::from_utf8(hit.id.to_vec()).expect("a text id"))
+            .map(|hit| {
+                let rest = hit.id.strip_prefix(&G).expect("of the one group");
+                String::from_utf8(rest.to_vec()).expect("a text id")
+            })
             .collect();
         ids.sort();
         assert_eq!(answer.hits.len(), answer.matched);
@@ -307,6 +438,560 @@ fn did(answer: &Answer) -> (usize, usize, usize, bool) {
         answer.documents,
         answer.rebuilt,
     )
+}
+
+/// rDB lets 8 reads wait on one partition and refuses the ones beyond. Every call here tries again,
+/// so 16 users at the same moment are all answered. Cut: ask once in `Clock::admitted`, red.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn sixteen_users_at_once_on_one_partition_are_all_answered() {
+    let world = World::open(1, LIMITS);
+    let deadline = Duration::from_secs(5) * config_testkit::poll::deadline_scale();
+    world.on(async {
+        let mut users = tokio::task::JoinSet::new();
+        for n in 0..16 {
+            let t = world.tenant(&format!("user{n}"));
+            users.spawn(async move {
+                for round in 0..3_u8 {
+                    let (group, said) = ([round; 16], format!("alpha{round}"));
+                    let documents = [document("a", &said)];
+                    let pushed = push(&t.db, 1, group, &[], &documents, deadline).await;
+                    assert!(pushed.is_ok(), "push: {pushed:?}");
+                    let ask = Ask {
+                        said: &said,
+                        limit: 10,
+                    };
+                    let recalled = t.search.recall(&t.db, 1, &ask, deadline).await;
+                    let recalled = recalled.map(|recalled| recalled.hits.len());
+                    assert_eq!(recalled, Ok(1), "recall");
+                    let answer = t.query(&said, deadline).await;
+                    assert_eq!(answer.map(|answer| answer.matched), Ok(1), "query");
+                    let deleted = delete_group(&t.db, 1, group, deadline).await;
+                    assert!(
+                        matches!(deleted, Ok(Deleted::Cleared)),
+                        "delete: {deleted:?}"
+                    );
+                }
+            });
+        }
+        while let Some(user) = users.join_next().await {
+            user.expect("every call of this user");
+        }
+    });
+}
+
+/// A call is made again only while rDB says it had no room and wrote nothing, and only when the
+/// wait ends before the deadline. No database.
+#[retcd_test]
+fn a_call_rdb_had_no_room_for_is_made_again_until_the_deadline() {
+    let no_room = ApiError::from_kernel(&rdb_api::RdbError::Overloaded {
+        partition: PartitionId(1),
+    });
+    assert!(no_room.no_mutation, "{no_room}");
+    let (mut maybe_written, mut other) = (no_room.clone(), no_room.clone());
+    maybe_written.no_mutation = false;
+    other.kind = ErrorKind::Unavailable;
+    let much_later = no_room.clone().with_retry_after(LONG + LONG);
+    let short = Duration::from_millis(30);
+    runtime().block_on(async {
+        for (case, refused, times, deadline, calls) in [
+            ("then there is room", &no_room, 3, LONG, 4..=4),
+            (
+                "the deadline has passed",
+                &no_room,
+                9,
+                Duration::ZERO,
+                1..=1,
+            ),
+            ("never room", &no_room, 1_000, short, 2..=30),
+            ("perhaps written", &maybe_written, 1, LONG, 1..=1),
+            ("another refusal", &other, 1, LONG, 1..=1),
+            ("room after the deadline", &much_later, 1, LONG, 1..=1),
+        ] {
+            let made = AtomicUsize::new(0);
+            let call = || async {
+                if made.fetch_add(1, Ordering::Relaxed) < times {
+                    Err(refused.clone())
+                } else {
+                    Ok(())
+                }
+            };
+            let answer = Clock::start(deadline).admitted(call).await;
+            let made = made.into_inner();
+            assert!(calls.contains(&made), "{case}: {made} calls");
+            let want = if made > times {
+                Ok(())
+            } else {
+                Err(refused.clone())
+            };
+            assert_eq!(answer, want, "{case}");
+        }
+    });
+    // A push that never had room says so as `Busy`: its caller did not read anything.
+    let refused = |error| PushError::from(ScopedPutError { error, sent: None });
+    assert!(matches!(refused(no_room), PushError::Busy));
+    assert!(matches!(refused(much_later), PushError::Rdb(_)));
+}
+
+/// Two pushes of one document at the same moment: at least one lands, the text that stays is one
+/// that said `ok`, and the other push says that another writer was there. Two pushes of two
+/// documents to a new group both land. Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn two_pushes_at_once_never_lose_a_text_that_said_ok() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        let mut changed = 0;
+        for round in 0..20_u8 {
+            let group = [round; 16];
+            let both = |rests: [&str; 2], texts: [&str; 2]| {
+                let left = [document(rests[0], texts[0])];
+                let right = [document(rests[1], texts[1])];
+                let (t, u) = (t.clone(), t.clone());
+                let left = tokio::spawn(async move { t.push(group, &left).await });
+                let right = tokio::spawn(async move { u.push(group, &right).await });
+                async move { [left.await.expect("left"), right.await.expect("right")] }
+            };
+            for pushed in both(["a", "b"], ["alpha"; 2]).await {
+                assert!(pushed.is_ok(), "two documents, round {round}: {pushed:?}");
+            }
+
+            let texts = ["left", "right"];
+            let mut said_ok = Vec::new();
+            for (text, pushed) in texts.into_iter().zip(both(["one"; 2], texts).await) {
+                match pushed {
+                    Ok(()) => said_ok.push(text),
+                    Err(PushError::Changed) => changed += 1,
+                    Err(other) => panic!("round {round}: {other:?}"),
+                }
+            }
+            let id = text_key(&[&group[..], b"one"].concat());
+            let stored = Record::of_text(&t.stored(id).await.expect("one text"));
+            assert!(
+                matches!(&stored, Record::Live { text, .. } if said_ok.contains(&&text[..])),
+                "round {round}: {stored:?}, ok: {said_ok:?}"
+            );
+        }
+        assert!(changed > 0, "no two pushes met");
+    });
+}
+
+/// Eight other pushes to the group come between a write and its look at the facts, one a try. The
+/// write is tried again until it is alone: the deadline is far. For a push and for a delete.
+/// Integration (~2 s): one database of three nodes.
+#[retcd_test]
+fn a_write_that_loses_eight_races_is_tried_until_it_lands() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        t.push(G, &[document("a", "alpha")]).await.expect("a push");
+        let races = |write: char| {
+            let (faster, rt) = (t.clone(), tokio::runtime::Handle::current());
+            let mut race = 0;
+            at("group_facts_read", 8, move || {
+                race += 1;
+                let other = [document(&format!("{write}{race}"), "beta")];
+                let pushed = rt.block_on(faster.push(G, &other));
+                pushed.expect("the faster one");
+            })
+        };
+        let documents = [document("b", "alpha")];
+        let pushed = t.push(G, &documents).with_subscriber(races('p')).await;
+        assert!(pushed.is_ok(), "{pushed:?}");
+        assert_eq!(t.found("alpha").await.0, "a b");
+        assert_eq!(t.found("beta").await.1.matched, 8);
+        let deleted = t.delete_group(G).with_subscriber(races('d')).await;
+        assert!(matches!(deleted, Ok(Deleted::Cleared)), "{deleted:?}");
+        assert_eq!(did(&t.found("alpha").await.1).2, 0);
+    });
+}
+
+/// Another push of the same document comes after this one read the facts and before it reads the
+/// text, also as the one that makes the group. This one is not written, and says so.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_push_between_the_two_reads_of_another_is_not_lost() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        for case in ["a new group", "a group that is there"] {
+            let (faster, rt) = (t.clone(), tokio::runtime::Handle::current());
+            let between = at("group_facts_read", 1, move || {
+                let pushed = rt.block_on(faster.push(G, &[document("a", case)]));
+                pushed.expect("the faster one");
+            });
+            let slower = [document("a", "slower")];
+            let pushed = t.push(G, &slower).with_subscriber(between).await;
+            assert!(
+                matches!(pushed, Err(PushError::Changed)),
+                "{case}: {pushed:?}"
+            );
+            let stored = Record::of_text(&t.stored(text_key(&id("a"))).await.expect("a text"));
+            assert!(
+                matches!(&stored, Record::Live { text, .. } if text == case),
+                "{stored:?}"
+            );
+        }
+    });
+}
+
+/// A write that cannot end in time is not started, and the answer says that nothing was written.
+/// Too little is left before the call, after the look at the facts, and after the hiding.
+/// Integration (~2 s): one database of three nodes.
+#[retcd_test]
+fn a_write_that_would_end_after_the_deadline_is_not_started() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let (soon, too_soon) = (Duration::from_millis(400), Duration::from_millis(50));
+    let late = |message| at(message, 1, move || std::thread::sleep(soon));
+    world.on(async {
+        let documents = [document("a", "alpha")];
+        let pushed = push(&t.db, 1, G, &[], &documents, too_soon).await;
+        assert!(matches!(pushed, Err(PushError::Busy)), "{pushed:?}");
+        let pushed = push(&t.db, 1, G, &[], &documents, soon);
+        let pushed = pushed.with_subscriber(late("group_facts_read")).await;
+        assert!(matches!(pushed, Err(PushError::Busy)), "{pushed:?}");
+        for id in [facts_key(&G), text_key(&id("a"))] {
+            assert_eq!(t.stored(id).await, None);
+        }
+
+        t.push(G, &documents).await.expect("a push");
+        let deleted = delete_group(&t.db, 1, G, too_soon).await;
+        assert!(matches!(deleted, Err(PushError::Busy)), "{deleted:?}");
+        assert_eq!(t.found("alpha").await.0, "a");
+        let deleted = delete_group(&t.db, 1, G, soon);
+        let deleted = deleted.with_subscriber(late("group_hidden")).await;
+        assert!(matches!(deleted, Ok(Deleted::Hidden)), "{deleted:?}");
+        assert!(t.stored(text_key(&id("a"))).await.is_some(), "not cleared");
+        assert_eq!(t.found("alpha").await.0, "");
+    });
+}
+
+/// A first push that is wrong or too large leaves nothing, so the next one still gives the group
+/// its tags. The largest one of each kind is taken: the limits here are rDB's own.
+/// Integration (~1 s): one database of three nodes, texts of 1 MiB.
+#[retcd_test]
+fn a_refused_first_push_leaves_no_group() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let sized = |rest: &str, len: usize| document(rest, &"x".repeat(len));
+    let many = |count: usize| -> Vec<_> { (0..count).map(|n| sized(&n.to_string(), 1)).collect() };
+    // What two texts of one-byte rests may hold together, by the sum in embed.md. The scope and
+    // the space are in each id; the group `G` has no zero byte.
+    let scope = t.db.scope().prefix(1);
+    let zeros = scope.iter().filter(|byte| **byte == 0).count();
+    let puts = 4 * (scope.len() + zeros + 71) + 2 * (5 + 17) + (5 + 16) + 5;
+    // The heads of the texts, the facts and the marker.
+    let both = rdb_api::MAX_WRITE - 265 - puts - 2 * 13 - 9 - 2;
+    let halves = |all: usize| vec![sized("a", all / 2), sized("b", all - all / 2)];
+    let id = |len: usize| vec![sized(&"r".repeat(len), 1)];
+    let tags = [Bytes::from("ws:home")];
+    let no_tag = vec![Document {
+        tags: vec![Bytes::new()],
+        ..document("a", "alpha")
+    }];
+    world.on(async {
+        for (case, refused) in [
+            ("documents", many(254)),
+            ("one id", id(865)),
+            ("one document", vec![sized("a", rdb_api::MAX_VALUE - 12)]),
+            ("in all", halves(both + 1)),
+            ("a tag", no_tag),
+            ("no document", Vec::new()),
+            ("one id twice", vec![document("a", "x"), document("a", "y")]),
+        ] {
+            let pushed = push(&t.db, 1, G, &tags, &refused, LONG).await;
+            match pushed.expect_err(case) {
+                PushError::Rdb(e) => {
+                    assert_eq!(e.error.kind, ErrorKind::TooLarge, "{case}: {e}");
+                    assert!(e.error.detail.starts_with("push wrote nothing: "), "{e}");
+                }
+                other => assert!(matches!(other, PushError::Invalid(_)), "{case}: {other:?}"),
+            }
+            assert_eq!(t.stored(facts_key(&G)).await, None, "{case}");
+        }
+        for (group, largest) in [
+            (1, many(253)),
+            (2, id(864)),
+            (3, vec![sized("a", rdb_api::MAX_VALUE - 13)]),
+            (4, halves(both)),
+        ] {
+            let pushed = t.push([group; 16], &largest).await;
+            assert!(pushed.is_ok(), "{group}: {pushed:?}");
+        }
+    });
+}
+
+/// A deleted group: hidden in one step, before a text is deleted; a late push is refused; the next
+/// delete clears it. The same for a group nobody pushed to yet. A clearing that meets something it
+/// cannot delete says `Hidden`, because the group is, and goes on once that is gone.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_deleted_group_is_hidden_at_once_and_takes_no_late_push() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        t.push(G, &[document("a", "alpha"), document("b", "alpha")])
+            .await
+            .expect("a push");
+        assert_eq!(t.found("alpha").await.0, "a b");
+        t.hide(G).await;
+        assert!(t.stored(text_key(&id("a"))).await.is_some(), "not cleared");
+        assert_eq!(t.found("alpha").await.0, "");
+        assert_eq!(t.recalled("alpha").await, "");
+        let new = [*b"nobody pushed it", G];
+        let never = t.delete_group(new[0]).await;
+        assert!(matches!(never, Ok(Deleted::Cleared)), "{never:?}");
+        for group in new {
+            let late = t.push(group, &[document("c", "alpha")]).await;
+            assert!(matches!(late, Err(PushError::GroupDeleted)), "{late:?}");
+        }
+        for again in 1..=2 {
+            let deleted = t.delete_group(G).await;
+            assert!(
+                matches!(deleted, Ok(Deleted::Cleared)),
+                "{again}: {deleted:?}"
+            );
+        }
+        for gone in ["a", "b", "c"] {
+            assert_eq!(t.stored(text_key(&id(gone))).await, None, "{gone}");
+        }
+        assert_eq!(did(&t.found("alpha").await.1), (0, 2, 0, false));
+
+        // A map does not fit one record, so the clearing of its group is refused.
+        let group = [b'm'; 16];
+        t.push(group, &[document("a", "alpha")])
+            .await
+            .expect("a push");
+        let map = text_key(&[&group[..], b"map"].concat());
+        let entry = ElemOp::Put(Value::Text("k".into()), Value::Text("v".into()));
+        t.db.write(1, map.clone(), Change::Map(vec![entry]), None)
+            .await
+            .expect("a map");
+        let refused = t.delete_group(group).await;
+        assert!(matches!(refused, Ok(Deleted::Hidden)), "{refused:?}");
+        assert_eq!(t.recalled("alpha").await, "");
+        t.db.write(1, map, Change::Delete, None)
+            .await
+            .expect("delete the map");
+        let deleted = t.delete_group(group).await;
+        assert!(matches!(deleted, Ok(Deleted::Cleared)), "{deleted:?}");
+    });
+}
+
+/// Somebody restores the group between two batches of its clearing: the clearing stops, says so,
+/// and the texts it had not reached are found again.
+/// Integration (~1 s): one database of three nodes, 300 short texts.
+#[retcd_test]
+fn a_group_restored_during_its_clearing_keeps_the_rest_of_its_texts() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        for batch in 0..2 {
+            let documents: Vec<_> = (0..150)
+                .map(|n| document(&format!("{batch}{n:03}"), "alpha"))
+                .collect();
+            t.push(G, &documents).await.expect("150 texts");
+        }
+        let facts = t.stored(facts_key(&G)).await.expect("facts");
+        let (restorer, rt) = (t.clone(), tokio::runtime::Handle::current());
+        let restored = at("group_cleared_batch", 1, move || {
+            rt.block_on(restorer.raw(facts_key(&G), &facts));
+        });
+        let deleted = t.delete_group(G).with_subscriber(restored).await;
+        assert!(matches!(deleted, Ok(Deleted::Restored)), "{deleted:?}");
+        assert_eq!(t.found("alpha").await.1.matched, 300 - 254);
+    });
+}
+
+/// What other programs may have stored. A record of a newer form, a broken one, a text without a
+/// head and a text of a group with no facts match nothing and are counted; no push writes over the
+/// first two. Fields this program does not know are kept, and change nothing.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn records_of_other_programs_are_never_answered_wrongly_nor_written_over() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    // A map of `n: 1` and no tags; then the same with a text's head around it.
+    let (extra, no_tags) = ("A2 61 6E 01 64 74 61 67 73 80", "A1 64 74 61 67 73 80");
+    let live_facts = hex(&format!("FF 01 {no_tags}"));
+    let extra_facts = hex(&format!("FF 01 {extra}"));
+    let extra_text = [hex(&format!("FF 01 00 00 00 0A {extra}")), b"alpha".into()].concat();
+    let mark = hex("FF 01 00 00 00 0A A1 67 64 65 6C 65 74 65 64 F5");
+    let newer_text = [
+        hex(&format!("FF 02 00 00 00 07 {no_tags}")),
+        b"alpha".into(),
+    ]
+    .concat();
+    let broken_text = hex("FF 01 00 00 00 FF A1");
+    world.on(async {
+        t.raw(facts_key(&G), &extra_facts).await;
+        for (rest, value) in [
+            ("broken", &broken_text[..]),
+            ("extra", &extra_text),
+            ("mark", &mark),
+            ("newer", &newer_text),
+            ("plain", b"alpha"),
+        ] {
+            t.raw(text_key(&id(rest)), value).await;
+        }
+        let (newer, none) = ([b'n'; 16], [b'o'; 16]);
+        t.raw(facts_key(&newer), hex(&format!("FF 02 {no_tags}")))
+            .await;
+        let alpha = [
+            hex(&format!("FF 01 00 00 00 07 {no_tags}")),
+            b"alpha".into(),
+        ]
+        .concat();
+        for group in [newer, none] {
+            t.raw(text_key(&[&group[..], b"t"].concat()), &alpha).await;
+        }
+        let (ids, answer) = t.found("alpha").await;
+        // The broken, the newer and the plain one, and the two whose group cannot be read.
+        assert_eq!((ids.as_str(), answer.unreadable), ("extra", 5));
+        assert_eq!(answer.documents, 1);
+
+        for (rest, group) in [("broken", G), ("newer", G), ("t", newer)] {
+            let id = text_key(&[&group[..], rest.as_bytes()].concat());
+            let before = t.stored(id.clone()).await;
+            let refused = t.push(group, &[document(rest, "beta")]).await;
+            assert!(
+                matches!(refused, Err(PushError::Unreadable)),
+                "{rest}: {refused:?}"
+            );
+            assert_eq!(t.stored(id).await, before, "{rest}");
+        }
+        let removed = t.push(G, &[document("mark", "beta")]).await;
+        assert!(
+            matches!(removed, Err(PushError::DocumentDeleted)),
+            "{removed:?}"
+        );
+        for rest in ["plain", "extra"] {
+            t.push(G, &[document(rest, "beta")]).await.expect(rest);
+        }
+        assert_eq!(t.stored(facts_key(&G)).await.expect("facts"), extra_facts);
+        // The first push to a group gives it facts, and so its text can be found.
+        t.push(none, &[document("u", "beta")]).await.expect("facts");
+        assert_eq!(t.stored(facts_key(&none)).await.expect("facts"), live_facts);
+        assert_eq!(t.recalled("alpha").await, "ot");
+        let unreadable = t.found("nothing").await.1.unreadable;
+        assert_eq!(unreadable, 3, "the broken and the newer ones");
+        // A group whose facts nobody can read can still be deleted.
+        let deleted = t.delete_group(newer).await;
+        assert!(matches!(deleted, Ok(Deleted::Cleared)), "{deleted:?}");
+        assert_eq!(t.found("nothing").await.1.unreadable, 2);
+    });
+}
+
+/// Between the search and the look at the store that follows it, texts and groups change. What is
+/// gone or edited is not answered, the group's next best document takes its place, and a group
+/// that only got another text is answered. One read serves all; only the facts that changed are
+/// read again. Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_recall_answers_nothing_that_went_before_its_last_look() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let events = Events::default();
+    let collecting = tracing_subscriber::registry().with(events.clone());
+    let _collecting = tracing::subscriber::set_default(collecting);
+    world.on(async {
+        for group in *b"edghsx" {
+            // `a` is the better one of each group.
+            let documents = [document("a", "alpha"), document("b", "alpha and more")];
+            t.push([group; 16], &documents).await.expect("a push");
+        }
+        assert_eq!(t.recalled("alpha").await.len(), "da ea ga ha sa xa".len());
+        events.take("");
+        t.recalled("alpha").await;
+        let checks = events.take("recall_checked");
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert!(
+            checks[0].contains("texts=12 groups=6 facts_read=0 "),
+            "{checks:?}"
+        );
+
+        let (changer, rt) = (t.clone(), tokio::runtime::Handle::current());
+        *lock(&t.search.before_answer) = Some(Box::new(move || {
+            let change = async {
+                let edited = [document("a", "beta")];
+                changer.push([b'e'; 16], &edited).await.expect("an edit");
+                let more = [document("c", "beta")];
+                changer.push([b's'; 16], &more).await.expect("another");
+                changer.hide([b'g'; 16]).await;
+                changer.delete_group([b'h'; 16]).await.expect("cleared");
+                let gone = [b"a", b"b"].map(|rest| text_key(&[&[b'd'; 16][..], rest].concat()));
+                for id in gone.into_iter().chain([facts_key(&[b'x'; 16])]) {
+                    let deleted = changer.db.write(1, id, Change::Delete, None).await;
+                    deleted.expect("a delete past the helpers");
+                }
+            };
+            tokio::task::block_in_place(|| rt.block_on(change));
+        }));
+        assert_eq!(t.recalled("alpha").await, "sa eb");
+    });
+}
+
+/// A write whose answer is lost is sent again, the same one, and lands once. With no answer to any
+/// of them the push says that it does not know, and never that nothing was written.
+/// Integration (~4 s): two calls whose writes wait for links that are cut.
+#[retcd_test]
+fn a_push_with_no_answer_is_sent_again_and_lands_once_or_says_unsettled() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        t.push(G, &[document("a", "first")]).await.expect("a push");
+        let cut = || {
+            for node in [2, 3] {
+                world.db.db().links().hold(NodeId(1), NodeId(node));
+            }
+        };
+        let heal = |db: &AsyncDb| {
+            for node in [2, 3] {
+                db.db().links().heal(NodeId(1), NodeId(node));
+            }
+        };
+        cut();
+        // Once the links are back, writes are refused for a few seconds more, and one may still
+        // land before that starts.
+        let (beside, rt) = (t.clone(), tokio::runtime::Handle::current());
+        let healing = at("text_write_resent", 1, move || {
+            heal(&beside.search.db);
+            let row = || beside.db.put(1, Bytes::from("row"), Bytes::from("x"), None);
+            rt.block_on(async {
+                let mut calm = Instant::now();
+                while calm.elapsed() < Duration::from_secs(1) {
+                    if row().await.is_err() {
+                        calm = Instant::now();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        });
+        let second = [document("a", "second")];
+        let pushed = t.push(G, &second).with_subscriber(healing).await;
+        assert!(pushed.is_ok(), "{pushed:?}");
+        let version = t.put("b", "x").await;
+        let row = t.db.get(1, text_key(&id("a"))).await.expect("a read");
+        let (at, value) = row.value.expect("stored");
+        assert!(
+            at < version,
+            "it landed before the push after it, and not again"
+        );
+        assert!(matches!(Record::of_text(&value), Record::Live { text, .. } if text == "second"));
+
+        cut();
+        let deadline = Duration::from_secs(1);
+        let (started, third) = (Instant::now(), [document("a", "third")]);
+        let third = |group| push(&t.db, 1, group, &[], &third, deadline);
+        // The second one waits for the group it makes.
+        let (text, facts) = tokio::join!(third(G), third([b'n'; 16]));
+        let took = started.elapsed();
+        for unknown in [text, facts] {
+            assert!(matches!(unknown, Err(PushError::Unsettled)), "{unknown:?}");
+        }
+        assert!(took < deadline * 5 / 4, "{took:?}");
+        heal(&world.db);
+    });
 }
 
 /// One workspace through a search's whole life: the refused questions, edits, a write that
@@ -357,13 +1042,13 @@ fn a_search_finds_exactly_what_is_stored() {
 
         // Values that are not text drop the old words, and are read once.
         let bytes = Bytes::from_static(b"red \xFF");
-        t.db.put(1, text_key(b"a"), bytes, None)
+        t.db.put(1, text_key(&id("a")), bytes, None)
             .await
             .expect("bytes that are not UTF-8");
-        t.db.txn_with_deletes(1, Vec::new(), vec![text_delete(b"b", None)], LONG)
+        t.db.txn_with_deletes(1, Vec::new(), vec![unmarked("b")], LONG)
             .await
             .expect("make room for the map");
-        t.db.write(1, text_key(b"b"), Change::Map(Vec::new()), None)
+        t.db.write(1, text_key(&id("b")), Change::Map(Vec::new()), None)
             .await
             .expect("a map");
         let (ids, answer) = t.found("red").await;
@@ -381,15 +1066,20 @@ fn a_search_finds_exactly_what_is_stored() {
         );
         // A document, but not a byte string.
         let replace = Op::Replace(Value::Text("red".to_owned()));
-        t.db.write(1, text_key(b"a"), Change::Doc(Delta(vec![replace])), None)
-            .await
-            .expect("a document that is a string");
+        t.db.write(
+            1,
+            text_key(&id("a")),
+            Change::Doc(Delta(vec![replace])),
+            None,
+        )
+        .await
+        .expect("a document that is a string");
         let (ids, answer) = t.found("red").await;
         assert_eq!(
             (ids.as_str(), answer.fetched, answer.unreadable),
             ("", 1, 2)
         );
-        t.db.write(1, text_key(b"b"), Change::Delete, None)
+        t.db.write(1, text_key(&id("b")), Change::Delete, None)
             .await
             .expect("delete the map");
         t.delete("a").await;
@@ -429,8 +1119,12 @@ fn a_call_that_runs_out_of_time_keeps_its_progress() {
     let t = world.tenant("app");
     world.on(async {
         for batch in 0..6 {
-            let puts = (0..50).map(|n| text_put(format!("{batch}-{n:02}").as_bytes(), "x", None));
-            t.db.txn(1, puts.collect(), LONG).await.expect("50 texts");
+            let documents: Vec<_> = (0..50)
+                .map(|n| document(&format!("{batch}-{n:02}"), "x"))
+                .collect();
+            push(&t.db, 1, G, &[], &documents, LONG)
+                .await
+                .expect("50 texts");
         }
         for documents in [100, 200] {
             let behind = tokio::time::timeout(LONG, t.query("x", Duration::ZERO)).await;
@@ -582,7 +1276,9 @@ fn a_workspace_over_a_limit_is_refused_and_memory_is_bounded() {
             "{refused:?}"
         );
 
-        let private = ["zebra", "four", "twelve", "thirteen", "fts1"];
+        let private = [
+            "zebra", "four", "twelve", "thirteen", "fts1", "the group",
+        ];
         let logged = lock(&events.0).clone();
         assert!(logged.len() > 20, "{logged:?}");
         for word in private {
@@ -758,6 +1454,18 @@ fn an_index_is_used_only_under_the_owner_token_it_was_built_for() {
             assert_eq!(lock(&t.search.open).indexes.len(), 0, "{case}");
         }
         assert!(lock(&t.search.before_answer).is_none(), "the restart ran");
+
+        // The writes name themselves, and say what to do.
+        let pushed = t.push(G, &[document("a", "red")]).await;
+        let deleted = t.delete_group(G).await.map(|_| ());
+        for (call, refused) in [("push", pushed), ("delete_group", deleted)] {
+            let refused = refused.expect_err("nobody leads").to_string();
+            assert!(
+                refused.contains(&format!("{call} wrote nothing")),
+                "{refused}"
+            );
+            assert!(!refused.contains("the read was refused"), "{refused}");
+        }
     });
 }
 
@@ -772,6 +1480,8 @@ fn a_search_of_a_read_only_recovery_copy_says_so() {
         t.put("a", "red").await;
         let (ids, answer) = t.found("red").await;
         assert_eq!((ids.as_str(), answer.recovery_mode), ("a", false));
+        let recalled = t.recall("red").await.expect("an answer");
+        assert_eq!((recalled.hits.len(), recalled.recovery_mode), (1, false));
         for node in [2, 3] {
             let db = t.search.db.clone();
             let promoted = tokio::task::spawn_blocking(move || {
@@ -793,5 +1503,166 @@ fn a_search_of_a_read_only_recovery_copy_says_so() {
         };
         assert!(answer.recovery_mode, "{answer:?}");
         assert_eq!(answer.matched, 1);
+        let recalled = t.recall("red").await.expect("an answer");
+        assert_eq!((recalled.hits.len(), recalled.recovery_mode), (1, true));
+    });
+}
+
+/// Gives partition 1 to node 2, whose process is `there`, and waits until a read of `group` from
+/// `here` crosses to it.
+fn move_away(here: &Db, there: &Db, group: rdb_api::AffinityId) {
+    let moved = there.promote_partition(PartitionId(1), NodeId(2), None);
+    moved.expect("promoted");
+    let started = Instant::now();
+    while let Err(refused) = here.get_in(group, b"nothing") {
+        assert!(started.elapsed() < LONG, "{refused}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The partition moves to a node of another process before the facts are listed, between two pages
+/// of the texts, or before a recall looks at the store again. Reads still answer, over the link; the
+/// reads of versions do not travel, and say so as `NotOwner`. While this process leads the
+/// partition the store's own refusal is passed on: it is not about who the owner is.
+/// Integration (~13 s): one formation, then three processes' worth of `Db` and `Net`, and the
+/// promote waits for the old owner's grant to end.
+#[retcd_test]
+fn a_partition_that_moves_to_another_process_during_a_call_is_not_owner() {
+    use rdb_api::net::{certs, faults::Faults, wire::Label, Net, NetConfig, PROTOCOL_VERSION};
+
+    let nodes = rdb_api::db::ALL_NODES;
+    // Three workers stop at the same time.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(6)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (dir, cert_dir) = (
+        config_testkit::fs::temp_dir(),
+        config_testkit::fs::temp_dir(),
+    );
+    let store = Arc::new(config_testkit::MemStore::new());
+    let open = |config| rt.block_on(Db::open(config, store.clone(), rt.handle().clone()));
+    let mut formed = open(config(dir.path(), 1)).expect("formed");
+    formed.wait_ready(LONG).expect("ready");
+    formed.shutdown();
+    drop(formed);
+
+    certs::generate(cert_dir.path(), &nodes.map(Label::Node)).expect("certs");
+    let listeners = nodes.map(|_| rt.block_on(config_testkit::ports::ephemeral_listener()).0);
+    let addrs: BTreeMap<NodeId, String> = nodes
+        .into_iter()
+        .zip(&listeners)
+        .map(|(node, on)| (node, on.local_addr().expect("bound").to_string()))
+        .collect();
+    let (mut nets, mut dbs) = (Vec::new(), Vec::new());
+    for (node, listener) in nodes.into_iter().zip(listeners) {
+        let _entered = rt.enter();
+        let label = Label::Node(node);
+        let boot = rdb_api::db::next_boot(dir.path()).expect("a boot");
+        let links = rdb_api::transport::Links::new();
+        let net = NetConfig {
+            tls: certs::load(cert_dir.path(), &label).expect("certs"),
+            label,
+            boot,
+            peers: nodes.into_iter().filter(|peer| *peer != node).collect(),
+            dial: NetConfig::dial_lower(node, &addrs),
+            protocol_version: PROTOCOL_VERSION,
+            admin_apps: BTreeSet::new(),
+            faults: Faults::new(),
+        };
+        nets.push(Net::start(net, &links, Some(listener)).expect("a net"));
+        let own = DbConfig {
+            local: vec![node],
+            links: Some(links),
+            boot: Some(boot),
+            ..config(dir.path(), 1)
+        };
+        dbs.push(Arc::new(open(own).expect("open")));
+    }
+    for db in &dbs {
+        db.wait_ready(LONG).expect("ready");
+    }
+
+    let here = AsyncDb::new(Arc::clone(&dbs[0]));
+    let mut search = Search::new(here.clone());
+    search.limits = Limits { page: 2, ..LIMITS };
+    let search = Arc::new(search);
+    let on = |workspace| Tenant {
+        db: here.scoped(Scope::new(b"app", None).expect("a scope")),
+        workspace,
+        search: Arc::clone(&search),
+    };
+    rt.block_on(async {
+        let (partition, search) = (PartitionId(1), Arc::clone(&search));
+        for t in [1, 2, 3].map(on) {
+            for id in ["a", "b", "c"] {
+                t.put(id, "red").await;
+            }
+            assert_eq!(t.found("red").await.0, "a b c");
+        }
+
+        let t = on(1);
+        let led = Workspace {
+            tenant: &t.db,
+            space: 1,
+            partition,
+            clock: Clock::start(LONG),
+        };
+        let token = dbs[0].ownership(partition).expect("led here").token;
+        let refused = ApiError::from_kernel(&rdb_api::RdbError::NotPrimary {
+            partition,
+            hint: None,
+        });
+        let passed_on = search.not_led_here(&led, token, refused.clone());
+        assert_eq!(passed_on, SearchError::Rdb(refused));
+
+        // Three calls stop at their place, one of them moves the partition, and all go on.
+        let all = Arc::new(std::sync::Barrier::new(3));
+        let stop = || {
+            let all = Arc::clone(&all);
+            move || {
+                all.wait();
+                all.wait();
+            }
+        };
+        let mover = {
+            let (all, there) = (Arc::clone(&all), Arc::clone(&dbs[1]));
+            let (here, group) = (here.clone(), t.db.affinity(1));
+            move || {
+                all.wait();
+                move_away(here.db(), &there, group);
+                all.wait();
+            }
+        };
+        let query = |workspace| {
+            let t = on(workspace);
+            async move { t.query("red", LONG).await.map(|_| ()) }
+        };
+        *lock(&search.before_answer) = Some(Box::new(stop()));
+        let recall = {
+            let t = on(3);
+            async move { t.recall("red").await.map(|_| ()) }
+        };
+        for (before, call) in [
+            (
+                "the facts are listed",
+                tokio::spawn(query(1).with_subscriber(at("search_catch_up", 1, mover))),
+            ),
+            (
+                "the second page",
+                tokio::spawn(query(2).with_subscriber(at("search_page", 1, stop()))),
+            ),
+            ("the last look", tokio::spawn(recall)),
+        ] {
+            let refused = call.await.expect("no panic");
+            assert_eq!(
+                refused,
+                Err(SearchError::NotOwner { partition }),
+                "{before}"
+            );
+        }
+        let read = t.db.get(1, text_key(&id("a"))).await;
+        assert!(read.expect("over the link").value.is_some());
     });
 }

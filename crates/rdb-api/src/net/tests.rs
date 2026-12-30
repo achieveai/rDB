@@ -284,27 +284,34 @@ fn new_scope_variants_are_appended_and_an_unknown_tag_is_refused() {
     assert!(matches!(frame, wire::WireError::Decode(_)), "{frame}");
 }
 
-/// A list of versions has no wire form, asked or answered: a peer that does not know the variant
-/// is never sent one. Cut: encode the look as a `List`, and the first is no refusal.
+/// A list or a read of versions has no wire form, asked or answered: a peer that does not know the
+/// variant is never sent one. Cut: encode the look as a `List`, and the first is no refusal.
 #[test]
-fn a_list_of_versions_has_no_wire_form() {
-    let look = Look::Versions {
+fn a_list_and_a_read_of_versions_have_no_wire_form() {
+    let list = Look::Versions {
         after: None,
         limit: 1,
     };
-    let seen = Seen::Versions {
+    let listed = Seen::Versions {
         objects: vec![(b"a".to_vec(), 1)],
         full: true,
     };
-    let refused = [
-        wire::WireLook::try_from(&look).expect_err("a look"),
-        wire::WireSeen::try_from(&seen).expect_err("an answer"),
-    ];
-    for refused in refused {
-        assert!(
-            matches!(refused, wire::WireError::LocalOnly("a list of versions")),
-            "{refused}"
-        );
+    let read = Look::VersionsOf { ids: Vec::new() };
+    let answer = Seen::VersionsOf(vec![Some(1)]);
+    for (look, seen, what) in [
+        (list, listed, "a list of versions"),
+        (read, answer, "a read of versions"),
+    ] {
+        let refused = [
+            wire::WireLook::try_from(&look).expect_err("a look"),
+            wire::WireSeen::try_from(&seen).expect_err("an answer"),
+        ];
+        for refused in refused {
+            assert!(
+                matches!(refused, wire::WireError::LocalOnly(named) if named == what),
+                "{refused}"
+            );
+        }
     }
 }
 

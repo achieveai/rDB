@@ -1,393 +1,371 @@
 # ADR-rdb-0030: Pushed-text search — the app stores text in rDB, a throwaway index beside it answers with ids
 
-**Status:** Proposed
-**Date:** 2026-12-28
+**Status:** Proposed. The plan was approved on 2026-12-29. Slice 1 is built; slices 2 to 5 and the saved
+copy are planned.
+**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory
 **Spec:** `docs/rdb/design-specification.md` §3.1 (only the owner serves), §4.3.3 (object namespace),
 §5.1–§5.3 (transactions, visibility), §8.1 and §8.4 (generations, read-only recovery). It amends none.
 
+**How to read it:** **BUILT** is what the code does. **PLANNED** is agreed and does not exist yet.
+
 ## Summary
 
-- The app writes text under a document id. Search returns ids. The app looks up its own rows.
-- The text is a normal rDB object, in the same workspace and the same transaction as the row.
-- The word index (Tantivy, a Rust search library) lives in **memory** on the owner node. It is a copy.
-- Writes never touch the index. **Each search first catches the index up with the stored text.**
-- So there is no order between a write and the index to get wrong. Crash, unknown outcome, direct
-  delete and rebuild are all the same step.
-- An acknowledged add, edit or remove is seen by every search that starts after it, unless the answer
-  says `recovery_mode` is true.
-- One index per workspace. No search can reach another tenant's words.
-- One new rDB call: a transaction that can also delete.
-- Cost: a search after a write lists the workspace's ids. So v1 caps a workspace at 10,000 documents.
-- **Slice 1 is built. At that cap it misses two of the five proposed targets, both speed.** See "Verification".
+- The app pushes text into rDB, in groups such as conversations. Search answers with document ids.
+- Two questions. **Recall:** a whole message, any word may match. **Typed:** a few words, all must match.
+- The stored text is the truth. The word index (Tantivy, a Rust search library) is a copy in the owner's
+  **memory**, one per user. It can be thrown away and rebuilt.
+- One rule keeps group writes in order: read the group's facts, then write only if they have not changed.
+- Recall looks at the store again before it answers. So nothing removed before that look is returned.
+- Sized for about 1,000 active users on one machine.
+- **The weak spot today:** every search first lists all ids of that user, and index commits take turns.
+  Slice 2 changes both.
 
-## Slice 1 contract
-
-Built on main at `a3a7d60f`. This section says what the code does.
-
-### Files
-
-| File | Change |
-|---|---|
-| `Cargo.toml`, `Cargo.lock` | member `crates/rdb-search`; pin `tantivy` (below) |
-| `rdb-search/src/lib.rs` | new: key helpers, `Search`, `Answer`, `Hit`, `SearchError`, the catch-up |
-| `rdb-search/src/index.rs` | new: `WorkspaceIndex`, the only file that names Tantivy types |
-| `rdb-search/examples/search_demo.rs` | new: the hands-on entry point |
-| `rdb-api/src/db.rs` | `TxnDelete`, `Db::txn_with_deletes` |
-| `rdb-api/src/db/scoped.rs` | `ScopedDelete`, `ScopedDb::txn_with_deletes`, `ScopedDb::is_of` (same database?) |
-| `rdb-api/src/lib.rs` | exports the two new types |
-| `rdb-storage/src/snapshot.rs` | `RocksSnapshot::cursor` |
-| `rdb-api/src/host.rs` | one line: `list_answer` lists through that cursor |
-
-**The cursor changes every list of objects in rDB, not only search.** The answers are the same. Before, each
-id started new RocksDB iterators in every older generation. Now one page keeps one iterator per generation open.
-
-```toml
-# workspace: exact pin, no default features (no mmap, no zstd, no stemmer)
-tantivy = { version = "=0.27.0", default-features = false }
-```
-
-No crate depends on `rdb-search`.
-
-### Stored layout
-
-```text
-text of document D in workspace W  =  the byte object  TEXT_PREFIX || D  in W
-TEXT_PREFIX = FF 66 74 73 31        ("\xFFfts1", 5 bytes; "1" is the layout number)
-value       = the text's UTF-8 bytes, nothing else
-probe id    = FF 66 74 73 30        ("\xFFfts0"), read by search, never written
-```
-
-- Ids starting `\xFFfts` are reserved. That is a rule for the app; nothing checks it. `0xFF` never occurs in UTF-8, so a text id cannot collide.
-- A document id is at most **880 bytes**: `MAX_SCOPED_ID` (885) less 5. Over it: `TOO_LARGE`.
-
-### New rDB call: a transaction that can delete
-
-```rust
-// db.rs
-pub struct TxnDelete<'a> { pub group: AffinityId, pub object: &'a [u8], pub if_version: Option<u64> }
-pub fn txn_with_deletes(&self, puts: &[TxnPut<'_>], deletes: &[TxnDelete<'_>], deadline: Duration)
-    -> Result<Option<PutOk>, PutError>;
-// scoped.rs
-pub struct ScopedDelete { pub id: Bytes, pub if_version: Option<u64> }
-pub async fn txn_with_deletes(&self, group: u64, puts: Vec<ScopedWrite>, deletes: Vec<ScopedDelete>,
-    deadline: Duration) -> Result<Option<ScopedOk>, ScopedPutError>;
-```
-
-It compiles, checks the request, then sends. In order:
-
-1. Refuse before the compile, nothing sent:
-   - both lists empty, or one object named twice: `INVALID_ARGUMENT`;
-   - two groups: `CROSS_AFFINITY`;
-   - puts + deletes over `MAX_OPS` (255), or over the size sum: `TOO_LARGE`. A delete counts as a put of
-     an empty value.
-2. Compile puts and deletes (`compile_confirmed`). On a busy partition the owner cannot confirm "nothing to
-   delete", and answers `UNKNOWN_OUTCOME`. Then:
-   - **read each object to delete** (`is_stored`). The read waits only for the writes before it;
-   - leave out the ones that are gone, and compile again;
-   - all of it ends by `deadline`. A read that cannot confirm in time: `UNAVAILABLE`, `no_mutation`,
-     "nothing was sent, call again".
-3. Check each delete against the compiled request (`checked_deletes`):
-
-| Found | Do |
-|---|---|
-| exactly one: the root's delete | keep it |
-| none, `if_version: Some` | refuse `CONDITION_FAILED`, nothing sent, even if the whole compile is empty |
-| none, `if_version: None` | already gone: the request **needs it to stay absent** (`Condition::Absent`), so a racing create is refused |
-| anything else (map, blob, many records) | refuse `INVALID_ARGUMENT`, nothing sent |
-
-4. Send.
-
-- `Ok(None)`: no puts, no versions, and nothing was there to delete. Removing twice is safe.
-- **Unpublished upload chunks.** An object can hold only the chunks of an upload that was never published.
-  It reads as gone. So a delete of it is refused on a quiet partition, but may count as already gone on a
-  busy one. The chunks stay either way.
-
-### `rdb-search` signatures
-
-```rust
-pub const TEXT_PREFIX: &[u8] = b"\xFFfts1";
-pub const MAX_DOCUMENTS: usize = 10_000;           // per workspace
-pub const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024; // per workspace
-pub const MAX_OPEN_BYTES: usize = 256 * 1024 * 1024; // all open indexes; see "Memory"
-pub const MAX_QUERY_BYTES: usize = 1_024;
-pub const MAX_HITS: usize = 100;
-
-pub fn text_key(document: &[u8]) -> Bytes;
-pub fn text_put(document: &[u8], text: &str, if_version: Option<u64>) -> ScopedWrite;
-pub fn text_delete(document: &[u8], if_version: Option<u64>) -> ScopedDelete;
-
-pub struct Search { /* AsyncDb, open indexes, one permit */ }
-impl Search {
-    pub fn new(db: AsyncDb) -> Self;
-    /// A `tenant` from another `AsyncDb` is refused: `Rdb`, `INVALID_ARGUMENT`.
-    pub async fn query(&self, tenant: &ScopedDb, workspace: u64, words: &str, limit: usize,
-        deadline: Duration) -> Result<Answer, SearchError>;
-}
-pub struct Hit { pub id: Bytes, pub version: u64, pub score: f32 }
-pub struct Answer {
-    pub hits: Vec<Hit>,        // best score first, at most `limit`
-    pub matched: usize,        // every document that matches; more than `hits` means hits were cut
-    pub documents: usize,      // in the index now, unreadable ones not counted
-    pub fetched: usize,        // texts read by this call
-    pub removed: usize,        // documents dropped by this call
-    pub rebuilt: bool,         // this call started from an empty index
-    pub unreadable: usize,     // stored under the prefix but not UTF-8 text
-    pub recovery_mode: bool,   // as `ReadOk::recovery_mode`
-}
-```
-
-There is no push call. The app puts `text_put(..)` or `text_delete(..)` in its own transaction:
-
-```rust
-tenant.txn(ws, vec![row, text_put(b"doc-1", "red bicycle", None)], deadline).await?;             // add, edit
-tenant.txn_with_deletes(ws, vec![], vec![row_delete, text_delete(b"doc-1", None)], deadline).await?; // remove
-```
-
-| `SearchError` | When | Caller does |
+| | Content | State |
 |---|---|---|
-| `NotOwner { partition }` | no node in this process leads the partition, or it stopped leading during the call | ask `AsyncDb::route(tenant.affinity(ws))`, send the search there |
-| `Behind { documents }` | `deadline` passed first. `documents` is what the index holds, or 0 if the call never got the workspace's turn | call again; finished batches are kept |
-| `WorkspaceTooLarge { documents, text_bytes }` | over a cap above. Both numbers are "at least": the walk stops there | split the workspace |
-| `Query(&'static str)` | no words, over `MAX_QUERY_BYTES`, `limit` 0 or over 100 | fix the call |
-| `Rdb(ApiError)` | an rDB read was refused | follow `ApiError::retry` |
-| `Index(String)` | Tantivy failed or its task panicked (`JoinError`); that index is dropped | call again; it rebuilds |
-
-**A search covers every document or it is an error.** `matched` shows when `limit` cut the hits.
-
-### Index (`index.rs`)
-
-- `Index::create_in_ram`. Nothing is written to disk.
-- Field `id`: bytes, `INDEXED | STORED`. Field `text`: indexed with frequencies, not stored.
-- Analyzer, the same for text and query: `SimpleTokenizer` then `LowerCaser`. Split at anything not a
-  letter or digit; lower case. No stemming: `bikes` does not find `bike`.
-- Query: `BooleanQuery::intersection` of one `TermQuery` per word. **All words must match.** No query syntax.
-- Beside it, `known`: a `BTreeMap` from id to version, text length and an unreadable mark.
-- `apply(removed, changed)`: one writer (1 thread, 15 MB), one commit, wait for merges, reload, update `known`.
-- **Merge policy** (`merge_policy`). Tantivy keeps documents in segments and rewrites (merges) them.
-  - Segments under 100 documents count as one size, and eight of one size merge. So an edit does not
-    rewrite a large segment. Tantivy's default is 10,000, a whole workspace.
-  - A segment with over 30% of its documents deleted is rewritten without them.
-- `apply` and the search run in `spawn_blocking`. The index lock **and the permit** move in with the work,
-  so a dropped caller cannot free them early. After an error or a panic the index is dropped.
-- **Memory.** An index counts for 64 KiB, plus for each document its text, its id twice and 256 bytes.
-  Over `MAX_OPEN_BYTES` the least recently used are dropped. An index with no documents is not kept.
-- **What that limit does not bound.** It is an estimate, not a hard cap:
-  - texts of 4 KB whose words are all different held 1.6 times their count; short texts at most 1.1 times;
-  - the up to 15 MB of the one running writer is not counted;
-  - an index in use counts but is never dropped, so many calls at once can go over;
-  - **the process grew by about twice the count**: 45 to 47 MiB for an index that counts as 22 (one run, and
-    allocator waste is in it). So plan for about 500 MiB of process memory when 256 MiB is in use.
-
-### The ordering rule: catch up, then answer
-
-`query` does this, holding the workspace's lock:
-
-1. `token = Db::ownership(partition)?.token`. `None`: `NotOwner`. If the index was built under
-   another token, throw it away and start empty.
-2. Read the probe id with `ScopedDb::read`. Keep its `(generation, at)` and `recovery_mode`.
-   Same pair as the last finished catch-up: nothing changed in the partition, go to 5.
-3. Walk `ScopedDb::list(ws, TEXT_PREFIX, ..)`, 1,000 ids a page. A page's **range** runs from after the
-   previous page's last id through this page's last id. With no `next`, it runs to the end of the prefix.
-   - An id whose version is not in `known`: `get` it, and index the version the `get` returned.
-   - A `known` id in the range but not on the page, or whose `get` finds nothing: remove it.
-   - Not a byte string (`get` refuses `INVALID_ARGUMENT`), or not UTF-8: delete its old words, keep its
-     version in `known` marked unreadable, and go on.
-4. Every page done: store the pair from step 2, read **before** the walk. A write during the walk
-   moves `at`, so the next search looks again.
-5. Search. Then `Db::still_owner(partition, token)`. False: drop the index, answer `NotOwner`.
-
-One permit per `Search` covers one page of ids, or one batch of texts and its `apply` (at most 1,000 texts or
-8 MiB). So tenants take turns. The probe in step 2 takes no permit, so an unchanged search does not wait
-behind another tenant's batch.
-
-**A call can overrun its deadline.** Past it, a call still lists ids and reads up to 100 texts (`MIN_FETCHED`),
-then answers `Behind` if any are left. Else a short deadline would index one document a call.
-
-### Hands-on entry point
-
-```bash
-scripts/local-cluster.sh up --dir /tmp/fts/retcd --base-port 28400
-cargo run -p rdb-search --example search_demo -- --dir /tmp/fts/data \
-  --control 127.0.0.1:28402,127.0.0.1:28412,127.0.0.1:28422
-```
-
-It opens three data nodes in this process on real RocksDB. Tenant `demo`, workspace 1, 4 partitions
-(`--partitions 1` for `promote`), search deadline 120 s (`--deadline-ms N`). Without `--control` the control
-store is in memory: `reopen` works, a second run on the folder does not.
-
-- The commands are in the header of `search_demo.rs`: `push`, `edit`, `remove`, `search`, `list`, `fill`,
-  `wipe`, `reopen`, `promote` and more.
-- Every command ends with a line that starts `ok` or `err`. The log is `<dir>/logs/search_demo.jsonl`. It
-  holds no text and no query.
-- A search prints `ok hits=[a@7 row=yes] matched=1 documents=1 fetched=1 removed=0 rebuilt=true unreadable=0 recovery=false ms=12`.
-
-**First scenario, pass or fail:**
-
-| Step | Must print |
-|---|---|
-| `push a red bicycle`, `search red` | hit `a` |
-| `search red` again | hit `a`, `fetched=0 removed=0` |
-| `edit a V green bicycle`, `search red`, `search green` | no hit, then hit `a` |
-| `edit a V blue` with the old `V` | `CONDITION_FAILED`; `search blue` has no hit |
-| `remove a`, `search green` | no hit, `removed=1` |
-| `edit a V late`, then `remove a V`, after the remove | `CONDITION_FAILED` twice; still absent |
-| `push a again`, `reopen`, `search again` | hit `a`, `rebuilt=true` |
-| `ws 2`, `search again`; then `tenant other`, `ws 1`, `search again` | no hit, `documents=0`, both times |
-| `tenant demo`, `ws 1`, `wipe`, `search again` | no hit, `documents=0` |
-| `ws 3`, `fill 1500`, `search filler` | `matched=1500 documents=1500` |
-| remove the last, 1,001st, 1,000th, then first id, in that order so each is at its page edge (`doc-01499`, `-01000`, `-00999`, `-00000`), `search filler` after each | `removed=1` each time; `documents` 1499, 1498, 1497, 1496 |
-
-### Left out of slice 1
-
-`txn_as` with deletes, a push wrapper, an "only if absent" put, phrases, prefixes, snippets, paging, a
-`forget` call, search on a node that is not the owner, gateway, C#.
+| Faster list | ids and versions without opening the values | BUILT |
+| Slice 1 | final stored form, push, delete a group, recall with a hit check | BUILT |
+| Slice 2 | catch-up by marker, recall that does not wait, idle unload, warm-up, 8 writers | PLANNED |
+| Slice 3 | filters by tag and date, word endings, common words, pasted text | PLANNED |
+| Slice 4 | remove one document, move a group, restore a group. **Before any real data** | PLANNED |
+| Slice 5 | a typed search box that forgives a missing word | PLANNED |
+| After that | the saved copy of the index, typing errors | PLANNED |
 
 ## Context
 
-- Documents are often **changed and removed**, so those rules must be exact.
-- One workspace is one affinity group, so one partition (`scope_affinity`). Row and text can share a
-  transaction, and a search needs one node only.
-- `ScopedDb::txn` takes byte puts only. Deletes in a multi-op request exist inside (`Db::delete_pack`).
-- An object's version is the `seq` (position) of the write. `ScopedDb::list` gives it without the value.
+- An assistant should remember what a user said before. The question is then a whole message, not keywords.
+- Documents are edited and removed. A removed one must not come back, also not through a late retry.
+- One workspace is one affinity group, so one partition (`scope_affinity`). A search needs one node only.
+- An object's version is the `seq` (position) of the write that made it.
+- The raw conversations live elsewhere: other workspaces, or outside rDB. One transaction cannot span two
+  affinity groups. So the search text has its own transaction.
 
 ## Decision
 
-### 1. Add, edit, remove
+### 1. One space per user, documents in groups (BUILT)
 
-| Case | Rule |
+- A **space** is one workspace of the user's scope. It holds all search texts of that user.
+- A **group** is one conversation, for example. Its id is 16 bytes, chosen by the app, never used again for
+  something else.
+- A **document** is one text in a group. Its id is the group, then a `rest` the app chooses. All `rest`s of
+  an app have one form of fixed length.
+- Tags sit on the group and on each document. A tag is not a permission: only the scope separates users.
+- The app pushes the text it wants found, and keeps its own store. **If a push fails, the app must push
+  again.** No shared transaction does it for the app.
+
+### 2. Stored form (BUILT, final)
+
+| Record | Object id | Value |
+|---|---|---|
+| Text | `FF 66 74 73 31` (`\xFFfts1`), group, rest | `FF 01`, head length (4 bytes, big-endian), head, the text in UTF-8 |
+| Facts of a group | `FF 66 74 73 32` (`\xFFfts2`), group | `FF 01`, fields |
+| Marker of a space | `FF 66 74 73 30` (`\xFFfts0`) | `FF 01`. Only its version counts |
+
+`01` is the form number. Head and fields are one map of rDB's canonical CBOR (ADR-rdb-0012).
+
+| Field | In | Rule |
+|---|---|---|
+| `tags` | text, facts | list of byte strings, in byte order, each once. At most 32, each 1 to 64 bytes. Always there, may be empty |
+| `when` | text | milliseconds since 1970 UTC. Left out when undated |
+| `deleted` | text, facts | the record is a **mark**: what was there is gone, whatever else the map holds |
+
+| Example | Value in hex |
 |---|---|
-| Add or edit, no condition | Writes over what is there. It also **brings back** a removed id. |
-| Edit with `if_version: Some(v)` | Lands only on version `v`. Use this for every edit. |
-| What the condition covers | Only its own object. One failed condition refuses the whole transaction. |
-| Row and text together | Both get the same version. Put the condition on the row; the text may go without. |
-| Two edits at once | Never mixed. With versions: one lands, the other is `CONDITION_FAILED`. Without: the later one wins, or is refused `CONDITION_FAILED` too (rDB guards every put with the version it compiled against). |
-| Late edit after a remove | With a version: refused. Without one: the document comes back. |
-| Re-add a removed id | A normal add. It gets a new version. |
-| `UNKNOWN_OUTCOME` | Settle it as any rDB write: `status_of` or `resend_within`. Search shows what is stored. |
-| Row too big to delete in one transaction | Refused, nothing written. Delete the text first (search stops finding it), then call `ScopedDb::write(Change::Delete)` on the row until `Ok(None)`. |
+| Text "Hi", tag `kind:turn`, 2026-12-01 00:00 UTC | `FF 01  00 00 00 1F  A2  64 74 61 67 73  81  49 6B 69 6E 64 3A 74 75 72 6E  64 77 68 65 6E  1B 00 00 01 A2 2E E6 B0 00  48 69` |
+| Text "Hi", no tag, no date | `FF 01  00 00 00 07  A1  64 74 61 67 73  80  48 69` |
+| Mark in place of a text | `FF 01  00 00 00 0A  A1  67 64 65 6C 65 74 65 64  F5` |
+| Facts, tag `ws:home` | `FF 01  A1  64 74 61 67 73  81  47 77 73 3A 68 6F 6D 65` |
+| Facts of a deleted group | `FF 01  A1  67 64 65 6C 65 74 65 64  F5` |
+| Marker | `FF 01` |
 
-### 2. `list` and `delete_prefix`
+- **How it may grow.** A program keeps a field it does not know and ignores it. So a change that hides or
+  limits a text needs a new form number, never a field.
+- **What a reader does.** An unknown form, a broken record, or a text without readable facts is never a hit.
+  It is counted in `unreadable`. A push refuses to write over an unknown or broken record.
+- **Text without a head**, from the first build: not a hit, counted. A push may replace it.
+- Ids that start `\xFFfts` are reserved. That is a rule for the app; nothing checks it. `0xFF` never occurs
+  in UTF-8, so a text id cannot collide.
+- A group plus `rest` is at most 880 bytes: `MAX_SCOPED_ID` less the 5 of the prefix.
 
-- `delete_prefix(ws, "")` (offboarding) destroys the texts too. That is why they live in the workspace.
-- `list(ws, "")` shows the texts, after every UTF-8 id. The app skips ids that start `\xFFfts`.
-- `delete_prefix(ws, "docs/")` deletes rows only. Also call it with `text_key(b"docs/")`.
-- Search needs no notice of any of these. Its next catch-up sees the ids are gone.
+### 3. One rule for every group write (BUILT)
 
-### 3. What a search promises
+**Read the group's facts first. Then write in one transaction that always rewrites the facts, only if they
+are still at that version.**
 
-- Every add, edit and remove acknowledged before the search started counts, unless `recovery_mode` is true.
-- A write made **during** the search may or may not show, even half of one transaction. So a hit can name
-  a row removed a moment ago. The app must accept "row not found".
-- A write with no outcome yet is never shown. It holds reads back too, so the search may answer `Rdb`.
+So the writes to one group happen one after the other. Facts that did not change mean texts that did not.
 
-### 4. Failover, restart, equal versions
+- **`push`:** read the facts; create them alone if there are none; read each document's record; then one
+  transaction with the texts, the facts byte for byte as read, and the marker. All documents or none.
+  - Tags for the group count only when the group is new. So an old retry cannot change them.
+  - **At most 253 documents a call** (255 operations less facts and marker), and about 1 MiB in all.
+  - A push that is wrong or too large is refused before the group is made. One that fails later can leave an
+    empty group with its tags. It matches nothing.
+- **`delete_group`:** write the mark over the facts, whatever is there. **From here no search returns the
+  group**, and a late push is refused, also for a group that never existed. Then clear: delete the texts,
+  254 a transaction, each one rewriting the mark only if it is unchanged.
+  - A slow clear that goes on after a restore is so refused at its next batch.
+- **A lost race** starts again from the facts, 5 to 50 ms apart, until the deadline.
+- **The deadline holds** for both calls. No write starts with less than 100 ms left: a shorter deadline is
+  always `Busy`, and hides nothing.
+- **An unknown outcome** is sent again as the same request, up to 3 times. It cannot land twice: it names the
+  facts version, and the first landing changed that.
+- **No room in rDB** (`OVERLOADED`, nothing written) is asked again after 1 to 10 ms, until the deadline.
 
-- **Verified: a `seq` can be reused.** A new generation starts at the recovery cutoff plus one
-  (`TxnKernel::at_recovery`: `next_seq` is `cutoff_seq.next()`). A write above the cutoff is lost, and
-  the next one takes its number (ADR-rdb-0010, the row "B ... holds seq 11 above cutoff 10").
-- **Same id, same version:** under one owner token, the same text. Under two tokens, it proves nothing.
-  So an index belongs to one `OwnerToken` (generation, owner epoch). New token: rebuild it all.
-- Stale old owner: `still_owner` is false once its permission to write ends, so it answers `NotOwner`.
-  A process paused after that check can still answer late, like any read.
-- Read-only recovery: search works, with `recovery_mode: true`. The copy may lack recent writes.
-- After a forced promotion that lost writes, read again before a conditional edit. A saved version can
-  name a different write. This is true of every rDB object today.
+The app writes these records only through these functions.
 
-### 5. Rebuild, tenants, placement
+### 4. What the app gets, and what it does (BUILT)
 
-- Rebuild trigger: the first search of a workspace after a restart, a new token or an eviction. Nothing
-  runs at start-up, because rDB keeps no list of workspaces. Until it is done: `Behind`.
-- One index per (scope, workspace), and `query` takes a `ScopedDb`. So there is no tenant filter to forget.
-- Tantivy's 15 MB minimum is per **open writer**, not per index. One permit means one writer per `Search`.
-- Pushes work from any process: they are normal writes. Over a link, a node refuses deletes from an app
-  not on its admin apps, until #154. Search works only in the process that runs the owner node.
+| `push` or `delete_group` answers | Means | The app |
+|---|---|---|
+| `Ok` (push) | stored; the next search sees it | nothing |
+| `Cleared` | hidden, no text left | nothing |
+| `Hidden` | hidden, but some texts are still stored | calls `delete_group` again. If it never ends, the log's `group_clear_stopped` says what kind of error is in the way |
+| `Restored` | somebody restored the group meanwhile | **does not call again**: that would delete the restored group |
+| `GroupDeleted`, `DocumentDeleted` | nothing written: it was removed | drops the document |
+| `Changed` | not written: another writer changed this document during the call | looks in its own store, pushes again if its text is the newer one |
+| `Busy` | nothing written: the deadline is up; others were faster, or rDB had no room | calls again later. **After a delete: the group is not hidden yet** |
+| `Unsettled` | perhaps written: rDB did not say | pushes the document **as it is now**, never an old copy. A delete: calls it again |
+| `Unreadable` | nothing written: a newer program wrote a record, or it is broken | updates the program |
+| `Invalid` | the call is wrong: no document, one id twice, a bad tag | fixes the call |
+| `Rdb` | rDB refused, for example `TOO_LARGE` | follows `ApiError::retry` |
 
-### 6. Limits
+**`Changed` is only about calls that overlap.** Of two pushes one after the other, the later one stays. So
+push one document from one place at a time.
 
-- Text and row share one transaction: 255 ops and about 1 MiB in all. One value is at most 1,044,480
-  bytes. Over: `TOO_LARGE`, nothing sent.
-- Text in the row's own transaction adds no write. The 0.76 writes/s figure does **not** bind normal
-  writes: `DbConfig::ack_floor` is on by default and lifts it. It binds `txn_as` and `write_as`.
-- Words need separators. Chinese or Japanese text without spaces is one long word, so v1 does not serve it.
-- An accent typed as one letter and as letter plus mark are different words: the two `café` do not match.
+| `query` or `recall` answers | Means | The app |
+|---|---|---|
+| `NotOwner` | no node in this process leads the partition | asks `AsyncDb::route`, sends the search there |
+| `Behind` | the deadline passed while the index was catching up | calls again; finished work is kept |
+| `WorkspaceTooLarge` | over a cap of section 8 | nothing helps yet but fewer texts |
+| `Query` | no word (typed only), text too long, or a wrong limit | fixes the call |
+| `Rdb`, `Index` | a read was refused; the index failed | follows `ApiError::retry`; calls again |
 
-### 7. Erasure: remove is not erase
+### 5. Search
 
-Removed text stops matching at once: no search that starts after the remove finds it. Its bytes can stay:
+**Both kinds first catch the index up (BUILT):**
 
-| Where removed text can stay | How long |
+1. Take the user's index. Made under another `OwnerToken` (generation, owner epoch): start empty.
+2. Read the marker's view: generation and position. Same as at the last catch-up: go on to the search.
+3. List all facts, then all texts, by id and version. Read what is new. Drop what is gone.
+4. Search. Then `Db::still_owner`; false gives `NotOwner`.
+
+So every write acknowledged before the search started counts, unless `recovery_mode` is true. The marker is
+written, but the catch-up does not use its version yet.
+
+**Typed, `Search::query` (BUILT).** Every word must match. No query syntax, no word endings. There is no
+second look at the store: a write **during** the search may or may not show.
+
+**Recall, `Search::recall` (BUILT):**
+
+- Any word may match. The 12 rarest words that some living document holds count; the others do not.
+- A document needs 30% of the weight of those words, and at least two of them. One is enough when the message
+  has at most three different words.
+- One hit a group, its best document. Nothing fits: no hit, no error.
+- **The hit check.** One read, `versions_of`, asks for the versions of the hits' texts and facts. A text that
+  changed or went is dropped, and so is a hit whose group is no longer live. The next best takes its place.
+  Facts that only moved are read again, since every push moves them.
+- So a remove acknowledged before that look is never returned. One that lands during it can be.
+- These numbers are a first choice, tried on a small made-up set. Slice 3 tries them on more.
+
+**PLANNED, slice 2.** The catch-up compares the marker's version, then lists only groups whose facts moved.
+Typed search keeps today's promise (`Fresh::Now`). Recall may use the index as it is (`Fresh::Held`), so it
+can miss the last few seconds, and says so. It still checks its hits. Then a write past the helpers is missed
+until the next load.
+
+**PLANNED, slices 3 and 5.** Filters by tag and date for both kinds. The typed box says for each hit whether
+all words matched or only some (`fit`).
+
+### 6. The faster list and the check read (BUILT, owner's process only)
+
+- `ScopedDb::list_versions`: ids and versions under a prefix. `ScopedDb::versions_of`: the versions of up to
+  1,000 named ids, from one view.
+- Both open no value. **So damage in a text that is already indexed is not noticed.** Reading the text still
+  notices it.
+- Neither has a form on the wire. A process that does not run the owner gets `NOT_PRIMARY`, nothing read.
+  So search runs only in the owner's process.
+- `push` and `delete_group` use normal calls and work from any process. But over a link a node refuses
+  deletes from an app that is not one of its admin apps, until #154. `delete_group` then hides and answers
+  `Hidden`.
+- `ScopedDb::list` keeps checking every value for all its callers.
+
+### 7. A transaction that can delete (BUILT)
+
+`Db::txn_with_deletes` and `ScopedDb::txn_with_deletes` take puts and deletes. Clearing a group needs it.
+
+- Puts and deletes together: one group, at most 255, each object named once.
+- A delete of something absent, without a version, counts as done, **and the request then needs it to stay
+  absent**. With a version: `CONDITION_FAILED`, nothing sent.
+- Only an object that is one record can be deleted this way. A map, set, list or blob: `INVALID_ARGUMENT`.
+- On a busy partition the owner cannot confirm "nothing to delete" at once. Then the call reads each object
+  first, inside its deadline.
+- An object that holds only the chunks of a never published upload reads as gone. A delete of it is refused
+  on a quiet partition, and may count as already gone on a busy one. The chunks stay.
+
+### 8. Index and limits
+
+**BUILT:**
+
+- Tantivy, pinned `=0.27.0`, no default features, `Index::create_in_ram`. Nothing on disk. `index.rs` is the
+  only file that names its types; `stored.rs` the only one that knows the bytes.
+- Words are split at anything not a letter or digit, in lower case. So Chinese or Japanese text without
+  spaces is one long word and is not served. An accent typed in two ways gives two words.
+- Segments under 100 documents merge as one size, so an edit does not rewrite a whole index. A segment with
+  over 30% deleted is rewritten.
+- One permit for each `Search`: one page of ids or one index commit at a time, for all users.
+
+| Limit | Built | Planned, slice 2 |
+|---|---|---|
+| Stored texts a space, marks too | 10,000 | 100,000 |
+| Text a space | 64 MiB | 256 MiB |
+| All open indexes, counted (`MAX_OPEN_BYTES`) | 256 MiB, then the least recently used go | a safety net only |
+| Index commits at once | 1 | 8 |
+| Idle index | stays until the limit | dropped after 5 minutes, when the app calls `unload_idle` |
+
+- Past a size cap the search is **refused**, not answered in part. A partial answer that says so comes later.
+- The count is an estimate. Texts with only different words held 1.6 times their count, and an index in use
+  is never dropped.
+- **Giving memory back is the program's job.** glibc keeps freed memory. The library does not touch the
+  allocator, because that works on the whole process, also on memory that is not its own.
+
+### 9. Failover, recovery, erasure
+
+- **A `seq` can be used again** after a recovery that lost writes (`TxnKernel::at_recovery`, ADR-rdb-0010).
+  Same id and version prove the same text only under one `OwnerToken`. So a new token rebuilds the index.
+- **Known gap.** A recovery that loses acknowledged writes can reuse a facts version. A push or delete caught
+  between its read and its write could then match another record. It needs four rare things at once. PLANNED
+  in slice 4, before real data: compare the generation of the read with that of the write.
+- Read-only recovery: both searches work and say `recovery_mode: true`. The copy may lack recent writes.
+- **A user leaves:** `delete_prefix(space, "")` destroys texts, facts and marks. The app must first stop every
+  push for that user, because no mark is left to refuse a late one.
+
+**Remove is not erase.** Removed text stops matching at once. Its bytes can stay:
+
+| Where | How long |
 |---|---|
-| Search memory | until a later search rewrites its segment, at the latest once over 30% of it is deleted; or until the index is dropped (eviction, restart, the first search after an owner change). **No time limit.** |
-| `History` on each copy | at least 30 min by default (`history_keep`); longer while a copy needs it |
-| RocksDB files | until compaction; trimmed `History` space is not reclaimed by default |
-| **An older generation on disk** | after a restart or failover, a delete hides the old value but leaves its bytes. ADR-rdb-0010 O4 (reclaim) is open, and no code for it was found. **No time limit.** |
+| Index memory | until its segment is rewritten or the index is dropped. **No time limit** |
+| `History` on each copy | at least 30 min by default (`history_keep`), longer while a copy needs it |
+| RocksDB files | until compaction |
+| **An older generation on disk** | reclaim is open (ADR-rdb-0010 O4). **No time limit** |
 | Disk backups | their own life |
+
+A mark holds no text. It stays for good, or until a restore (slice 4).
+
+### 10. The saved copy (PLANNED, after slice 5)
+
+- Today a restart rebuilds each index from the texts, at about 8.9 MiB/s: 0.6 s for 5.7 MiB of text, 3.4 s for
+  30 MiB. With 1,000 active users the queue after a restart is about 80 s. All arithmetic, not measured.
+- So the index will be saved as rows in the user's own space, when it is unloaded. Every copy of the partition
+  then has it. **It is needed before about 700 active users on one machine** (arithmetic).
+- Two fences belong to it. A save lands only under the owner token the index was built with. And the copy
+  names its partition, so a split makes it invalid.
 
 ## Options rejected
 
+**The experiment.** Tantivy alone, without rDB, on one 6-core machine; updates used 4 threads. Made-up text,
+5.7 MiB for the mean index. "Harsh" text has more different words than real text. 1,170 loaded indexes stand for
+about 1,000 active users. Lines set before: recall p99 25 ms, 20 GiB at ten times the load.
+
+| Measured | In memory (chosen) | Files mapped into memory | One shared index a partition |
+|---|---|---|---|
+| Harsh, 1,170 indexes: memory | 3.0 GiB, still rising | 2.9 GiB | 0.4 GiB for 1/8 of the load |
+| the same: recall p99 | 25.7 ms | 25.4 ms | 31.7 ms |
+| the same: updates a second | 156 | 140 | 3,086 |
+| Realistic, 300 indexes: recall p99 | 16.3 ms | 20.6 ms | 10.3 ms (38 users) |
+| the same: updates a second | 421 | 269 | 4,717 |
+| Realistic, 1,170: memory | 1.9 GiB after 7 min, **still rising** | not run | not run |
+
+The harsh text misses the recall line in every form, the chosen one by 0.7 ms. The realistic text passes.
+
+| Projected, 11,700 indexes | In memory | Files | Shared, 1/8 of the load |
+|---|---|---|---|
+| Memory | 15 to 21 GiB, harsh 26 | 17 to 20, harsh 27 | 1.4 to 2.0 GiB |
+| Updates a second (line: 330, twice the 167 expected) | about 230, **missed** | about 165, **missed** | far above |
+
 | Option | Why not |
 |---|---|
-| Word lists stored inside rDB | One op per word: a document with over 255 different words does not fit one transaction. |
-| Index fed by the change feed | Needs a cursor, a start point (issue 150) and loss handling. Catch-up needs none. |
-| Push tells the index | A hook misses direct writes, `delete_prefix`, crashes and other processes. |
-| Index on disk | Every new token rebuilds, so the files are never reused. They only add old text to erase. |
-| One shared index per node | Needs a tenant filter in every query, and mixes scores. |
-
-**Worst failure of the choice:** a big, busy workspace lists its ids on every search. See "Speed".
+| Index files on disk | No less memory, fewer updates, and more files to clean and erase. New files were 0.53 MiB per 10 updates, over the line of 0.2. So the saved copy is written only at unload |
+| One shared index a partition | **The strongest rival**, far cheaper in memory and updates. But every query needs a user filter that nobody may forget, and a new owner must read all texts of the partition before anyone can search. The chosen form fits the design size. **It is where to go next if the size grows ten times**; stored texts would not change |
+| No index, scan the texts | 19 to 32 cores at ten times the load (arithmetic) |
+| Word keys in RocksDB | Up to 230,000 keys a second at ten times the load (arithmetic), and a search engine of our own |
+| Word lists in rDB objects | One operation a word: a text with over 255 different words does not fit one transaction |
+| Index fed by the change feed | Needs a cursor, a start point and loss handling. Catch-up needs none |
+| Push tells the index | Misses crashes, other processes and `delete_prefix` |
+| Text in the row's own transaction (the first version here) | Row and text would need one workspace. A user's memory spans all their conversations |
+| Tags copied to every text | A move would rewrite a whole conversation, not two small records |
 
 ## Consequences
 
-- `rdb-search` points at `rdb-api`, never back (ADR-rdb-0002).
-- The text layout (`\xFFfts1`) is stored data. Changing it means moving data.
-- Slice 1 is this contract. Next, 2: `forget` and an `embed.md` section. 3: forward a search to the owner,
-  gateway, C# (own design).
+- `rdb-search` points at `rdb-api`, never back (ADR-rdb-0002). No crate depends on it.
+- The bytes of section 2 are stored data. Changing them means a new form number or moving data.
+- Raw conversations and the search text are two stores. The app must repeat a push that failed.
+- **All pushes of one user meet at the marker**, and those of one group at its facts. Many writers of one user
+  slow each other down.
+- Until slice 2, a search after a write lists the whole space, and one user's rebuild makes others wait.
+- **No real data before slice 4:** until then one document cannot be removed for good, only a whole group.
+- Search needs the owner's process. Forwarding, the gateway and C# need their own design.
+
+**Changed since the first version of this ADR:** text had been pushed in the row's transaction with `text_put`
+and `text_delete`. Both are gone, and so is the plain value without a head.
 
 ## Verification
 
-- By hand, on real rEtcd: 28 scenarios on a debug build; 16 after the fixes to deletes and to the memory count;
-  6 on the final release build, one of them a kill -9 in the middle of writes. All passed.
-- Only tests cover two cases: this node removed during a delete, and a damaged object on a busy partition.
-- Tests: `rdb-search/src/tests.rs`, `src/index/tests.rs`; `rdb-api` `txn_deletes_tests`; `rdb-storage`
-  `snapshot_cursor`.
-- Speed: final release build, real disk, one partition, 10,000 documents of 2 KB, one run (2026-12-29).
-  **The targets are proposals.**
+- Tests: `rdb-search/src/tests.rs`, `src/index/tests.rs`, `src/stored/`; in `rdb-api` `txn_deletes_tests`,
+  `net/tests.rs` and `sbx_147_scopes`; in `rdb-storage` `snapshot_cursor`.
+- By hand: `crates/rdb-search/examples/search_demo.rs`, three data nodes in one process on real RocksDB. Its
+  header lists the commands. `delete G stop` halts a delete after the hiding and before the clearing.
+- By hand, on the build before the last small corrections: six kills of the process on a real rEtcd. All 500
+  acknowledged pushes were there; of 36 in doubt, 5 landed whole, 31 not at all, none half.
+- On that build recall put the right text first for 21 of 21 questions. **It also answered 4 of 9 messages of
+  small talk.** That is slice 3.
+- `Unsettled` and a resend were reached by hand, by cutting the owner's links during 24 pushes: 17 `Ok` after
+  a wait, all stored; 5 `Unsettled`, of which 4 were stored whole and 1 not at all; 2 refused, not stored.
+  `Restored` is covered by an automatic test only.
+- 750 rounds of two or more writers on one document: the stored text was always one that had answered `Ok`.
 
-| # | Measure | Proposed target | Measured | |
-|---|---|---|---|---|
-| 1 | first search (full rebuild) | 10 s | 2.2 s, slowest of 5 | met |
-| 2 | search after one edit, p99 | 100 ms | **175 ms** new database, **190 ms** after reopens. Earlier runs: 173 to 213 | **missed** |
-| 3 | search with nothing changed, p99 | 10 ms | 0.4 ms | met |
-| 4 | another workspace's write on the same partition, p99, during edits | twice idle, 8.8 ms | **27 ms** | **missed** |
-| 4 | the same, during a rebuild | twice idle, 8.8 ms | 6.5 ms | met |
-| 5 | extra process memory for that workspace | 64 MiB | 45 to 47 MiB; the first index 77, of which about 30 is one-off | met after the first |
+**Hit check, 10 hits.** Measured on that same build, in a run apart from the Developer's: one
+partition, control store in memory. Line: 3 ms p99.
 
-**Why two are missed.** To list an object, `list_objects` checks a SHA-256 hash over its **whole text**. That is
-78 ms for 10,000 texts of 2 KB, on this machine. A page of 1,000 ids also holds the owner's thread, so other writes wait.
-Smaller workspaces do better: gate 2 was 61 ms at 1,000 documents and 89 ms at 3,000 (one run each).
+| p99 in ms, by documents in the space | 300 | 3,000 | 10,000 |
+|---|---|---|---|
+| Quiet | 0.46 | 0.52 | 0.60 |
+| One push, then one recall, in turn | 0.70 | 0.64 | 0.59 |
+| Two other users push without a pause | **4.12** | 2.86 | **4.00** |
+| The same user pushes without a pause (277 to 531 samples) | **10.28** | **6.24** | **6.44** |
 
-### Speed: the owner chose B (2026-12-29)
+- Met when quiet and with a calm user. **Missed in five of six cases with pushes that never pause.** Before
+  `versions_of` it was 4.2 to 4.8 ms when quiet.
+- 9, 16 and 32 users at once on one partition: 0 of 15,390 calls refused. With 16, recall p99 is 284 ms, because
+  index commits take turns. With a deadline of 20 ms no recall of 16 users came through. That is slice 2.
 
-`list_objects` keeps the check for every caller. It is how a list notices damaged data. The choices were:
+**The faster list,** measured before groups existed: three runs, 10,000 documents of 2 KB in one space.
 
-| Choice | Gate 2 / gate 4, p99 | Cost |
-|---|---|---|
-| A. Keep it, with looser targets | 173 to 213 / about 27 ms | none now |
-| **B. Add a list only for search (chosen, not built yet)**: ids and versions, no hash | 93 / 6.7 ms in a throwaway build, one run each | about 190 lines plus tests (estimate), and a new protocol version unless it is refused between nodes. Such a list does not notice a damaged text; reading the text still does |
+| | Target (proposed) | Before | With the faster list |
+|---|---|---|---|
+| First search, full rebuild | 10 s | 2.2 s | 2.1 to 2.3 s |
+| Search after one edit, p99 | 100 ms | 173 to 213 ms | 89 to 93 ms; after reopens 94 to 96 |
+| Search, nothing changed, p99 | 10 ms | 0.4 ms | 0.3 ms |
+| Another workspace's write meanwhile, p99 | 8.8 ms | 27 ms | 7.3 to 8.2 ms |
+| Extra process memory | 64 MiB | 45 to 47, first index 77 | 61 to 95 MiB, **missed in two of three** |
 
-Later and larger: ask `Db::changes` for the changed ids, and list only to rebuild. It has no way yet to start
-"from this read on". The caps in decision 3 below were proposed before these measurements.
+**Not measured yet:** what many users cost the rDB owner thread, recall under load with rDB, and real
+conversations. Slice 2 brings a load command for the first two.
 
-## Decisions for the owner
+## Decisions
 
-1. **Index in memory only?** Recommend yes. A restart costs one slow search per workspace.
-2. **Texts visible in `list(ws, "")`?** Recommend yes. The other choice hides them from offboarding.
-3. **Caps of 10,000 documents and 64 MiB of text a workspace?** Recommend yes, until the gates are measured.
-4. **All words must match, no stemming?** Recommend yes for v1.
-5. **Is "remove is not erase" acceptable?** Recommend yes for v1, said plainly to users. A legal erase
-   promise needs ADR-rdb-0010 O4 first.
+Approved on 2026-12-29 with the plan:
+
+1. One index per user in process memory. The saved copy comes second.
+2. Design size: about 1,000 active users on one machine.
+3. Users never share a space.
+4. Recall may miss the last few seconds. Typed search may not.
+
+Still open:
+
+1. **Is "remove is not erase" acceptable?** Recommended for now, said plainly to users. A legal erase promise
+   needs ADR-rdb-0010 O4 first.
+2. When a user passes the size cap: a refusal, or a partial answer that says so. To decide after slice 2.
 
 ## References
 
-- ADR-rdb-0002, 0010, 0027, 0029. `docs/rdb/embed.md`, sections on scopes, size limits, the dedup window,
-  fencing and `route`.
-- Tantivy 0.27.0 source: `IndexWriterOptions`, `MEMORY_BUDGET_NUM_BYTES_MIN`, `ReloadPolicy`, `LogMergePolicy`.
+- ADR-rdb-0002, 0010, 0012, 0027, 0029. `docs/rdb/embed.md`: scopes, size limits, the dedup window, fencing
+  and `route`.
+- Tantivy 0.27.0 source: `IndexWriterOptions`, `LogMergePolicy`, `ReloadPolicy`.

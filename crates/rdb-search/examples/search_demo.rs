@@ -1,4 +1,4 @@
-//! `search_demo`: push, edit, remove and search text by hand, on a real rDB (ADR-rdb-0030).
+//! `search_demo`: push, recall, search and delete text by hand, on a real rDB (ADR-rdb-0030).
 //!
 //! ```text
 //! scripts/local-cluster.sh up --dir /tmp/fts/retcd --base-port 28400
@@ -17,14 +17,15 @@
 //!
 //! | Command | Does |
 //! |---|---|
-//! | `push ID TEXT` | the row `ID` and its text in one transaction, no condition |
-//! | `edit ID VERSION TEXT` | the same, both only at `VERSION` |
-//! | `remove ID [VERSION]` | deletes the row and its text in one transaction |
-//! | `search WORDS` | the documents that hold every word, and whether each one's row exists |
-//! | `list` | the rows and texts stored, and how many ids lack one or differ in version |
-//! | `put ID VALUE` | one plain put; `\xFFfts1ID` is the text of `ID` |
-//! | `map ID N` | a map row of `N` entries |
-//! | `fill N` | documents `doc-00000`.. with text `filler n0`.., 100 to a transaction |
+//! | `push G R [@DATE] [TAG ..] TEXT` | `rdb_search::push` of document `R` of group `G`. ` ++ R ..` adds another to the same call |
+//! | `newtags [TAG ..]` | the tags a later push gives a group that does not exist yet |
+//! | `delete G` | `rdb_search::delete_group`: hides the group, then deletes its texts |
+//! | `delete G stop` | the same, stopped after it is hidden and before a text is deleted. The log has no lines of it |
+//! | `write-ms N` | how long each later push and delete may take. 10,000 at the start |
+//! | `recall MESSAGE` | what the message reminds of; `check_ms` is the last look at the store. `recovery=true`: from a read-only recovery copy |
+//! | `search WORDS` | the documents that hold every word |
+//! | `list` | the groups and texts stored, read past `Search`, with their tags, dates and marks |
+//! | `put ID VALUE` | one plain put, past the helpers. `\xFFfts1\g{G}R` is a text, `\xFFfts2\g{G}` the facts of `G` |
 //! | `wipe [PREFIX]` | `ScopedDb::delete_prefix` |
 //! | `ws N`, `tenant APP [SUB]` | go to another workspace or tenant; the same `Search` serves all |
 //! | `par A; B \|\| C; D` | the branches at the same time, each one's commands in order |
@@ -32,12 +33,17 @@
 //! | `promote N` | make node N the owner of partition 1, and wait until it serves |
 //! | `hold A-B`, `heal A-B` | cut and restore the link between two nodes |
 //!
-//! `\xNN` is a byte in an ID, a VALUE or a PREFIX. The row holds the first 32 bytes of the text.
+//! `\xNN` is a byte in a G, R, ID, VALUE or PREFIX, and `\g{G}` the 16 bytes of a group. A group
+//! name is at most 16 bytes, filled up with zeros. A DATE is `2026-12-01`, `2026-12-01T09:30` (UTC)
+//! or milliseconds. A TAG is one word with a `:` inside; the text starts at the first word that has
+//! none.
 //! The log is `<dir>/logs/search_demo.jsonl`; `RUST_LOG` sets its level. It holds no text and no
 //! query. `search_page` and `search_batch` lines show each catch-up, `search_evicted` an index
-//! dropped for space, and `txn_deletes_compiled_again` a remove that waited for another write.
+//! dropped for space, `recall_checked` each read of a recall's last look, `texts_pushed` and
+//! `group_cleared_batch` each transaction of a push and of a delete, `group_clear_stopped` a delete
+//! that could not go on, and `text_write_resent` a write whose outcome was not known.
 
-use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{BufRead as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -48,17 +54,26 @@ use bytes::Bytes;
 use config_core::ConfigStore;
 use rdb_api::db::{ALL_NODES, DEFAULT_CLIENT};
 use rdb_api::{
-    ApiError, AsyncDb, Change, Db, DbConfig, ElemOp, NodeId, PartitionId, Scope, ScopedDb,
-    ScopedDelete, ScopedOk, ScopedPutError, ScopedWrite, StorageOptions, Timeouts, Value, MAX_PAGE,
+    ApiError, AsyncDb, Db, DbConfig, ErrorKind, NodeId, PartitionId, Scope, ScopedDb,
+    StorageOptions, Timeouts, MAX_PAGE,
 };
-use rdb_search::{text_delete, text_put, Search, SearchError, MAX_HITS, TEXT_PREFIX};
+use rdb_search::{
+    delete_group, push, Ask, Deleted, Document, Group, PushError, Record, Search, SearchError,
+    FACTS_PREFIX, MAX_HITS, TEXT_PREFIX,
+};
+use tokio::sync::Notify;
+use tracing::field::Field;
+use tracing::instrument::WithSubscriber as _;
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
-/// The deadline of each write.
+/// The deadline of each write, until `write-ms` sets another for pushes and deletes.
 const WRITE: Duration = Duration::from_secs(10);
 /// How long an open may take to be ready: after a kill, the old grants run out first.
 const READY: Duration = Duration::from_secs(90);
-/// The most rows, and the most texts, `list` prints.
+/// The most groups, and the most texts, `list` prints.
 const LISTED: usize = 20;
+/// The most groups `recall` answers.
+const RECALLED: usize = 10;
 
 struct Args {
     dir: PathBuf,
@@ -93,8 +108,100 @@ fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
         .map_err(|_| format!("{text:?} is not a number"))
 }
 
-/// `text` with each `\xNN` as that byte.
+/// `text` with each `\g{NAME}` as that group and each `\xNN` as that byte.
 fn unescape(text: &str) -> Result<Bytes, String> {
+    let mut out = Vec::new();
+    let mut parts = text.split("\\g{");
+    out.extend_from_slice(&unescape_bytes(parts.next().unwrap_or_default())?);
+    for part in parts {
+        let (name, rest) = part.split_once('}').ok_or("\\g{ takes a name and }")?;
+        out.extend_from_slice(&group(name)?);
+        out.extend_from_slice(&unescape_bytes(rest)?);
+    }
+    Ok(Bytes::from(out))
+}
+
+/// The group `name`: its bytes, filled up with zeros.
+fn group(name: &str) -> Result<Group, String> {
+    let name = unescape_bytes(name)?;
+    let mut group = Group::default();
+    if name.is_empty() || name.len() > group.len() {
+        return Err("a group is 1 to 16 bytes".to_owned());
+    }
+    group[..name.len()].copy_from_slice(&name);
+    Ok(group)
+}
+
+/// `document`, a group and a rest, as `G/R`.
+fn shown_document(document: &[u8]) -> String {
+    match document.split_first_chunk() {
+        Some((group, rest)) => format!("{}/{}", shown_group(group), shown(rest)),
+        None => shown(document),
+    }
+}
+
+fn shown_group(group: &Group) -> String {
+    let end = group.iter().rposition(|byte| *byte != 0);
+    shown(&group[..end.map_or(0, |at| at + 1)])
+}
+
+/// Days from 1970-01-01 to the first of `month`, in the calendar of today.
+fn days_to(year: i64, month: i64) -> i64 {
+    // Years that start in March, so that a leap day is the last day of one.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let leap_days = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    year * 365 + leap_days + (month * 153 + 2) / 5 - 719_468
+}
+
+/// `text`, a DATE, in milliseconds since 1970 UTC.
+fn instant(text: &str) -> Result<i64, String> {
+    if let Ok(millis) = text.parse() {
+        return Ok(millis);
+    }
+    let (day, time) = text.split_once('T').unwrap_or((text, "00:00"));
+    let day: Vec<i64> = day.split('-').map(number).collect::<Result<_, _>>()?;
+    let time: Vec<i64> = time.split(':').map(number).collect::<Result<_, _>>()?;
+    match (&day[..], &time[..]) {
+        (&[year, month @ 1..=12, day @ 1..=31], &[hour @ 0..=23, minute @ 0..=59]) => {
+            Ok(((days_to(year, month) + day - 1) * 1_440 + hour * 60 + minute) * 60_000)
+        }
+        _ => Err(format!("{text:?} is not a date")),
+    }
+}
+
+/// `R [@DATE] [TAG ..] TEXT`.
+fn document(text: &str) -> Result<Document, String> {
+    let (rest, mut text) = word(text);
+    let mut when = None;
+    if let (Some(date), after) = (word(text).0.strip_prefix('@'), word(text).1) {
+        when = Some(instant(date)?);
+        text = after;
+    }
+    let mut tags = Vec::new();
+    while let (Some(tag), after) = (tag(word(text).0), word(text).1) {
+        tags.push(tag);
+        text = after;
+    }
+    Ok(Document {
+        rest: unescape(rest)?,
+        when,
+        tags,
+        text: text.to_owned(),
+    })
+}
+
+/// `text` as a tag, when it is one: `A:B`.
+fn tag(text: &str) -> Option<Bytes> {
+    let (kind, name) = text.split_once(':')?;
+    (!kind.is_empty() && !name.is_empty()).then(|| Bytes::copy_from_slice(text.as_bytes()))
+}
+
+/// `text` with each `\xNN` as that byte.
+fn unescape_bytes(text: &str) -> Result<Bytes, String> {
     let mut out = Vec::with_capacity(text.len());
     let mut parts = text.split("\\x");
     out.extend_from_slice(parts.next().unwrap_or_default().as_bytes());
@@ -142,8 +249,65 @@ fn api_error(error: &ApiError) -> String {
     format!("{} {}", error.name(), error.detail)
 }
 
-fn put_error(error: ScopedPutError) -> String {
-    api_error(&error.error)
+fn push_error(error: PushError) -> String {
+    let name = match error {
+        PushError::Rdb(refused) => return api_error(&refused.error),
+        PushError::GroupDeleted => "GroupDeleted",
+        PushError::DocumentDeleted => "DocumentDeleted",
+        PushError::Unreadable => "Unreadable",
+        PushError::Busy => "Busy",
+        PushError::Changed => "Changed",
+        PushError::Unsettled => "Unsettled",
+        PushError::Invalid(why) => return format!("Invalid {why}"),
+    };
+    name.to_owned()
+}
+
+/// Tells when the call under it logs `group_hidden`.
+struct Hidden(Arc<Notify>);
+
+impl<S: tracing::Subscriber> Layer<S> for Hidden {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let mut hidden = false;
+        event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            hidden |= field.name() == "message" && format!("{value:?}") == "group_hidden";
+        });
+        if hidden {
+            self.0.notify_one();
+        }
+    }
+}
+
+/// `delete`, dropped once the group is hidden, as if the app had stopped there.
+async fn stopped(
+    delete: impl Future<Output = Result<Deleted, PushError>>,
+) -> Result<Deleted, PushError> {
+    let hidden = Arc::new(Notify::new());
+    let telling = tracing_subscriber::registry().with(Hidden(Arc::clone(&hidden)));
+    tokio::select! {
+        biased;
+        () = hidden.notified() => Ok(Deleted::Hidden),
+        deleted = delete.with_subscriber(telling) => deleted,
+    }
+}
+
+/// What `list` prints of a stored record, a text or a group's facts.
+fn record(record: Record, texts: bool) -> String {
+    match record {
+        Record::Deleted => "DELETED".to_owned(),
+        Record::Plain => "PLAIN".to_owned(),
+        Record::Unreadable => "UNREADABLE".to_owned(),
+        Record::Live { when, tags, text } => {
+            let tags: Vec<_> = tags.iter().map(|tag| shown(tag)).collect();
+            let mut line = format!("tags=[{}]", tags.join(" "));
+            if texts {
+                let start: String = text.chars().take(40).collect();
+                let when = when.map_or("none".to_owned(), |when| when.to_string());
+                line += &format!(" when={when} text={start:?}");
+            }
+            line
+        }
+    }
 }
 
 fn search_error(error: SearchError) -> String {
@@ -160,20 +324,6 @@ fn search_error(error: SearchError) -> String {
     }
 }
 
-fn written(ok: &ScopedOk) -> String {
-    format!("version={}", ok.ok.seq.0)
-}
-
-/// The row of a document, and its text: one transaction's puts.
-fn document(id: &Bytes, text: &str, if_version: Option<u64>) -> Vec<ScopedWrite> {
-    let row = ScopedWrite {
-        id: id.clone(),
-        value: Bytes::copy_from_slice(&text.as_bytes()[..text.len().min(32)]),
-        if_version,
-    };
-    vec![row, text_put(id, text, if_version)]
-}
-
 /// An open database, and the tenant and workspace the commands act on. `par` gives each branch
 /// its own copy, so a branch's `ws` and `tenant` end with it.
 #[derive(Clone)]
@@ -182,8 +332,12 @@ struct Session {
     search: Arc<Search>,
     tenant: ScopedDb,
     ws: u64,
+    /// The tags a push gives a new group.
+    new_tags: Vec<Bytes>,
     deadline: Duration,
-    /// How long the last command's query took, without the row checks after it.
+    /// How long a push or a delete may take.
+    write: Duration,
+    /// How long the last command's query took.
     queried: Option<Duration>,
 }
 
@@ -194,7 +348,9 @@ impl Session {
             tenant: db.scoped(scope),
             db,
             ws,
+            new_tags: Vec::new(),
             deadline,
+            write: WRITE,
             queried: None,
         }
     }
@@ -222,24 +378,43 @@ impl Session {
         let (first, second) = word(rest);
         match name {
             "push" => {
-                let puts = document(&unescape(first)?, second, None);
-                self.write(puts).await
+                let documents = second.split(" ++ ").map(document);
+                let documents = documents.collect::<Result<Vec<_>, _>>()?;
+                let (group, tags) = (group(first)?, &self.new_tags);
+                push(&self.tenant, self.ws, group, tags, &documents, self.write)
+                    .await
+                    .map(|()| String::new())
+                    .map_err(push_error)
             }
-            "edit" => {
-                let (version, text) = word(second);
-                let puts = document(&unescape(first)?, text, Some(number(version)?));
-                self.write(puts).await
+            "newtags" => {
+                let tags = rest.split_whitespace().map(tag).collect::<Option<_>>();
+                self.new_tags = tags.ok_or("a tag is A:B")?;
+                Ok(String::new())
             }
-            "remove" => self.remove(unescape(first)?, second).await,
+            "delete" => {
+                let delete = delete_group(&self.tenant, self.ws, group(first)?, self.write);
+                let deleted = match second {
+                    "" => delete.await,
+                    "stop" => stopped(delete).await,
+                    other => return Err(format!("{other:?} is not `stop`")),
+                };
+                deleted
+                    .map(|deleted| format!("{deleted:?}"))
+                    .map_err(push_error)
+            }
+            "write-ms" => {
+                self.write = Duration::from_millis(number(first)?);
+                Ok(String::new())
+            }
+            "recall" => self.recall(rest).await,
             "search" => self.search(rest).await,
             "list" => self.list(out).await,
             "put" => {
                 let (id, value) = (unescape(first)?, unescape(second)?);
                 let ok = self.tenant.put(self.ws, id, value, None).await;
-                ok.map(|ok| written(&ok)).map_err(put_error)
+                ok.map(|ok| format!("version={}", ok.ok.seq.0))
+                    .map_err(|e| api_error(&e.error))
             }
-            "map" => self.map(unescape(first)?, number(second)?).await,
-            "fill" => self.fill(number(first)?).await,
             "wipe" => {
                 let prefix = unescape(rest)?;
                 let deleted = self.tenant.delete_prefix(self.ws, prefix, WRITE).await;
@@ -288,24 +463,39 @@ impl Session {
         }
     }
 
-    async fn write(&self, puts: Vec<ScopedWrite>) -> Result<String, String> {
-        let ok = self.tenant.txn(self.ws, puts, WRITE).await;
-        ok.map(|ok| written(&ok)).map_err(put_error)
-    }
-
-    async fn remove(&self, id: Bytes, version: &str) -> Result<String, String> {
-        let if_version = match version {
-            "" => None,
-            version => Some(number(version)?),
+    async fn recall(&mut self, said: &str) -> Result<String, String> {
+        let started = Instant::now();
+        let ask = Ask {
+            said,
+            limit: RECALLED,
         };
-        let text = text_delete(&id, if_version);
-        let deletes = vec![ScopedDelete { id, if_version }, text];
-        let ok = self
-            .tenant
-            .txn_with_deletes(self.ws, Vec::new(), deletes, WRITE)
+        let recalled = self
+            .search
+            .recall(&self.tenant, self.ws, &ask, self.deadline)
             .await;
-        ok.map(|ok| ok.map_or("nothing".to_owned(), |ok| written(&ok)))
-            .map_err(put_error)
+        self.queried = Some(started.elapsed());
+        let recalled = recalled.map_err(search_error)?;
+        let hits: Vec<_> = recalled
+            .hits
+            .iter()
+            .map(|hit| {
+                let id = shown_document(&hit.id);
+                format!("{id}@{} score={:.2}", hit.version, hit.score)
+            })
+            .collect();
+        Ok(format!(
+            "hits=[{}] documents={} fetched={} unreadable={}{} check_{}",
+            hits.join(", "),
+            recalled.documents,
+            recalled.fetched,
+            recalled.unreadable,
+            if recalled.recovery_mode {
+                " recovery=true"
+            } else {
+                ""
+            },
+            ms(recalled.check),
+        ))
     }
 
     async fn search(&mut self, words: &str) -> Result<String, String> {
@@ -316,21 +506,11 @@ impl Session {
             .await;
         self.queried = Some(started.elapsed());
         let answer = answer.map_err(search_error)?;
-        let mut hits = Vec::new();
-        for hit in &answer.hits {
-            let row = self
-                .tenant
-                .list(self.ws, hit.id.clone(), None, 1)
-                .await
-                .map_err(|e| api_error(&e))?;
-            let row = row.entries.first().is_some_and(|entry| entry.id == hit.id);
-            hits.push(format!(
-                "{}@{} row={}",
-                shown(&hit.id),
-                hit.version,
-                if row { "yes" } else { "no" }
-            ));
-        }
+        let hits: Vec<_> = answer
+            .hits
+            .iter()
+            .map(|hit| format!("{}@{}", shown_document(&hit.id), hit.version))
+            .collect();
         Ok(format!(
             "hits=[{}] matched={} documents={} fetched={} removed={} rebuilt={} unreadable={} \
              recovery={}",
@@ -347,76 +527,49 @@ impl Session {
 
     /// What is stored, read past `Search`.
     async fn list(&self, out: &mut Vec<String>) -> Result<String, String> {
-        let (mut rows, mut texts) = (BTreeMap::new(), BTreeMap::new());
-        let mut after = None;
+        let groups = self.records(FACTS_PREFIX, out).await?;
+        let texts = self.records(TEXT_PREFIX, out).await?;
+        Ok(format!("groups={groups} texts={texts}"))
+    }
+
+    /// The records under `prefix`: how many, and what the first ones hold.
+    async fn records(&self, prefix: &'static [u8], out: &mut Vec<String>) -> Result<usize, String> {
+        let (mut stored, mut after) = (0, None);
         loop {
             let page = self
                 .tenant
-                .list(self.ws, Bytes::new(), after, MAX_PAGE)
+                .list(self.ws, Bytes::from_static(prefix), after, MAX_PAGE)
                 .await
                 .map_err(|e| api_error(&e))?;
-            for entry in page.entries {
-                let (kind, id, version) = (entry.kind, entry.id, entry.version);
-                match id.strip_prefix(TEXT_PREFIX) {
-                    Some(document) => texts.insert(id.slice_ref(document), (version, kind)),
-                    None => rows.insert(id, (version, kind)),
+            for entry in &page.entries {
+                stored += 1;
+                if stored > LISTED {
+                    continue;
+                }
+                let texts = prefix == TEXT_PREFIX;
+                let is = match self.tenant.get(self.ws, entry.id.clone()).await {
+                    Ok(got) => got.value.map_or(Record::Unreadable, |(_, value)| {
+                        if texts {
+                            Record::of_text(&value)
+                        } else {
+                            Record::of_facts(&value)
+                        }
+                    }),
+                    Err(e) if e.kind == ErrorKind::InvalidArgument => Record::Unreadable,
+                    Err(e) => return Err(api_error(&e)),
                 };
+                let id = &entry.id[prefix.len()..];
+                let id = match Group::try_from(id) {
+                    Ok(group) if !texts => format!("group {}", shown_group(&group)),
+                    _ => format!("text {}", shown_document(id)),
+                };
+                out.push(format!("{id}@{} {}", entry.version, record(is, texts)));
             }
             after = page.next;
             if after.is_none() {
-                break;
+                return Ok(stored);
             }
         }
-        for (what, stored) in [("row", &rows), ("text", &texts)] {
-            for (id, (version, kind)) in stored.iter().take(LISTED) {
-                out.push(format!("{what} {}@{version} {kind:?}", shown(id)));
-            }
-        }
-        let version = |(version, _): &(u64, _)| *version;
-        let paired = rows
-            .iter()
-            .filter(|(id, row)| texts.get(*id).map(version) == Some(version(row)))
-            .count();
-        let lone = texts.keys().filter(|id| !rows.contains_key(*id)).count();
-        Ok(format!(
-            "rows={} texts={} unpaired={}",
-            rows.len(),
-            texts.len(),
-            rows.len() - paired + lone
-        ))
-    }
-
-    async fn map(&self, id: Bytes, entries: usize) -> Result<String, String> {
-        let keys: Vec<_> = (0..entries).map(|n| format!("k{n}")).collect();
-        let mut last = "nothing".to_owned();
-        for some in keys.chunks(200) {
-            let puts = some
-                .iter()
-                .map(|key| ElemOp::Put(Value::Text(key.clone()), Value::Text("v".into())))
-                .collect();
-            let ok = self
-                .tenant
-                .write(self.ws, id.clone(), Change::Map(puts), None)
-                .await
-                .map_err(put_error)?;
-            last = ok.map_or(last, |ok| written(&ok));
-        }
-        Ok(last)
-    }
-
-    async fn fill(&self, documents: usize) -> Result<String, String> {
-        for start in (0..documents).step_by(100) {
-            let puts = (start..documents.min(start + 100))
-                .flat_map(|n| {
-                    let id = Bytes::from(format!("doc-{n:05}"));
-                    document(&id, &format!("filler n{n}"), None)
-                })
-                .collect();
-            self.write(puts)
-                .await
-                .map_err(|e| format!("{e} filled={start}"))?;
-        }
-        Ok(format!("filled={documents}"))
     }
 
     /// `A; B || C; D`: each branch on its own task, its commands in order.
