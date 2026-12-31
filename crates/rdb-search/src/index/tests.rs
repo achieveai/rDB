@@ -39,7 +39,8 @@ fn with_facts() -> WorkspaceIndex {
 
 /// The ids and versions of every document that holds the words of `query`, in id order.
 fn found(index: &WorkspaceIndex, query: &str) -> Vec<(String, u64)> {
-    let (hits, matched) = index.search(&words(query), 100).expect("search");
+    let view = index.view(None, false);
+    let (hits, matched) = view.search(&words(query), 100).expect("search");
     assert_eq!(hits.len(), matched, "every match fits the limit here");
     let mut found: Vec<_> = hits
         .into_iter()
@@ -85,7 +86,7 @@ fn single_edits_merge_among_themselves_and_leave_the_large_segment_alone() {
 
 /// How many documents the index still holds `word` for, removed ones not yet dropped included.
 fn held(index: &WorkspaceIndex, word: &str) -> u64 {
-    let term = Term::from_field_text(index.text, word);
+    let term = Term::from_field_text(index.fields.text, word);
     index.reader.searcher().doc_freq(&term).expect("doc_freq")
 }
 
@@ -140,8 +141,8 @@ fn an_edit_replaces_the_words_and_a_remove_drops_them() {
         (11 + 32 + PER_DOCUMENT) + (5 + 32 + PER_DOCUMENT)
     );
     assert_eq!(
-        (index.len_at(A.as_bytes(), 6), index.len_at(A.as_bytes(), 5)),
-        (Some(11), None)
+        (index.holds(A.as_bytes(), 6), index.holds(A.as_bytes(), 5)),
+        (true, false)
     );
 
     let gone = [Bytes::from(A), Bytes::from("never")];
@@ -170,17 +171,13 @@ fn an_unreadable_value_drops_the_old_words_and_is_remembered() {
     };
     index.apply(&[], vec![broken]).expect("an unreadable value");
     assert_eq!(found(&index, "alpha"), [(B.to_owned(), 1)]);
-    assert_eq!((index.documents(), index.unreadable()), (1, 1));
-    assert_eq!(
-        index.len_at(A.as_bytes(), 2),
-        Some(0),
-        "known, so not read again"
-    );
+    assert_eq!((index.texts, index.unreadable), (1, 1));
+    assert!(index.holds(A.as_bytes(), 2), "known, so not read again");
     assert_eq!(index.charge(), (32 + PER_DOCUMENT) + (37 + PER_DOCUMENT));
     index
         .apply(&[], vec![text(A, 3, "gamma")])
         .expect("text again");
-    assert_eq!((index.documents(), index.unreadable()), (2, 0));
+    assert_eq!((index.texts, index.unreadable), (2, 0));
     assert_eq!(found(&index, "gamma"), [(A.to_owned(), 3)]);
 }
 
@@ -194,7 +191,7 @@ fn a_page_answers_for_the_ids_after_the_last_page_through_its_own_last() {
     let between = |after: Option<&str>, last: Option<&str>| {
         let [after, last] = [after, last].map(|id| id.map(|id| Bytes::from(id.to_owned())));
         index
-            .ids_between(after.as_ref(), last.as_ref())
+            .ids_between(&Bytes::new(), after.as_ref(), last.as_ref())
             .map(|id| String::from_utf8(id.to_vec()).expect("a text id"))
             .collect::<String>()
     };
@@ -216,7 +213,8 @@ fn a_search_needs_every_word_and_counts_past_the_limit() {
     batch.push(text("best", 1, "red red"));
     batch.push(text("blue", 1, "blue-red"));
     index.apply(&[], batch).expect("a batch");
-    let (hits, matched) = index.search(&words("red"), 3).expect("search");
+    let view = index.view(None, false);
+    let (hits, matched) = view.search(&words("red"), 3).expect("search");
     assert_eq!((hits.len(), matched), (3, 11));
     assert_eq!(&hits[0].id[..], b"best");
     assert!(hits.windows(2).all(|pair| pair[0].score >= pair[1].score));
@@ -226,9 +224,10 @@ fn a_search_needs_every_word_and_counts_past_the_limit() {
 
 /// The documents `message` recalls, best first.
 fn recalled(index: &WorkspaceIndex, message: &str) -> Vec<String> {
-    let mut found = index.recall(words(message)).expect("a recall");
-    std::iter::from_fn(|| index.next_of(&mut found))
-        .map(|hit| String::from_utf8(hit.expect("a hit").id.to_vec()).expect("a text id"))
+    let view = Arc::new(index.view(None, false));
+    let found = Arc::clone(&view).recall(words(message)).expect("a recall");
+    let hits = found.found.map(|(score, at)| view.hit(score, at));
+    hits.map(|hit| String::from_utf8(hit.expect("a hit").id.to_vec()).expect("a text id"))
         .collect()
 }
 

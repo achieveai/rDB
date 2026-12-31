@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rdb_api::OwnerToken;
@@ -50,9 +51,6 @@ const SHORT_MESSAGE: usize = 3;
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
 
-/// The position of the last finished catch-up: the view's generation and sequence.
-pub(crate) type Position = (rdb_api::Generation, rdb_api::Seq);
-
 /// Split at anything that is not a letter or a digit; lower case. The same for text and query.
 fn analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(SimpleTokenizer::default())
@@ -99,8 +97,6 @@ pub(crate) enum Found<T> {
     Mark,
     /// Read, and broken or of an unknown form.
     Unreadable,
-    /// Not read, because its group is deleted.
-    GroupDeleted,
     /// Not read, because its group has no facts, or none that can be read.
     NoFacts,
 }
@@ -111,7 +107,6 @@ impl Found<String> {
             Self::Text(text) => Found::Text(text.len()),
             Self::Mark => Found::Mark,
             Self::Unreadable => Found::Unreadable,
-            Self::GroupDeleted => Found::GroupDeleted,
             Self::NoFacts => Found::NoFacts,
         }
     }
@@ -163,28 +158,60 @@ pub(crate) struct Changed {
     pub found: Found<String>,
 }
 
-/// The documents a message recalls, best first. Each id is read only when it is asked for.
-pub(crate) struct Recall {
-    searcher: Searcher,
-    found: std::vec::IntoIter<(f32, DocAddress)>,
+/// The fields of one document in the word index.
+#[derive(Clone, Copy)]
+struct Fields {
+    id: Field,
+    version: Field,
+    text: Field,
 }
 
 /// One workspace's index, and what it holds of each document.
 pub(crate) struct WorkspaceIndex {
     /// The owner token it was built under. A version says which text it is only under one token.
     pub token: OwnerToken,
-    /// Where the partition was when the last finished catch-up began.
-    pub caught_up: Option<Position>,
+    /// Why the workspace was last refused as too large, and where its marker was.
+    pub refused: Option<(Option<u64>, SearchError)>,
     index: Index,
     reader: IndexReader,
-    id: Field,
-    text: Field,
+    fields: Fields,
     known: BTreeMap<Bytes, Known>,
     /// Each group with stored facts, at the version they were read.
     groups: BTreeMap<Group, (u64, GroupState)>,
+    /// The groups whose facts moved, until a catch-up has looked at their texts.
+    moved: BTreeSet<Group>,
+    /// The bytes of all texts.
+    text_bytes: usize,
     charge: usize,
     texts: usize,
     unreadable: usize,
+}
+
+/// What a search reads: the index as one finished catch-up left it. Nothing changes it, so a
+/// search and the next catch-up do not wait for each other.
+pub(crate) struct View {
+    /// As [`WorkspaceIndex::token`].
+    pub token: OwnerToken,
+    /// The version of the space's marker, read before that catch-up began. `None`: there was none.
+    pub marker: Option<u64>,
+    /// Whether that catch-up read from a recovery read-only copy.
+    pub recovery_mode: bool,
+    /// The documents a search can find.
+    pub documents: usize,
+    /// The stored texts that nobody removed and no search can return.
+    pub unreadable: usize,
+    /// As [`WorkspaceIndex::groups`].
+    groups: BTreeMap<Group, (u64, GroupState)>,
+    searcher: Searcher,
+    fields: Fields,
+}
+
+/// The documents a message recalls, best first. Each id is read only when it is asked for.
+pub(crate) struct Recall {
+    view: Arc<View>,
+    found: std::vec::IntoIter<(f32, DocAddress)>,
+    /// The groups that have their hit, or are no longer there.
+    settled: BTreeSet<Group>,
 }
 
 impl WorkspaceIndex {
@@ -192,6 +219,7 @@ impl WorkspaceIndex {
     pub(crate) fn new(token: OwnerToken) -> Result<Self, SearchError> {
         let mut schema = Schema::builder();
         let id = schema.add_bytes_field("id", INDEXED | STORED);
+        let version = schema.add_u64_field("version", STORED);
         let text = schema.add_text_field(
             "text",
             TextOptions::default().set_indexing_options(
@@ -208,17 +236,32 @@ impl WorkspaceIndex {
             .try_into()?;
         Ok(Self {
             token,
-            caught_up: None,
+            refused: None,
             index,
             reader,
-            id,
-            text,
+            fields: Fields { id, version, text },
             known: BTreeMap::new(),
             groups: BTreeMap::new(),
+            moved: BTreeSet::new(),
+            text_bytes: 0,
             charge: 0,
             texts: 0,
             unreadable: 0,
         })
+    }
+
+    /// What a search reads from now on. `marker` and `recovery_mode` as in [`View`].
+    pub(crate) fn view(&self, marker: Option<u64>, recovery_mode: bool) -> View {
+        View {
+            token: self.token,
+            marker,
+            recovery_mode,
+            documents: self.texts,
+            unreadable: self.unreadable,
+            groups: self.groups.clone(),
+            searcher: self.reader.searcher(),
+            fields: self.fields,
+        }
     }
 
     /// The documents a search can find.
@@ -226,9 +269,15 @@ impl WorkspaceIndex {
         self.texts
     }
 
-    /// The stored texts that nobody removed and no search can return.
-    pub(crate) fn unreadable(&self) -> usize {
-        self.unreadable
+    /// The stored texts it knows, and the bytes of those it can search.
+    pub(crate) fn stored(&self) -> (usize, usize) {
+        (self.known.len(), self.text_bytes)
+    }
+
+    /// The bytes of those of `ids` that it can search.
+    pub(crate) fn text_bytes<'a>(&self, ids: impl Iterator<Item = &'a Bytes>) -> usize {
+        let known = ids.filter_map(|id| self.known.get(id));
+        known.map(|known| known.found.len()).sum()
     }
 
     /// Whether it knows nothing at all.
@@ -241,28 +290,35 @@ impl WorkspaceIndex {
         self.charge
     }
 
-    /// The text length of `id` when the index holds it at `version`, read or left unread as its
-    /// group's facts now say.
-    pub(crate) fn len_at(&self, id: &[u8], version: u64) -> Option<usize> {
-        let unread = self.unread(id);
-        self.known
-            .get(id)
-            .filter(|known| known.version == version)
-            .filter(|known| match unread {
-                Some(found) => known.found == found,
-                None => !matches!(known.found, Found::GroupDeleted | Found::NoFacts),
-            })
-            .map(|known| known.found.len())
+    /// Whether it holds `id` at `version`, read or left unread as its group's facts now say.
+    pub(crate) fn holds(&self, id: &[u8], version: u64) -> bool {
+        let known = self.known.get(id).filter(|known| known.version == version);
+        known.is_some_and(|known| match self.unread(id) {
+            Some(found) => known.found == found,
+            None => !matches!(known.found, Found::NoFacts),
+        })
     }
 
-    /// What the text of `id` is without reading it, when its group is not a live one.
+    /// Whether it holds `id` at any version.
+    pub(crate) fn knows(&self, id: &[u8]) -> bool {
+        self.known.contains_key(id)
+    }
+
+    /// Whether the group of `id` is deleted. Its texts are as good as gone: they are not kept here,
+    /// and count for nothing, so their clearing changes nothing.
+    pub(crate) fn hidden(&self, id: &[u8]) -> bool {
+        self.group_state(id) == Some(GroupState::Deleted)
+    }
+
+    /// What the text of `id`, which is not hidden, is without reading it: when its group has no
+    /// facts to go by.
     pub(crate) fn unread<T>(&self, id: &[u8]) -> Option<Found<T>> {
+        (self.group_state(id) != Some(GroupState::Live)).then_some(Found::NoFacts)
+    }
+
+    fn group_state(&self, id: &[u8]) -> Option<GroupState> {
         let group = group_of(id).and_then(|group| self.groups.get(&group));
-        match group.map(|(_, state)| state) {
-            Some(GroupState::Live) => None,
-            Some(GroupState::Deleted) => Some(Found::GroupDeleted),
-            Some(GroupState::Unreadable) | None => Some(Found::NoFacts),
-        }
+        group.map(|(_, state)| *state)
     }
 
     /// Whether it holds the facts of `group` at `version`.
@@ -273,24 +329,39 @@ impl WorkspaceIndex {
     /// Take what the stored facts of `group` say at `version`.
     pub(crate) fn set_facts(&mut self, group: Group, version: u64, state: GroupState) {
         self.groups.insert(group, (version, state));
+        self.moved.insert(group);
     }
 
     /// Forget each group that is not in `stored`.
     pub(crate) fn keep_groups(&mut self, stored: &BTreeSet<Group>) {
+        let gone = self.groups.keys().filter(|group| !stored.contains(*group));
+        self.moved.extend(gone);
         self.groups.retain(|group, _| stored.contains(group));
     }
 
-    /// The ids it holds after `after`, through `last` when given, else to the end.
+    /// The groups whose facts moved since [`Self::looked_at_groups`].
+    pub(crate) fn moved(&self) -> &BTreeSet<Group> {
+        &self.moved
+    }
+
+    /// The texts of every moved group are as stored.
+    pub(crate) fn looked_at_groups(&mut self) {
+        self.moved.clear();
+    }
+
+    /// The ids it holds that start with `prefix`, after `after`, through `last` when given.
     pub(crate) fn ids_between<'a>(
         &'a self,
+        prefix: &'a Bytes,
         after: Option<&'a Bytes>,
         last: Option<&'a Bytes>,
     ) -> impl Iterator<Item = &'a Bytes> {
         let range: (Bound<&Bytes>, Bound<&Bytes>) = (
-            after.map_or(Bound::Unbounded, Bound::Excluded),
+            after.map_or(Bound::Included(prefix), Bound::Excluded),
             last.map_or(Bound::Unbounded, Bound::Included),
         );
-        self.known.range::<Bytes, _>(range).map(|(id, _)| id)
+        let ids = self.known.range::<Bytes, _>(range).map(|(id, _)| id);
+        ids.take_while(move |id| id.starts_with(prefix))
     }
 
     /// Drop `removed` and replace `changed`, in one commit. How many of `removed` it held.
@@ -304,11 +375,15 @@ impl WorkspaceIndex {
         let mut writer: IndexWriter = self.index.writer_with_num_threads(1, WRITER_BYTES)?;
         writer.set_merge_policy(merge_policy());
         for id in removed.iter().chain(changed.iter().map(|each| &each.id)) {
-            writer.delete_term(Term::from_field_bytes(self.id, id));
+            writer.delete_term(Term::from_field_bytes(self.fields.id, id));
         }
         for each in &changed {
             if let Found::Text(text) = &each.found {
-                writer.add_document(doc!(self.id => &each.id[..], self.text => text.as_str()))?;
+                writer.add_document(doc!(
+                    self.fields.id => &each.id[..],
+                    self.fields.version => each.version,
+                    self.fields.text => text.as_str(),
+                ))?;
             }
         }
         writer.commit()?;
@@ -323,6 +398,7 @@ impl WorkspaceIndex {
             };
             self.texts += usize::from(known.found.is_text());
             self.unreadable += usize::from(known.found.unreadable());
+            self.text_bytes += known.found.len();
             self.charge += known.charge(&each.id);
             self.known.insert(each.id, known);
         }
@@ -334,10 +410,18 @@ impl WorkspaceIndex {
         let Some(known) = self.known.remove(id) else {
             return false;
         };
+        self.text_bytes -= known.found.len();
         self.charge -= known.charge(id);
         self.texts -= usize::from(known.found.is_text());
         self.unreadable -= usize::from(known.found.unreadable());
         true
+    }
+}
+
+impl View {
+    /// Whether it holds the facts of `group` at `version`.
+    pub(crate) fn has_facts(&self, group: &Group, version: u64) -> bool {
+        self.groups.get(group).is_some_and(|(at, _)| *at == version)
     }
 
     /// The best `limit` documents that hold every one of `words`, best first, and how many hold
@@ -350,63 +434,53 @@ impl WorkspaceIndex {
         let terms = words
             .iter()
             .map(|word| {
-                let term = Term::from_field_text(self.text, word);
+                let term = Term::from_field_text(self.fields.text, word);
                 Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)) as Box<dyn Query>
             })
             .collect();
-        let searcher = self.reader.searcher();
-        let (top, matched) = searcher.search(
+        let (top, matched) = self.searcher.search(
             &BooleanQuery::intersection(terms),
             &(TopDocs::with_limit(limit).order_by_score(), Count),
         )?;
         let hits = top
             .into_iter()
-            .map(|(score, address)| self.hit(&searcher, score, address))
+            .map(|(score, address)| self.hit(score, address))
             .collect::<Result<_, SearchError>>()?;
         Ok((hits, matched))
     }
 
-    fn hit(
-        &self,
-        searcher: &Searcher,
-        score: f32,
-        address: DocAddress,
-    ) -> Result<Hit, SearchError> {
-        let found: TantivyDocument = searcher.doc(address)?;
-        let id = found
-            .get_first(self.id)
-            .and_then(|value| value.as_bytes())
-            .map(Bytes::copy_from_slice);
-        let (id, known) = id
-            .and_then(|id| self.known.get(&id).map(|known| (id, known)))
-            .ok_or_else(|| {
-                SearchError::Index("a hit names a document it does not know".to_owned())
-            })?;
-        Ok(Hit {
-            id,
-            version: known.version,
-            score,
-        })
+    fn hit(&self, score: f32, address: DocAddress) -> Result<Hit, SearchError> {
+        let found: TantivyDocument = self.searcher.doc(address)?;
+        let id = found.get_first(self.fields.id);
+        let version = found.get_first(self.fields.version);
+        id.and_then(|id| id.as_bytes())
+            .zip(version.and_then(|version| version.as_u64()))
+            .map(|(id, version)| Hit {
+                id: Bytes::copy_from_slice(id),
+                version,
+                score,
+            })
+            .ok_or_else(|| SearchError::Index("a hit has no id or no version".to_owned()))
     }
 
     /// The documents that `message`, the words of one message, recalls. Any of its words may
     /// match. A word no living document holds has no weight and takes no place; of the others the
     /// [`RECALL_WORDS`] rarest count. A document must hold [`RECALL_FLOOR`] of their weight, and
     /// two of them unless the message is a [`SHORT_MESSAGE`].
-    pub(crate) fn recall(&self, message: Vec<String>) -> Result<Recall, SearchError> {
+    pub(crate) fn recall(self: Arc<Self>, message: Vec<String>) -> Result<Recall, SearchError> {
         let message: BTreeSet<_> = message.into_iter().collect();
         let least = if message.len() <= SHORT_MESSAGE { 1 } else { 2 };
-        let searcher = self.reader.searcher();
+        let searcher = &self.searcher;
         let segments = searcher.segment_readers();
         let inverted = segments
             .iter()
-            .map(|segment| segment.inverted_index(self.text))
+            .map(|segment| segment.inverted_index(self.fields.text))
             .collect::<tantivy::Result<Vec<_>>>()?;
 
         // Rarest first. This count still has deleted documents in it, so it only orders them.
         let mut rarest = Vec::new();
         for word in message {
-            let term = Term::from_field_text(self.text, &word);
+            let term = Term::from_field_text(self.fields.text, &word);
             let documents = searcher.doc_freq(&term)?;
             if documents > 0 {
                 rarest.push((documents, term));
@@ -416,7 +490,7 @@ impl WorkspaceIndex {
 
         let norms = segments
             .iter()
-            .map(|segment| segment.get_fieldnorms_reader(self.text))
+            .map(|segment| segment.get_fieldnorms_reader(self.fields.text))
             .collect::<tantivy::Result<Vec<_>>>()?;
         let total = searcher.num_docs() as f32;
         // Per segment, per document: how many of the words it holds, their weight, its score.
@@ -472,15 +546,39 @@ impl WorkspaceIndex {
         }
         found.sort_by(|(a, at_a), (b, at_b)| b.total_cmp(a).then(at_a.cmp(at_b)));
         Ok(Recall {
-            searcher,
+            view: self,
             found: found.into_iter(),
+            settled: BTreeSet::new(),
         })
     }
+}
 
-    /// The next best document of `recall`, which this index made and has not changed since.
-    pub(crate) fn next_of(&self, recall: &mut Recall) -> Option<Result<Hit, SearchError>> {
-        let (score, address) = recall.found.next()?;
-        Some(self.hit(&recall.searcher, score, address))
+impl Recall {
+    /// The next best documents of groups that are not settled, until they are of `groups` groups
+    /// or `most` in number. None: there are no more.
+    pub(crate) fn next(
+        &mut self,
+        groups: usize,
+        most: usize,
+    ) -> Result<Vec<(Group, Hit)>, SearchError> {
+        let (mut next, mut met) = (Vec::new(), BTreeSet::new());
+        while met.len() < groups && next.len() < most {
+            let Some((score, address)) = self.found.next() else {
+                break;
+            };
+            let hit = self.view.hit(score, address)?;
+            let group = group_of(&hit.id).expect("only a text of a live group is indexed");
+            if !self.settled.contains(&group) {
+                met.insert(group);
+                next.push((group, hit));
+            }
+        }
+        Ok(next)
+    }
+
+    /// No more documents of `group`. False: it was settled before.
+    pub(crate) fn settle(&mut self, group: Group) -> bool {
+        self.settled.insert(group)
     }
 }
 

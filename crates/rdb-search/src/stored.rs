@@ -46,8 +46,9 @@ pub const MAX_TAG_BYTES: usize = 64;
 
 /// The first two bytes of every record: no UTF-8 text starts with `0xFF`. Then the form number.
 const FORM: [u8; 2] = [0xFF, 0x01];
-/// How often a write with an unknown outcome is sent again.
-const RESENDS: u32 = 3;
+/// The longest wait between two resends of a write with an unknown outcome, in milliseconds. rDB may
+/// pause writes for seconds.
+const RESEND: u64 = 250;
 /// What a write needs: none is started with less than this left of the caller's deadline. One
 /// takes a few milliseconds, and 40 with 32 writers at once.
 const LEAST_WRITE: Duration = Duration::from_millis(100);
@@ -390,6 +391,45 @@ impl<'a> Space<'a> {
         }
     }
 
+    /// Those of `ids`, of texts of `group`, that something may be stored at: one list, where a read
+    /// of each would wake the owner's thread every time. Most pushes are of new texts.
+    async fn maybe_stored(
+        &self,
+        group: &Group,
+        ids: BTreeSet<&Bytes>,
+    ) -> Result<BTreeSet<Bytes>, PushError> {
+        let first = ids.first().expect("a push has a document");
+        // A list begins after an id. This one is right before the first: no other id of its length
+        // lies between.
+        let mut after = first.to_vec();
+        match after.pop() {
+            None | Some(0) => {}
+            Some(last) => after.push(last - 1),
+        }
+        let after = after
+            .starts_with(&text_key(group))
+            .then(|| Bytes::from(after));
+        let list = || {
+            let (texts, after) = (text_key(group), after.clone());
+            self.user.list(self.space, texts, after, ids.len() + 1)
+        };
+        let page = self.ask(list).await?.ok_or(PushError::Busy)?;
+        // A damaged neighbour refuses the list. The reads then say what is wrong with these.
+        let Ok(page) = page else {
+            return Ok(ids.into_iter().cloned().collect());
+        };
+        let listed: BTreeSet<_> = page.entries.into_iter().map(|entry| entry.id).collect();
+        // When there is more, the list says nothing of what comes after its last id.
+        let more = page.next;
+        let unknown = |id: &Bytes| more.as_ref().is_some_and(|last| id > last);
+        let texts = ids.len();
+        let ids = ids.into_iter();
+        let ids = ids.filter(|id| listed.contains(*id) || unknown(id));
+        let to_read: BTreeSet<_> = ids.cloned().collect();
+        tracing::debug!(texts, to_read = to_read.len(), "group_texts_listed");
+        Ok(to_read)
+    }
+
     /// The stored facts of `group`.
     async fn facts(&self, group: &Group) -> Result<Option<Row>, PushError> {
         let facts = self.row(facts_key(group)).await?;
@@ -437,8 +477,8 @@ impl<'a> Space<'a> {
         }
     }
 
-    /// What a write came to. One with an unknown outcome is sent again, the same request, which
-    /// rDB does not apply twice.
+    /// What a write came to. One with an unknown outcome is sent again until the deadline, less and
+    /// less often: the same request, which rDB does not apply twice.
     async fn settle(&self, sent: Result<ScopedOk, ScopedPutError>) -> Result<Sent, PushError> {
         let refused = match sent {
             Ok(ok) => return Ok(Sent::Landed(ok.ok.seq.0)),
@@ -451,15 +491,27 @@ impl<'a> Space<'a> {
             Some(request) if !refused.error.no_mutation => request,
             _ => return Err(self.wrote_nothing(refused.error)),
         };
-        for resend in 0..RESENDS {
-            if !self.again(resend).await {
-                break;
-            }
+        let (mut resend, mut most) = (0, 50);
+        while !self.start.passed() {
             tracing::debug!(resend, "text_write_resent");
+            resend += 1;
             let again = self.user.resend_within(request.clone(), self.share());
-            if let Some(Ok(ok)) = self.clock.wait(again).await {
-                return Ok(Sent::Landed(ok.ok.seq.0));
+            match self.clock.wait(again).await {
+                Some(Ok(ok)) => return Ok(Sent::Landed(ok.ok.seq.0)),
+                // rDB no longer knows what became of it, and never will.
+                Some(Err(refused))
+                    if matches!(
+                        refused.error.kind,
+                        ErrorKind::ConditionFailed | ErrorKind::StatusExpired
+                    ) =>
+                {
+                    break;
+                }
+                _ => {}
             }
+            let wait = random(most / 2..=most).min(self.start.left());
+            tokio::time::sleep(wait).await;
+            most = (most * 2).min(RESEND);
         }
         Err(PushError::Unsettled)
     }
@@ -615,8 +667,14 @@ pub async fn push(
                 }
             },
         };
+        let ids = texts.iter().map(|text| &text.id).collect();
+        let stored = space.maybe_stored(&group, ids).await?;
         let mut versions = Vec::with_capacity(texts.len());
         for text in texts {
+            if !stored.contains(&text.id) {
+                versions.push(None);
+                continue;
+            }
             let row = space.row(text.id.clone()).await?;
             match row.as_ref().map(|row| row.is(Record::of_text)) {
                 Some(Record::Deleted) => return Err(PushError::DocumentDeleted),

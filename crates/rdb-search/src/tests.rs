@@ -62,9 +62,9 @@ fn one_document() -> WorkspaceIndex {
 fn eviction_is_by_bytes_and_age_and_spares_an_index_in_use() {
     let mut open = OpenIndexes::default();
     let fill = |open: &mut OpenIndexes, key: &str, bytes: usize| {
-        let (slot, charge) = open.open(key.as_bytes());
+        let (slot, shared) = open.open(key.as_bytes(), KEPT);
         *slot.try_lock().expect("free") = Some(one_document());
-        charge.store(bytes, Ordering::Relaxed);
+        shared.charge.store(bytes, Ordering::Relaxed);
     };
     let keys = |open: &OpenIndexes| {
         let keys = open.indexes.keys().cloned();
@@ -75,7 +75,7 @@ fn eviction_is_by_bytes_and_age_and_spares_an_index_in_use() {
     }
     assert_eq!(open.close_unused(b"d", 400).len(), 0, "they fit exactly");
     // `a` is used again, so `b` is now the oldest.
-    drop(open.open(b"a"));
+    drop(open.open(b"a", KEPT));
     assert_eq!(open.close_unused(b"a", 399).len(), 1);
     assert_eq!(keys(&open), "acd");
     // `c` is the oldest, and a call holds it: `d` goes instead.
@@ -83,21 +83,27 @@ fn eviction_is_by_bytes_and_age_and_spares_an_index_in_use() {
     assert_eq!(open.close_unused(b"a", 200).len(), 1);
     assert_eq!(keys(&open), "ac");
     // With every index in use nothing goes, however far over.
-    let also = open.open(b"a");
+    let also = open.open(b"a", KEPT);
     assert_eq!(open.close_unused(b"a", 0).len(), 0);
     assert_eq!(keys(&open), "ac");
     drop((held, also));
-    assert_eq!(open.close_unused(b"a", 0).len(), 2);
+    // `a` was used last, by a warm-up that has ended. It is due first, but not the oldest.
+    let long = |index: &mut OpenIndex| index.keep += KEPT;
+    open.indexes.get_mut(b"c".as_slice()).map(long);
+    drop(open.open(b"a", KEPT_WARM));
+    assert_eq!(open.close_unused(b"a", 100).len(), 1);
+    assert_eq!(keys(&open), "a");
+    assert_eq!(open.close_unused(b"a", 0).len(), 1);
     assert_eq!(keys(&open), "");
 
     // Nothing in it: an index of no document, and a slot whose index was dropped.
     fill(&mut open, "keep", 1);
-    let (slot, _) = open.open(b"none");
+    let (slot, _) = open.open(b"none", KEPT);
     *slot.try_lock().expect("free") = Some(WorkspaceIndex::new(TOKEN).expect("an empty index"));
     assert_eq!(open.close_unused(b"none", 1_000_000).len(), 0, "in use");
     drop(slot);
     assert_eq!(open.close_unused(b"none", 1_000_000).len(), 1);
-    drop(open.open(b"none"));
+    drop(open.open(b"none", KEPT));
     assert_eq!(open.close_unused(b"none", 1_000_000).len(), 1);
     assert_eq!(keys(&open), "keep");
 }
@@ -108,20 +114,23 @@ fn eviction_is_by_bytes_and_age_and_spares_an_index_in_use() {
 fn many_short_texts_count_for_their_documents_and_push_others_out() {
     runtime().block_on(async {
         let mut open = OpenIndexes::default();
-        drop(open.open(b"old"));
-        let (slot, charge) = open.open(b"many");
+        drop(open.open(b"old", KEPT));
+        let (slot, shared) = open.open(b"many", KEPT);
         let mut slot = slot.lock_owned().await;
         *slot = Some(WorkspaceIndex::new(TOKEN).expect("an empty index"));
-        let held = Held { slot, charge };
+        let held = Held { slot, shared };
+        let work = Arc::new(Semaphore::new(2));
+        let mut permits = [(); 2].map(|()| Arc::clone(&work).try_acquire_owned().ok());
+        let mut permit = || permits.iter_mut().find_map(Option::take).expect("two");
         let ids: Vec<_> = (0..1_000).map(|n| format!("{n:04}")).collect();
         let new = ids.iter().map(|id| text(id, 1, "x")).collect();
         let (held, _) = held
-            .run(None, |index| index.apply(&[], new))
+            .run(permit(), |index| index.apply(&[], new))
             .await
             .expect("a thousand");
         // Each: one byte of text, two of its twenty-byte id, and 256.
         let counted = MIN_CHARGE + 1_000 * (1 + 40 + 256);
-        assert_eq!(held.charge.load(Ordering::Relaxed), counted);
+        assert_eq!(held.shared.charge.load(Ordering::Relaxed), counted);
         assert_eq!(open.close_unused(b"many", MIN_CHARGE + counted).len(), 0);
         assert_eq!(
             open.close_unused(b"many", MIN_CHARGE + counted - 1).len(),
@@ -131,10 +140,10 @@ fn many_short_texts_count_for_their_documents_and_push_others_out() {
 
         let gone: Vec<_> = ids.iter().map(|rest| id(rest)).collect();
         let (held, _) = held
-            .run(None, move |index| index.apply(&gone, Vec::new()))
+            .run(permit(), move |index| index.apply(&gone, Vec::new()))
             .await
             .expect("all gone");
-        assert_eq!(held.charge.load(Ordering::Relaxed), MIN_CHARGE);
+        assert_eq!(held.shared.charge.load(Ordering::Relaxed), MIN_CHARGE);
     });
 }
 
@@ -148,13 +157,14 @@ fn index_work_that_fails_or_loses_its_caller_leaves_no_half_changed_index() {
         let slot: Slot = Arc::new(tokio::sync::Mutex::new(None));
         let work = Arc::new(Semaphore::new(1));
         let hold = || async {
-            let charge = Arc::new(AtomicUsize::new(0));
             let mut slot = Arc::clone(&slot).lock_owned().await;
             slot.get_or_insert_with(one_document);
-            Held { slot, charge }
+            let shared = Arc::default();
+            Held { slot, shared }
         };
 
-        let failed = hold().await.run(None, |index| {
+        let permit = || Arc::clone(&work).try_acquire_owned().expect("free");
+        let failed = hold().await.run(permit(), |index| {
             index.apply(&[id("a")], Vec::new())?;
             Err::<(), _>(SearchError::Index("test".to_owned()))
         });
@@ -164,7 +174,7 @@ fn index_work_that_fails_or_loses_its_caller_leaves_no_half_changed_index() {
 
         let panicked = hold()
             .await
-            .run(None, |_| -> Result<(), _> { panic!("test") });
+            .run(permit(), |_| -> Result<(), _> { panic!("test") });
         let panicked = panicked.await.map(|_| ());
         assert!(
             matches!(panicked, Err(SearchError::Index(_))),
@@ -174,8 +184,7 @@ fn index_work_that_fails_or_loses_its_caller_leaves_no_half_changed_index() {
 
         let (started, running) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
-        let permit = Arc::clone(&work).acquire_owned().await.expect("open");
-        let mut call = Box::pin(hold().await.run(Some(permit), move |index| {
+        let mut call = Box::pin(hold().await.run(permit(), move |index| {
             index.apply(&[id("a")], Vec::new())?;
             started.send(()).expect("the row waits");
             released.recv().expect("the row releases it");
@@ -191,11 +200,7 @@ fn index_work_that_fails_or_loses_its_caller_leaves_no_half_changed_index() {
         release.send(()).expect("the work waits");
         let index = slot.lock().await;
         let index = index.as_ref().expect("whole, so put back");
-        assert_eq!(
-            index.len_at(&id("b"), 2),
-            Some(4),
-            "both halves of the work"
-        );
+        assert!(index.holds(&id("b"), 2), "both halves of the work");
         assert_eq!(index.documents(), 1);
     });
 }
@@ -348,6 +353,15 @@ impl Tenant {
             .await
             .expect("delete");
         assert!(sent.is_some(), "{id} was there");
+        self.touch().await;
+    }
+
+    /// Move the facts of `G` and the marker, as every push does: the next search looks at the
+    /// texts of `G` again.
+    async fn touch(&self) {
+        let facts = self.stored(facts_key(&G)).await.expect("facts");
+        self.raw(facts_key(&G), facts).await;
+        self.raw(Bytes::from_static(MARKER_ID), b"\xFF\x01").await;
     }
 
     async fn query(&self, words: &str, deadline: Duration) -> Result<Answer, SearchError> {
@@ -357,9 +371,22 @@ impl Tenant {
     }
 
     async fn recall(&self, said: &str) -> Result<Recalled, SearchError> {
-        let ask = Ask { said, limit: 10 };
+        self.recall_with(said, Fresh::Now, LONG).await
+    }
+
+    async fn recall_with(
+        &self,
+        said: &str,
+        fresh: Fresh,
+        deadline: Duration,
+    ) -> Result<Recalled, SearchError> {
+        let ask = Ask {
+            said,
+            limit: 10,
+            fresh,
+        };
         self.search
-            .recall(&self.db, self.workspace, &ask, LONG)
+            .recall(&self.db, self.workspace, &ask, deadline)
             .await
     }
 
@@ -460,6 +487,7 @@ fn sixteen_users_at_once_on_one_partition_are_all_answered() {
                     let ask = Ask {
                         said: &said,
                         limit: 10,
+                        fresh: Fresh::Now,
                     };
                     let recalled = t.search.recall(&t.db, 1, &ask, deadline).await;
                     let recalled = recalled.map(|recalled| recalled.hits.len());
@@ -531,6 +559,30 @@ fn a_call_rdb_had_no_room_for_is_made_again_until_the_deadline() {
     let refused = |error| PushError::from(ScopedPutError { error, sent: None });
     assert!(matches!(refused(no_room), PushError::Busy));
     assert!(matches!(refused(much_later), PushError::Rdb(_)));
+}
+
+/// A push of a new text reads no text by itself, also when texts with near ids are stored: the one
+/// list says that it is new. Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_push_of_a_new_text_reads_none_by_itself() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let events = Events::default();
+    let collecting = tracing_subscriber::registry().with(events.clone());
+    let _collecting = tracing::subscriber::set_default(collecting);
+    world.on(async {
+        for n in 50..60 {
+            t.push(G, &[document(&n.to_string(), "x")])
+                .await
+                .expect("a push");
+            let listed = events.take("group_texts_listed");
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert!(listed[0].contains(" texts=1 to_read=0 "), "{n}: {listed:?}");
+        }
+        t.push(G, &[document("57", "y")]).await.expect("an edit");
+        let listed = events.take("group_texts_listed");
+        assert!(listed[0].contains(" texts=1 to_read=1 "), "{listed:?}");
+    });
 }
 
 /// Two pushes of one document at the same moment: at least one lands, the text that stays is one
@@ -756,7 +808,8 @@ fn a_deleted_group_is_hidden_at_once_and_takes_no_late_push() {
         for gone in ["a", "b", "c"] {
             assert_eq!(t.stored(text_key(&id(gone))).await, None, "{gone}");
         }
-        assert_eq!(did(&t.found("alpha").await.1), (0, 2, 0, false));
+        // The clearing hides nothing more, so nothing is listed for it.
+        assert_eq!(did(&t.found("alpha").await.1), (0, 0, 0, false));
 
         // A map does not fit one record, so the clearing of its group is refused.
         let group = [b'm'; 16];
@@ -910,6 +963,15 @@ fn a_recall_answers_nothing_that_went_before_its_last_look() {
             "{checks:?}"
         );
 
+        // A push to one group: only its texts are listed again.
+        let beta = [document("a", "beta")];
+        t.push([b'q'; 16], &beta).await.expect("a push");
+        events.take("");
+        t.recalled("alpha").await;
+        let pages = events.take("search_page");
+        assert_eq!(pages.len(), 1, "{pages:?}");
+        assert!(pages[0].contains(" listed=1 "), "{pages:?}");
+
         let (changer, rt) = (t.clone(), tokio::runtime::Handle::current());
         *lock(&t.search.before_answer) = Some(Box::new(move || {
             let change = async {
@@ -928,48 +990,65 @@ fn a_recall_answers_nothing_that_went_before_its_last_look() {
             tokio::task::block_in_place(|| rt.block_on(change));
         }));
         assert_eq!(t.recalled("alpha").await, "sa eb");
+        // One hit at a time, from what was loaded before all this: it looks until one is still there.
+        events.take("");
+        let ask = Ask {
+            said: "alpha",
+            limit: 1,
+            fresh: Fresh::Held,
+        };
+        let one = t.search.recall(&t.db, 1, &ask, LONG).await;
+        let one = one.expect("an answer");
+        assert!(one.behind);
+        assert_eq!(one.hits.len(), 1);
+        assert_eq!(&one.hits[0].id[..], b"ssssssssssssssssa");
+        assert!(events.take("recall_checked").len() > 1);
     });
 }
 
-/// A write whose answer is lost is sent again, the same one, and lands once. With no answer to any
-/// of them the push says that it does not know, and never that nothing was written.
-/// Integration (~4 s): two calls whose writes wait for links that are cut.
+/// A write whose answer is lost is sent again, the same one, for as long as it takes, and lands
+/// once. With no answer until the deadline the push says that it does not know, and never that
+/// nothing was written.
+/// Integration (~9 s): rDB takes that long to accept writes after its links were cut.
 #[retcd_test]
 fn a_push_with_no_answer_is_sent_again_and_lands_once_or_says_unsettled() {
-    let world = World::open(1, LIMITS);
+    let world = World::open(4, LIMITS);
     let t = world.tenant("app");
+    // On another partition, where no read waits for a write of `t` that has no answer yet.
+    let partition = |t: &Tenant| world.db.db().partition_of(t.db.affinity(1));
+    let mut others = (0..64).map(|n| world.tenant(&format!("other-{n}")));
+    let other = others.find(|other| partition(other) != partition(&t));
+    let other = other.expect("a tenant on another partition");
     world.on(async {
         t.push(G, &[document("a", "first")]).await.expect("a push");
+        let links = [(1, 2), (1, 3), (2, 3)];
         let cut = || {
-            for node in [2, 3] {
-                world.db.db().links().hold(NodeId(1), NodeId(node));
+            for (a, b) in links {
+                world.db.db().links().hold(NodeId(a), NodeId(b));
             }
         };
-        let heal = |db: &AsyncDb| {
-            for node in [2, 3] {
-                db.db().links().heal(NodeId(1), NodeId(node));
+        let heal = move |db: &AsyncDb| {
+            for (a, b) in links {
+                db.db().links().heal(NodeId(a), NodeId(b));
             }
         };
         cut();
-        // Once the links are back, writes are refused for a few seconds more, and one may still
-        // land before that starts.
-        let (beside, rt) = (t.clone(), tokio::runtime::Handle::current());
-        let healing = at("text_write_resent", 1, move || {
-            heal(&beside.search.db);
-            let row = || beside.db.put(1, Bytes::from("row"), Bytes::from("x"), None);
-            rt.block_on(async {
-                let mut calm = Instant::now();
-                while calm.elapsed() < Duration::from_secs(1) {
-                    if row().await.is_err() {
-                        calm = Instant::now();
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            });
-        });
+        // Once the links are back, writes are refused at once for a few seconds more: about 30
+        // resends.
+        let healer = world.db.clone();
+        let healing = at("text_write_resent", 1, move || heal(&healer));
         let second = [document("a", "second")];
         let pushed = t.push(G, &second).with_subscriber(healing).await;
         assert!(pushed.is_ok(), "{pushed:?}");
+        // When it landed before that starts, the next push has to wait for the end of it.
+        let mut calm = Instant::now();
+        while calm.elapsed() < Duration::from_secs(1) {
+            let row = t.db.put(1, Bytes::from("row"), Bytes::from("x"), None);
+            if row.await.is_err() {
+                calm = Instant::now();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let version = t.put("b", "x").await;
         let row = t.db.get(1, text_key(&id("a"))).await.expect("a read");
         let (at, value) = row.value.expect("stored");
@@ -982,9 +1061,9 @@ fn a_push_with_no_answer_is_sent_again_and_lands_once_or_says_unsettled() {
         cut();
         let deadline = Duration::from_secs(1);
         let (started, third) = (Instant::now(), [document("a", "third")]);
-        let third = |group| push(&t.db, 1, group, &[], &third, deadline);
+        let third = |db, group| push(db, 1, group, &[], &third, deadline);
         // The second one waits for the group it makes.
-        let (text, facts) = tokio::join!(third(G), third([b'n'; 16]));
+        let (text, facts) = tokio::join!(third(&t.db, G), third(&other.db, G));
         let took = started.elapsed();
         for unknown in [text, facts] {
             assert!(matches!(unknown, Err(PushError::Unsettled)), "{unknown:?}");
@@ -1051,6 +1130,7 @@ fn a_search_finds_exactly_what_is_stored() {
         t.db.write(1, text_key(&id("b")), Change::Map(Vec::new()), None)
             .await
             .expect("a map");
+        t.touch().await;
         let (ids, answer) = t.found("red").await;
         assert_eq!((ids.as_str(), answer.unreadable), ("", 2));
         assert_eq!(did(&answer), (2, 0, 0, false));
@@ -1074,6 +1154,7 @@ fn a_search_finds_exactly_what_is_stored() {
         )
         .await
         .expect("a document that is a string");
+        t.touch().await;
         let (ids, answer) = t.found("red").await;
         assert_eq!(
             (ids.as_str(), answer.fetched, answer.unreadable),
@@ -1140,16 +1221,41 @@ fn a_call_that_runs_out_of_time_keeps_its_progress() {
         let soon = Duration::from_secs(2) * config_testkit::poll::deadline_scale();
         let at_once = || tokio::time::timeout(soon, t.query("x", Duration::ZERO));
         t.put("new", "x").await;
-        let permit = Arc::clone(&t.search.work).acquire_owned().await;
+        let all = u32::try_from(WORKERS).expect("a few");
+        let permit = Arc::clone(&t.search.work).acquire_many_owned(all).await;
         let behind = at_once().await.expect("it does not wait for the work");
         assert_eq!(behind, Err(SearchError::Behind { documents: 300 }));
         let key = t.db.scope().prefix(1);
-        let (slot, _) = lock(&t.search.open).open(&key);
-        let held = slot.lock_owned().await;
+        let (slot, _) = lock(&t.search.open).open(&key, KEPT);
+        let held = Arc::clone(&slot).lock_owned().await;
         let behind = at_once().await.expect("nor for the workspace");
         assert_eq!(behind, Err(SearchError::Behind { documents: 0 }));
         drop((permit, held));
         assert_eq!(did(&t.found("new").await.1), (1, 0, 301, false));
+
+        // A search that has waited for the workspace finds what was pushed meanwhile.
+        let held = Arc::clone(&slot).lock_owned().await;
+        let mut waiting = Box::pin(t.found("late"));
+        let waits = tokio::time::timeout(Duration::from_millis(50), waiting.as_mut()).await;
+        assert!(waits.is_err(), "the row holds the workspace");
+        t.put("late", "late").await;
+        drop(held);
+        assert_eq!(waiting.await.0, "late");
+
+        // Over the text limit, calling again does not help, and a short deadline does not hide it.
+        let mut small = Search::new(world.db.clone());
+        small.limits.text_bytes = 99;
+        let refused = small.query(&t.db, 1, "x", 100, Duration::ZERO).await;
+        assert!(
+            matches!(
+                refused,
+                Err(SearchError::WorkspaceTooLarge {
+                    text_bytes: 100,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
     });
 }
 
@@ -1229,6 +1335,7 @@ fn a_workspace_over_a_limit_is_refused_and_memory_is_bounded() {
         // One more text of any size fits only while under 8 bytes are read.
         batch_bytes: MAX_VALUE + 7,
         page: 2,
+        ..LIMITS
     };
     let world = World::open(1, limits);
     let t = world.tenant("app");
@@ -1248,7 +1355,11 @@ fn a_workspace_over_a_limit_is_refused_and_memory_is_bounded() {
             matches!(refused, Err(SearchError::WorkspaceTooLarge { documents: d, .. }) if d == documents),
             "{refused:?}"
         );
+        // A recall that does not wait must not answer from what was loaded before.
+        let held = || t.recall_with("four", Fresh::Held, LONG);
+        assert_eq!(held().await.map(|held| held.hits.len()), refused.map(|_| 0));
         t.delete("a").await;
+        assert_eq!(held().await.map(|held| held.hits.len()), Ok(1));
         assert_eq!(t.found("four").await.0, "b d zebra");
 
         // 4 + 4 bytes are known, so 12 more fit and 13 do not.
@@ -1309,6 +1420,369 @@ fn a_workspace_over_a_limit_is_refused_and_memory_is_bounded() {
     });
 }
 
+/// A refusal rests on what is stored, wherever the ids sort: a walk meets a new text before or after
+/// one that is gone or got shorter. A first load that is far too large stops early. The texts of a
+/// deleted group count from no moment on, so no refusal outlives its clearing.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_user_who_deletes_enough_is_answered_again_whatever_the_order() {
+    let limits = Limits {
+        documents: 4,
+        text_bytes: 20,
+        batch_bytes: MAX_VALUE + 7,
+        page: 2,
+        ..LIMITS
+    };
+    let world = World::open(1, limits);
+    let events = Events::default();
+    let collecting = tracing_subscriber::registry().with(events.clone());
+    let _collecting = tracing::subscriber::set_default(collecting);
+    world.on(async {
+        let small = "alpha";
+        for (new, gone) in [("a", "z"), ("z", "a")] {
+            let t = world.tenant(&format!("documents-{new}"));
+            for id in ["b", "c", "d", gone] {
+                t.put(id, "x").await;
+            }
+            assert_eq!(t.found("x").await.1.matched, 4);
+            t.put(new, "x").await;
+            let refused = t.query("x", LONG).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(SearchError::WorkspaceTooLarge { documents: 5, .. })
+                ),
+                "{refused:?}"
+            );
+            t.delete(gone).await;
+            assert_eq!(t.found("x").await.1.matched, 4, "{new} came, {gone} went");
+
+            // 16 bytes go, and 16 come, the last 8 of them while the index still holds those that go.
+            let t = world.tenant(&format!("bytes-{new}"));
+            t.put(gone, "eightish eightis").await;
+            assert_eq!(t.found("eightish").await.1.matched, 1);
+            for more in ["1", "2"] {
+                t.put(&format!("{new}{more}"), "beta").await;
+            }
+            let refused = t.query("beta", LONG).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(SearchError::WorkspaceTooLarge { text_bytes: 24, .. })
+                ),
+                "{refused:?}"
+            );
+            for more in ["3", "4"] {
+                t.put(&format!("{new}{more}"), "beta").await;
+            }
+            t.delete(gone).await;
+            assert_eq!(
+                t.found("beta").await.1.matched,
+                4,
+                "{new} came, {gone} went"
+            );
+
+            // Two edits: one text grows, and another gets shorter by more.
+            let t = world.tenant(&format!("edits-{new}"));
+            t.put(new, "beta").await;
+            t.put(gone, "eightish eightis").await;
+            assert_eq!(t.found("beta").await.1.matched, 1);
+            t.put(new, "beta betas").await;
+            t.put(gone, "beta").await;
+            assert_eq!(
+                t.found("beta").await.1.matched,
+                2,
+                "{new} grew, {gone} shrank"
+            );
+        }
+
+        let t = world.tenant("large");
+        for id in 0..9 {
+            t.put(&format!("{id}"), "x").await;
+        }
+        events.take("");
+        let refused = t.query("x", LONG).await;
+        assert!(
+            matches!(
+                refused,
+                Err(SearchError::WorkspaceTooLarge { documents: 6, .. })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(events.take("search_page").len(), 3, "it lists no more");
+
+        // One text is too much. It stops there, before it has listed the third: a first load reads as
+        // it lists, so that one with a short deadline gets on.
+        for way in ["deleted", "shorter"] {
+            let t = world.tenant(way);
+            for id in 0..4 {
+                t.put(&format!("{id}"), "twenty-one bytes long").await;
+            }
+            events.take("");
+            let too_large = |refused: &Result<Answer, SearchError>| {
+                matches!(
+                    refused,
+                    Err(SearchError::WorkspaceTooLarge { text_bytes: 21, .. })
+                )
+            };
+            let refused = t.query("twenty", LONG).await;
+            assert!(too_large(&refused), "{refused:?}");
+            assert_eq!(events.take("search_page").len(), 1);
+
+            // Another push: refused for what is held, and nothing more is read.
+            t.delete("1").await;
+            t.put("9", "beta").await;
+            events.take("");
+            let refused = t.query("twenty", LONG).await;
+            assert!(too_large(&refused), "{refused:?}");
+            assert_eq!(events.take("search_batch").len(), 0, "{way}");
+
+            // The one text held goes or gets shorter, and new ones come, for one search to find.
+            match way {
+                "deleted" => t.delete("0").await,
+                _ => drop(t.put("0", "beta").await),
+            }
+            t.delete("2").await;
+            t.put("3", "beta").await;
+            let found = t.query("beta", LONG).await.map(|answer| answer.matched);
+            assert_eq!(found, Ok(if way == "deleted" { 2 } else { 3 }), "{way}");
+        }
+
+        // A batch has as many texts as a page, however small they are.
+        let t = world.tenant("tiny");
+        t.put("0", "x").await;
+        t.found("x").await;
+        events.take("");
+        let three_tiny = ["1", "2", "3"].map(|id| document(id, "x"));
+        t.push(G, &three_tiny).await.expect("a push");
+        assert_eq!(t.found("x").await.1.matched, 4);
+        assert_eq!(events.take("search_batch").len(), 2);
+
+        // One conversation of the two goes. A recall comes between its hiding and its clearing.
+        let t = world.tenant("clearing");
+        let three = ["1", "2", "3"].map(|id| document(id, small));
+        for group in *b"ab" {
+            t.push([group; 16], &three[..]).await.expect("a push");
+        }
+        let refused = t.recall(small).await;
+        assert!(
+            matches!(refused, Err(SearchError::WorkspaceTooLarge { .. })),
+            "{refused:?}"
+        );
+        t.hide([b'a'; 16]).await;
+        let _between = t.recall(small).await;
+        let cleared = t.delete_group([b'a'; 16]).await;
+        assert!(matches!(cleared, Ok(Deleted::Cleared)), "{cleared:?}");
+        let found = t.recalled(small).await;
+        assert!(found.starts_with('b'), "{found}");
+        // A push to one group counts with the texts of the others.
+        let two = ["1", "2"].map(|id| document(id, "x"));
+        t.push([b'c'; 16], &two).await.expect("a push");
+        let refused = t.recall(small).await;
+        assert!(
+            matches!(
+                refused,
+                Err(SearchError::WorkspaceTooLarge { documents: 5, .. })
+            ),
+            "{refused:?}"
+        );
+    });
+}
+
+/// Warm-ups that wait longer than a minute for their turn: none is dropped before its load has
+/// ended, and each index then stays a minute, also after a refused load. One that a search used
+/// stays longer. The row holds every turn, and tells `close_idle` the time.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_warmed_index_stays_a_minute_from_the_end_of_its_load() {
+    let limits = Limits {
+        documents: 3,
+        page: 2,
+        ..LIMITS
+    };
+    let world = World::open(1, limits);
+    let search = &world.search;
+    let dropped_at = |now: Instant| lock(&search.open).close_idle(now).len();
+    world.on(async {
+        let users = ["loads", "refused", "searched"].map(|app| world.tenant(app));
+        let [loads, refused, searched] = &users;
+        for id in ["a", "b", "c", "d"] {
+            refused.put(id, "alpha").await;
+        }
+        loads.put("a", "alpha").await;
+        searched.put("a", "alpha").await;
+        searched.found("alpha").await;
+
+        let turns = u32::try_from(WARMERS).expect("a few");
+        let all = Arc::clone(&search.warming).acquire_many_owned(turns).await;
+        let all = all.expect("never closed");
+        let shared = users.each_ref().map(|t| {
+            search.warm(&t.db, 1);
+            search.warm(&t.db, 1);
+            let open = lock(&search.open);
+            Arc::clone(&open.indexes[&t.db.scope().prefix(1)].shared)
+        });
+        for shared in &shared {
+            // The index, this row, and one task.
+            assert_eq!(Arc::strong_count(shared), 3, "two warm-ups share one load");
+        }
+        let waited = Instant::now() + KEPT_WARM;
+        assert_eq!(dropped_at(waited), 0, "they still wait for a turn");
+
+        let begun = Instant::now();
+        drop(all);
+        let ended = async {
+            while shared
+                .iter()
+                .any(|shared| shared.warming.load(Ordering::Relaxed))
+            {
+                tokio::task::yield_now().await;
+            }
+            drop(search.warming.acquire_many(turns).await);
+        };
+        tokio::time::timeout(LONG, ended).await.expect("the loads");
+        let loaded = shared.map(|shared| lock(&shared.view).is_some());
+        assert_eq!(loaded, [true, false, true]);
+        assert_eq!(dropped_at(begun + KEPT_WARM), 0, "from the end of the load");
+        assert_eq!(dropped_at(Instant::now() + KEPT_WARM), 2);
+        assert_eq!(searched.found("alpha").await.1.fetched, 0, "it stayed");
+        assert_eq!(dropped_at(Instant::now() + KEPT), 1);
+    });
+}
+
+/// Closing a [`Search`] while warm-ups wait: the loads that run end, no other begins, also not by a
+/// later `warm`, and then the database shuts down.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn closing_starts_no_queued_load_and_lets_the_database_shut_down() {
+    let world = World::open(1, LIMITS);
+    let World {
+        rt,
+        db,
+        search,
+        _dir,
+    } = world;
+    rt.block_on(async {
+        let users: Vec<_> = (0..5)
+            .map(|n| db.scoped(Scope::new(format!("user{n}").as_bytes(), None).expect("a scope")))
+            .collect();
+        for user in &users {
+            let pushed = push(user, 1, G, &[], &[document("a", "alpha")], LONG).await;
+            pushed.expect("a push");
+        }
+        // The loads that begin stop at their first piece of work, and hold the `Search`.
+        let all = u32::try_from(WORKERS).expect("a few");
+        let work = Arc::clone(&search.work).acquire_many_owned(all).await;
+        for user in &users {
+            search.warm(user, 1);
+        }
+        while Arc::strong_count(&search) <= WARMERS {
+            tokio::task::yield_now().await;
+        }
+        search.close();
+        search.warm(&users[0], 1);
+        drop(work);
+        while Arc::strong_count(&search) > 1 {
+            tokio::task::yield_now().await;
+        }
+        let loaded = |index: &OpenIndex| lock(&index.shared.view).is_some();
+        let loaded = lock(&search.open)
+            .indexes
+            .values()
+            .filter(|index| loaded(index))
+            .count();
+        assert_eq!(loaded, WARMERS);
+        drop((search, users));
+        assert!(db.shutdown().await.is_ok(), "nothing else holds it");
+    });
+}
+
+/// Unloading at the moment an index is due. One that a recall is loading stays. One that a recall
+/// has searched goes, and the recall still answers in full, as does the next, which loads it again.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn unloading_beside_a_recall_costs_it_no_hit() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let dropped = Arc::new(AtomicUsize::new(usize::MAX));
+    let unload = || {
+        let (search, dropped) = (Arc::clone(&t.search), Arc::clone(&dropped));
+        move || {
+            for index in lock(&search.open).indexes.values_mut() {
+                index.keep = Instant::now();
+            }
+            dropped.store(search.unload_idle(), Ordering::Relaxed);
+        }
+    };
+    world.on(async {
+        for group in *b"ab" {
+            let documents = [document("t", "alpha")];
+            t.push([group; 16], &documents).await.expect("a push");
+        }
+        let loading = at("search_batch", 1, unload());
+        let found = t.recalled("alpha").with_subscriber(loading).await;
+        assert_eq!(found, "at bt");
+        assert_eq!(dropped.load(Ordering::Relaxed), 0, "it was loading");
+        assert_eq!(t.search.open_indexes(), 1);
+
+        for (fresh, fetched) in [(Fresh::Held, 0), (Fresh::Now, 2)] {
+            *lock(&t.search.before_answer) = Some(Box::new(unload()));
+            let recalled = t.recall_with("alpha", fresh, LONG).await;
+            let recalled = recalled.expect("an answer");
+            assert_eq!((recalled.hits.len(), recalled.fetched), (2, fetched));
+            assert_eq!(dropped.load(Ordering::Relaxed), 1, "{fresh:?}");
+        }
+    });
+}
+
+/// A recall that does not wait answers from what is loaded: without a new text, saying that it is
+/// behind, and never with one that was deleted. It starts the catch-up that a later one answers
+/// from. Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_recall_that_does_not_wait_says_it_is_behind_and_shows_nothing_deleted() {
+    let limits = Limits {
+        wait: Duration::ZERO,
+        ..LIMITS
+    };
+    let world = World::open(1, limits);
+    let t = world.tenant("app");
+    world.on(async {
+        let alpha = [document("t", "alpha")];
+        let held = || async {
+            let recalled = t.recall_with("alpha", Fresh::Held, LONG).await;
+            let recalled = recalled.expect("an answer");
+            let groups = recalled.hits.iter().map(|hit| char::from(hit.id[0]));
+            (
+                groups.collect::<String>(),
+                recalled.behind,
+                recalled.fetched,
+            )
+        };
+        for group in *b"ab" {
+            t.push([group; 16], &alpha).await.expect("a push");
+        }
+        assert_eq!(held().await, ("ab".to_owned(), false, 2), "it loads");
+        // A warm-up that waits for its turn does not hold the catch-up back.
+        let turns = u32::try_from(WARMERS).expect("a few");
+        let _all = t.search.warming.acquire_many(turns).await;
+        t.search.warm(&t.db, 1);
+        t.push([b'c'; 16], &alpha).await.expect("a push");
+        t.delete_group([b'b'; 16]).await.expect("deleted");
+        assert_eq!(held().await, ("a".to_owned(), true, 0));
+        let caught_up = async {
+            loop {
+                let (groups, behind, _) = held().await;
+                assert!(!groups.contains('b'), "deleted: {groups}");
+                if !behind {
+                    return groups;
+                }
+            }
+        };
+        let groups = tokio::time::timeout(LONG, caught_up).await;
+        assert_eq!(groups.expect("it catches up by itself"), "ac");
+    });
+}
+
 /// Texts are changed while a search walks them. The steps are forced by the work permit, which
 /// goes to whoever asked first: this row asks for the turn after the search's.
 /// Integration (~1 s): one database of three nodes.
@@ -1317,6 +1791,8 @@ fn a_write_during_the_walk_is_read_or_found_by_the_next_search() {
     let limits = Limits { page: 2, ..LIMITS };
     let world = World::open(1, limits);
     let t = world.tenant("app");
+    // One turn at a time.
+    t.search.work.forget_permits(WORKERS - 1);
     world.on(async {
         for id in ["a", "b", "c"] {
             t.put(id, "old").await;
@@ -1427,15 +1903,23 @@ fn an_index_is_used_only_under_the_owner_token_it_was_built_for() {
         let version = t.put("a", "red").await;
         assert_eq!(t.found("red").await.0, "a");
         // As an owner that lost this write left it: the same id and version, another text.
-        let mut old = WorkspaceIndex::new(TOKEN).expect("an empty index");
-        old.token.owner_epoch = OwnerEpoch(u64::MAX);
-        old.apply(&[], vec![text("a", version, "blue")])
-            .expect("the lost text");
-        let key = t.db.scope().prefix(1);
-        let (slot, _) = lock(&t.search.open).open(&key);
-        old.caught_up = slot.lock().await.as_ref().expect("an index").caught_up;
-        *slot.lock().await = Some(old);
-        drop(slot);
+        let leave = || async {
+            let mut old = WorkspaceIndex::new(TOKEN).expect("an empty index");
+            old.token.owner_epoch = OwnerEpoch(u64::MAX);
+            old.apply(&[], vec![text("a", version, "blue")])
+                .expect("the lost text");
+            let key = t.db.scope().prefix(1);
+            let (slot, shared) = lock(&t.search.open).open(&key, KEPT);
+            let marker = lock(&shared.view).as_ref().expect("a view").marker;
+            *lock(&shared.view) = Some(Arc::new(old.view(marker, false)));
+            *slot.lock().await = Some(old);
+        };
+        leave().await;
+        // This process leads, so a recall that does not wait loads the index under its own token.
+        let held = t.recall_with("red", Fresh::Held, LONG).await;
+        let held = held.map(|held| (held.hits.len(), held.fetched));
+        assert_eq!(held, Ok((1, 1)));
+        leave().await;
         let (ids, answer) = t.found("blue").await;
         assert_eq!((ids.as_str(), did(&answer)), ("", (1, 0, 1, true)));
         assert_eq!(t.found("red").await.0, "a");
@@ -1600,6 +2084,10 @@ fn a_partition_that_moves_to_another_process_during_a_call_is_not_owner() {
                 t.put(id, "red").await;
             }
             assert_eq!(t.found("red").await.0, "a b c");
+        }
+        // These two have something to catch up with.
+        for t in [1, 2].map(on) {
+            t.put("d", "red").await;
         }
 
         let t = on(1);

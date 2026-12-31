@@ -22,13 +22,18 @@
 //! | `delete G` | `rdb_search::delete_group`: hides the group, then deletes its texts |
 //! | `delete G stop` | the same, stopped after it is hidden and before a text is deleted. The log has no lines of it |
 //! | `write-ms N` | how long each later push and delete may take. 10,000 at the start |
-//! | `recall MESSAGE` | what the message reminds of; `check_ms` is the last look at the store. `recovery=true`: from a read-only recovery copy |
+//! | `recall MESSAGE` | what the message reminds of; `check_ms` is the last look at the store. `behind=true`: something was pushed or deleted since the index last caught up. `recovery=true`: from a read-only recovery copy |
+//! | `fresh now`, `fresh held` | whether a later recall waits for the newest texts, `now` at the start, or answers from what is loaded |
+//! | `warm` | load the index of the workspace, without a wait |
+//! | `open` | how many indexes are loaded, and the memory of this process in MiB |
+//! | `idle` | `Search::unload_idle`, then hand the memory back. An index goes 20 minutes after its last search, or 1 minute after its load when it was only warmed |
 //! | `search WORDS` | the documents that hold every word |
 //! | `list` | the groups and texts stored, read past `Search`, with their tags, dates and marks |
 //! | `put ID VALUE` | one plain put, past the helpers. `\xFFfts1\g{G}R` is a text, `\xFFfts2\g{G}` the facts of `G` |
 //! | `wipe [PREFIX]` | `ScopedDb::delete_prefix` |
 //! | `ws N`, `tenant APP [SUB]` | go to another workspace or tenant; the same `Search` serves all |
 //! | `par A; B \|\| C; D` | the branches at the same time, each one's commands in order |
+//! | `load USERS SECONDS [RATE [RECALLS]]` | made-up users at once, and one table: another user's writes, the owner thread, recalls. RATE: messages a minute of each user, 1 when not given. RECALLS: for each message, 1 to 5, or 3 to 5 when not given. The first run in a folder stores 6 MiB a user. Recalls of a loaded index and of a dropped one are counted apart. It ends with 20 minutes of quiet, until every index is idle, and then users who come back, every second one warmed |
 //! | `reopen` | shut the database down and open the folder again |
 //! | `promote N` | make node N the owner of partition 1, and wait until it serves |
 //! | `hold A-B`, `heal A-B` | cut and restore the link between two nodes |
@@ -43,6 +48,9 @@
 //! `group_cleared_batch` each transaction of a push and of a delete, `group_clear_stopped` a delete
 //! that could not go on, and `text_write_resent` a write whose outcome was not known.
 
+#[path = "search_demo/load.rs"]
+mod load;
+
 use std::future::Future;
 use std::io::{BufRead as _, Write as _};
 use std::path::PathBuf;
@@ -52,14 +60,15 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use config_core::ConfigStore;
+use load::{memory, unload_idle, Load};
 use rdb_api::db::{ALL_NODES, DEFAULT_CLIENT};
 use rdb_api::{
     ApiError, AsyncDb, Db, DbConfig, ErrorKind, NodeId, PartitionId, Scope, ScopedDb,
     StorageOptions, Timeouts, MAX_PAGE,
 };
 use rdb_search::{
-    delete_group, push, Ask, Deleted, Document, Group, PushError, Record, Search, SearchError,
-    FACTS_PREFIX, MAX_HITS, TEXT_PREFIX,
+    delete_group, push, Ask, Deleted, Document, Fresh, Group, PushError, Record, Search,
+    SearchError, FACTS_PREFIX, MAX_HITS, TEXT_PREFIX,
 };
 use tokio::sync::Notify;
 use tracing::field::Field;
@@ -335,6 +344,7 @@ struct Session {
     /// The tags a push gives a new group.
     new_tags: Vec<Bytes>,
     deadline: Duration,
+    fresh: Fresh,
     /// How long a push or a delete may take.
     write: Duration,
     /// How long the last command's query took.
@@ -350,6 +360,7 @@ impl Session {
             ws,
             new_tags: Vec::new(),
             deadline,
+            fresh: Fresh::Now,
             write: WRITE,
             queried: None,
         }
@@ -407,6 +418,23 @@ impl Session {
                 Ok(String::new())
             }
             "recall" => self.recall(rest).await,
+            "fresh" => {
+                self.fresh = match rest {
+                    "now" => Fresh::Now,
+                    "held" => Fresh::Held,
+                    other => return Err(format!("{other:?} is not `now` or `held`")),
+                };
+                Ok(String::new())
+            }
+            "warm" => {
+                self.search.warm(&self.tenant, self.ws);
+                Ok(String::new())
+            }
+            "open" => Ok(self.loaded()),
+            "idle" => {
+                let unloaded = unload_idle(&self.search).await?;
+                Ok(format!("unloaded={unloaded} {}", self.loaded()))
+            }
             "search" => self.search(rest).await,
             "list" => self.list(out).await,
             "put" => {
@@ -463,11 +491,16 @@ impl Session {
         }
     }
 
+    fn loaded(&self) -> String {
+        format!("open={} memory={}", self.search.open_indexes(), memory())
+    }
+
     async fn recall(&mut self, said: &str) -> Result<String, String> {
         let started = Instant::now();
         let ask = Ask {
             said,
             limit: RECALLED,
+            fresh: self.fresh,
         };
         let recalled = self
             .search
@@ -484,11 +517,12 @@ impl Session {
             })
             .collect();
         Ok(format!(
-            "hits=[{}] documents={} fetched={} unreadable={}{} check_{}",
+            "hits=[{}] documents={} fetched={} unreadable={}{}{} check_{}",
             hits.join(", "),
             recalled.documents,
             recalled.fetched,
             recalled.unreadable,
+            if recalled.behind { " behind=true" } else { "" },
             if recalled.recovery_mode {
                 " recovery=true"
             } else {
@@ -572,6 +606,32 @@ impl Session {
         }
     }
 
+    /// `USERS SECONDS [RATE]`.
+    async fn load(&self, rest: &str) {
+        let started = Instant::now();
+        let run = async {
+            let (users, rest) = word(rest);
+            let (seconds, rest) = word(rest);
+            let (rate, recalls) = word(rest);
+            let rate = if rate.is_empty() { 1.0 } else { number(rate)? };
+            let recalls = (!recalls.is_empty()).then(|| number(recalls)).transpose()?;
+            let scoped = |scope| self.db.scoped(scope);
+            let load = Load::new(
+                Arc::clone(&self.search),
+                number(users)?,
+                rate,
+                recalls,
+                scoped,
+            )?;
+            load.run(number(seconds)?).await
+        };
+        let end = match run.await {
+            Ok(()) => "ok load".to_owned(),
+            Err(why) => format!("err {why}"),
+        };
+        say(&format!("{end} {}", ms(started.elapsed())));
+    }
+
     /// `A; B || C; D`: each branch on its own task, its commands in order.
     async fn par(&self, branches: &str) {
         let started = Instant::now();
@@ -640,12 +700,23 @@ async fn open(args: &Args, store: &Arc<dyn ConfigStore>) -> Result<AsyncDb, Stri
 /// first.
 async fn close(session: Session) -> Result<(), String> {
     let Session {
-        db, search, tenant, ..
+        mut db,
+        search,
+        tenant,
+        ..
     } = session;
+    search.close();
     drop((search, tenant));
-    db.shutdown()
-        .await
-        .map_err(|_| "shutdown: another clone was alive".to_owned())
+    // A catch-up that a recall or `warm` started may still run.
+    let started = Instant::now();
+    loop {
+        db = match db.shutdown().await {
+            Ok(()) => return Ok(()),
+            Err(db) if started.elapsed() < WRITE * 7 => db,
+            Err(_) => return Err("shutdown: a load still runs, or a clone is alive".to_owned()),
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn serve(args: &Args) -> Result<(), String> {
@@ -678,6 +749,7 @@ async fn serve(args: &Args) -> Result<(), String> {
         match word(command) {
             ("", "") => {}
             ("par", branches) => session.par(branches).await,
+            ("load", rest) => session.load(rest).await,
             ("reopen", _) => {
                 let started = Instant::now();
                 let (scope, ws) = (session.tenant.scope().clone(), session.ws);

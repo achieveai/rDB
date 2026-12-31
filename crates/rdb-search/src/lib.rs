@@ -7,10 +7,17 @@
 //! group, then the rest the app chose.
 //!
 //! The word index is a copy, in memory, on the node that owns the workspace. A write never
-//! touches it. **Each search first catches the index up with the stored text**, so a crash, a
-//! direct delete, a write with an unknown outcome and a rebuild are all the same step, and every
-//! write acknowledged before a search started is in its answer (unless
-//! [`Answer::recovery_mode`]).
+//! touches it. **A search first catches the index up with the stored text**, so a crash, a
+//! write with an unknown outcome and a rebuild are all the same step, and every push and delete
+//! acknowledged before the search started is in its answer (unless [`Answer::recovery_mode`]).
+//! Only a recall with [`Fresh::Held`] does not wait for that.
+//!
+//! A push and a delete move the space's marker and the facts of their group, and a catch-up
+//! looks only where those moved. **So a write past these functions is seen only when the index is
+//! next loaded.**
+//!
+//! An index stays loaded until [`Search::unload_idle`] finds it unused. The app calls that about
+//! every 30 seconds: nothing here runs by itself.
 //!
 //! Nothing here logs a text, an id or a query's words.
 #![deny(missing_docs)]
@@ -23,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -34,27 +41,27 @@ use rdb_api::{
 };
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
-use index::{Changed, Found, GroupState, WorkspaceIndex};
-use stored::{facts_key, group_of, text_key, MARKER_ID};
+use index::{Changed, Found, GroupState, View, WorkspaceIndex};
+use stored::{facts_key, text_key, MARKER_ID};
 
 pub use stored::{
     delete_group, push, Deleted, Document, Group, PushError, Record, FACTS_PREFIX, MAX_PUSHED,
     MAX_TAGS, MAX_TAG_BYTES, TEXT_PREFIX,
 };
 
-/// The most stored texts one workspace may have.
-pub const MAX_DOCUMENTS: usize = 10_000;
-/// The most text one workspace may have, in bytes.
-pub const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
+/// The most stored texts one workspace may have. Those of a deleted group do not count.
+pub const MAX_DOCUMENTS: usize = 100_000;
+/// The most text one workspace may have, in bytes. Counted as [`MAX_DOCUMENTS`].
+pub const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 /// The most the open indexes of one [`Search`] count for together. Each counts 64 KiB, and for each
 /// document its text, its id twice and 256 bytes. Past it the least recently used are dropped, and
-/// rebuilt when next searched.
+/// rebuilt when next searched. It is a safety net: [`Search::unload_idle`] is what keeps memory low.
 ///
 /// It is an estimate of memory, not a hard limit. Measured, short texts hold at most 1.1 times what
-/// they count for, and texts of 4 KB whose words are all different 1.6 times. It leaves out the
-/// up to 15 MB that index work uses while it runs, one at a time. And an index a call is using is
-/// never dropped, so many calls at once can go over it.
-pub const MAX_OPEN_BYTES: usize = 256 * 1024 * 1024;
+/// they count for, and texts of 4 KB whose words are all different 1.6 times; ordinary text holds
+/// about a quarter. It leaves out the up to 15 MB that each of 8 pieces of index work uses while it
+/// runs. And an index a call is using is never dropped, so many calls at once can go over it.
+pub const MAX_OPEN_BYTES: usize = 8 * 1024 * 1024 * 1024;
 /// The longest query, in bytes.
 pub const MAX_QUERY_BYTES: usize = 1_024;
 /// The longest message [`Search::recall`] takes, in bytes.
@@ -71,6 +78,18 @@ const MIN_FETCHED: usize = 100;
 const MIN_CHARGE: usize = 64 * 1024;
 /// The most documents one read of a recall's last look asks for, beside the facts of their groups.
 const CHECKED_AT_ONCE: usize = 100;
+/// How long an index stays loaded after the last search that used it.
+const KEPT: Duration = Duration::from_secs(20 * 60);
+/// How long one stays loaded that was only warmed.
+const KEPT_WARM: Duration = Duration::from_secs(60);
+/// How long the catch-up that a recall starts waits, so that a message and its reply share it.
+const CATCH_UP_WAIT: Duration = Duration::from_secs(10);
+/// The deadline of a catch-up or load nobody waits for.
+const IN_BACKGROUND: Duration = Duration::from_secs(60);
+/// The pages and batches, of all users together, worked on at once.
+const WORKERS: usize = 8;
+/// The loads that [`Search::warm`] starts, at once.
+const WARMERS: usize = 2;
 /// How long a call that rDB had no room for waits before it asks again, in milliseconds.
 const NO_ROOM: RangeInclusive<u64> = 1..=10;
 
@@ -96,7 +115,7 @@ pub struct Answer {
     pub documents: usize,
     /// The stored texts this call read. 0: none had changed.
     pub fetched: usize,
-    /// The documents this call dropped, because they are no longer stored.
+    /// The documents this call dropped, because they or their groups were deleted.
     pub removed: usize,
     /// This call started from an empty index.
     pub rebuilt: bool,
@@ -115,6 +134,19 @@ pub struct Ask<'a> {
     pub said: &'a str,
     /// The most groups to answer, 1 to 100. 10 is usual.
     pub limit: usize,
+    /// Whether to wait for the newest texts.
+    pub fresh: Fresh,
+}
+
+/// How new the texts are that a recall looks through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fresh {
+    /// Every push acknowledged before the call. It waits until the index has caught up.
+    Now,
+    /// What is loaded, without a wait. When something was pushed since, the answer says
+    /// [`Recalled::behind`], and a catch-up starts 10 seconds later. Nothing loaded: as
+    /// [`Self::Now`].
+    Held,
 }
 
 /// What [`Search::recall`] found.
@@ -128,9 +160,12 @@ pub struct Recalled {
     pub fetched: usize,
     /// As [`Answer::unreadable`].
     pub unreadable: usize,
+    /// Something was pushed or deleted that this recall did not look through. With [`Fresh::Now`]:
+    /// during the call.
+    pub behind: bool,
     /// How long the last look at the store took, that each hit is still there.
     pub check: Duration,
-    /// As [`Answer::recovery_mode`].
+    /// As [`Answer::recovery_mode`], when the index last caught up.
     pub recovery_mode: bool,
 }
 
@@ -160,7 +195,8 @@ pub enum SearchError {
     WorkspaceTooLarge {
         /// The texts counted when the call stopped. There may be more.
         documents: usize,
-        /// The text bytes counted when the call stopped. There may be more.
+        /// The text bytes counted when the call stopped. There may be more. 0 when it stopped at the
+        /// number of texts.
         text_bytes: usize,
     },
     /// The query itself is refused.
@@ -176,14 +212,18 @@ pub enum SearchError {
 }
 
 /// Word search over the texts stored in one [`AsyncDb`]. Keep one per `AsyncDb`, for as long as
-/// it is open; share it by reference or in an `Arc`. Drop it before [`AsyncDb::shutdown`].
+/// it is open; share it in an `Arc`. [`Self::close`] it and drop it before [`AsyncDb::shutdown`]. A
+/// catch-up that no call waits for may still run then, for about a minute at most: shutdown is
+/// refused until it has ended.
 pub struct Search {
     db: AsyncDb,
     limits: Limits,
     open: Mutex<OpenIndexes>,
     /// One permit covers one page of ids, or one batch of texts and its commit, so all catch-ups
-    /// together have one call on rDB in flight and one index writer, and tenants take turns.
+    /// together have at most [`WORKERS`] calls on rDB and index writers, and users take turns.
     work: Arc<Semaphore>,
+    /// One permit covers one load that [`Self::warm`] started. Closed by [`Self::close`].
+    warming: Arc<Semaphore>,
     /// Test-only: run once, after a query has searched and before it checks the owner again.
     #[cfg(test)]
     before_answer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -197,6 +237,8 @@ struct Limits {
     open_bytes: usize,
     batch_bytes: usize,
     page: usize,
+    /// [`CATCH_UP_WAIT`].
+    wait: Duration,
 }
 
 const LIMITS: Limits = Limits {
@@ -205,40 +247,72 @@ const LIMITS: Limits = Limits {
     open_bytes: MAX_OPEN_BYTES,
     batch_bytes: MAX_BATCH_BYTES,
     page: MAX_PAGE,
+    wait: CATCH_UP_WAIT,
 };
 
 /// The place of one workspace's index. `None` before the first catch-up, and after a failure
 /// dropped the index.
 type Slot = Arc<tokio::sync::Mutex<Option<WorkspaceIndex>>>;
 
-/// The open indexes, by scope and workspace.
+/// What the calls on one workspace share without its lock.
+struct Shared {
+    /// What the index counts for in [`MAX_OPEN_BYTES`].
+    charge: AtomicUsize,
+    /// What a search reads. `None` until the first catch-up has ended.
+    view: Mutex<Option<Arc<View>>>,
+    /// A load that [`Search::warm`] started waits for its turn.
+    warming: AtomicBool,
+    /// The catch-up that a recall started waits for its time.
+    catching_up: AtomicBool,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            charge: AtomicUsize::new(MIN_CHARGE),
+            view: Mutex::default(),
+            warming: AtomicBool::new(false),
+            catching_up: AtomicBool::new(false),
+        }
+    }
+}
+
+/// The open indexes, by scope and workspace: by [`rdb_api::Scope::prefix`], which no two
+/// workspaces of any two scopes share.
 #[derive(Default)]
 struct OpenIndexes {
-    /// By [`rdb_api::Scope::prefix`], which no two workspaces of any two scopes share.
     indexes: BTreeMap<Vec<u8>, OpenIndex>,
-    /// Counts the queries, for [`OpenIndex::used`].
-    queries: u64,
 }
 
 impl OpenIndexes {
-    /// The slot of the index under `key`, made when there is none, and its charge.
-    fn open(&mut self, key: &[u8]) -> (Slot, Arc<AtomicUsize>) {
-        self.queries += 1;
-        let used = self.queries;
+    /// The index under `key`, made when there is none, to stay loaded for `keep` or longer.
+    fn open(&mut self, key: &[u8], keep: Duration) -> (Slot, Arc<Shared>) {
+        let now = Instant::now();
         let index = self
             .indexes
             .entry(key.to_vec())
             .or_insert_with(|| OpenIndex {
                 slot: Arc::default(),
-                charge: Arc::new(AtomicUsize::new(MIN_CHARGE)),
-                used,
+                shared: Arc::default(),
+                used: now,
+                keep: now,
             });
-        index.used = used;
-        (Arc::clone(&index.slot), Arc::clone(&index.charge))
+        index.used = now;
+        index.keep = index.keep.max(now + keep);
+        index.parts()
     }
 
-    /// Take out the index under `key` when it holds nothing, then the least recently used ones
-    /// until the rest fit `max_bytes`. Never one in use.
+    /// Take out each index that is not in use and was to stay loaded until `now` or earlier.
+    fn close_idle(&mut self, now: Instant) -> Vec<OpenIndex> {
+        let indexes = self.indexes.iter();
+        let idle = indexes.filter(|(_, index)| index.idle() && index.keep <= now);
+        let idle: Vec<_> = idle.map(|(key, _)| key.clone()).collect();
+        let closed = idle.iter().filter_map(|key| self.indexes.remove(key));
+        closed.collect()
+    }
+
+    /// Take out the index under `key` when it holds nothing, then the least recently used until the
+    /// rest fit `max_bytes`. Never one in use.
     fn close_unused(&mut self, key: &[u8], max_bytes: usize) -> Vec<OpenIndex> {
         let empty = self.indexes.get(key).is_some_and(|index| {
             index.idle()
@@ -275,31 +349,36 @@ impl OpenIndexes {
     }
 }
 
-/// One workspace's index, and what the others need to know of it without its lock.
+/// One workspace's index.
 struct OpenIndex {
     slot: Slot,
-    /// What it counts for in [`MAX_OPEN_BYTES`].
-    charge: Arc<AtomicUsize>,
-    /// The number of the last query that used it.
-    used: u64,
+    shared: Arc<Shared>,
+    /// When a call last asked for it, or a warm-up last ended.
+    used: Instant,
+    /// Until when it stays loaded, used or not.
+    keep: Instant,
 }
 
 impl OpenIndex {
-    /// Whether no query, and no index work a dropped query left running, is using it. True only
+    /// Whether no catch-up, and no index work a dropped call left running, is using it. True only
     /// under the lock of [`Search::open`], where the slot's `Arc` is cloned.
     fn idle(&self) -> bool {
         Arc::strong_count(&self.slot) == 1
     }
 
     fn charge(&self) -> usize {
-        self.charge.load(Ordering::Relaxed)
+        self.shared.charge.load(Ordering::Relaxed)
+    }
+
+    fn parts(&self) -> (Slot, Arc<Shared>) {
+        (Arc::clone(&self.slot), Arc::clone(&self.shared))
     }
 }
 
-/// A workspace's index, locked for one query.
+/// A workspace's index, locked for one catch-up.
 struct Held {
     slot: OwnedMutexGuard<Option<WorkspaceIndex>>,
-    charge: Arc<AtomicUsize>,
+    shared: Arc<Shared>,
 }
 
 impl Held {
@@ -315,30 +394,49 @@ impl Held {
             .expect("filled before use; index work that fails ends the query")
     }
 
+    /// Refuse a workspace over a limit: now, and without reading it again until its marker, which
+    /// was at `marker`, moves. A recall does not answer from what was loaded before either.
+    fn refuse(&mut self, marker: Option<u64>, documents: usize, text_bytes: usize) -> SearchError {
+        *lock(&self.shared.view) = None;
+        let refused = SearchError::WorkspaceTooLarge {
+            documents,
+            text_bytes,
+        };
+        self.index_mut().refused = Some((marker, refused.clone()));
+        refused
+    }
+
     /// Run `work` on the index, off the async workers. The lock and the permit go with it, so a
     /// caller that is dropped frees neither while the work still runs. The index is put back only
     /// when `work` succeeds: after an error or a panic its words and its list of documents may
     /// differ, so it is dropped.
     async fn run<T: Send + 'static>(
         mut self,
-        permit: Option<OwnedSemaphorePermit>,
+        permit: OwnedSemaphorePermit,
         work: impl FnOnce(&mut WorkspaceIndex) -> Result<T, SearchError> + Send + 'static,
     ) -> Result<(Self, T), SearchError> {
-        let ran = tokio::task::spawn_blocking(move || {
+        blocking(move || {
             let _permit = permit;
             let mut index = self
                 .slot
                 .take()
                 .expect("filled before use; index work that fails ends the query");
             let done = work(&mut index)?;
-            self.charge
-                .store(MIN_CHARGE + index.charge(), Ordering::Relaxed);
+            let charge = MIN_CHARGE + index.charge();
+            self.shared.charge.store(charge, Ordering::Relaxed);
             *self.slot = Some(index);
             Ok((self, done))
-        });
-        ran.await
-            .unwrap_or_else(|_| Err(SearchError::Index("its task did not finish".to_owned())))
+        })
+        .await
     }
+}
+
+/// Run `work`, which may take milliseconds, off the async workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, SearchError> + Send + 'static,
+) -> Result<T, SearchError> {
+    let ran = tokio::task::spawn_blocking(work).await;
+    ran.unwrap_or_else(|_| Err(SearchError::Index("its task did not finish".to_owned())))
 }
 
 /// What rDB answered to a call it refused: a read's error, or a write's.
@@ -419,18 +517,28 @@ fn random(millis: RangeInclusive<u64>) -> Duration {
     Duration::from_millis(least + random % (most - least + 1))
 }
 
-/// What one catch-up did.
+/// What one catch-up did, and what it still has to do.
 #[derive(Default)]
-struct Caught {
+struct CatchUp {
+    /// The version of the marker, read before it began.
+    marker: Option<u64>,
     fetched: usize,
     removed: usize,
+    /// The documents that are no longer stored, or whose group is deleted.
+    gone: Vec<Bytes>,
+    /// Those of `stale` that the index holds an older text of.
+    old: Vec<Bytes>,
+    /// The ones known without reading them.
+    unread: Vec<Changed>,
+    /// The listed ids to read, and their versions.
+    stale: Vec<(Bytes, u64)>,
 }
 
 /// An index that has caught up, for one query.
 struct Ready {
-    held: Held,
-    token: OwnerToken,
-    caught: Caught,
+    view: Arc<View>,
+    fetched: usize,
+    removed: usize,
     /// It started from an empty index.
     rebuilt: bool,
     recovery_mode: bool,
@@ -514,7 +622,8 @@ impl Search {
             db,
             limits: LIMITS,
             open: Mutex::default(),
-            work: Arc::new(Semaphore::new(1)),
+            work: Arc::new(Semaphore::new(WORKERS)),
+            warming: Arc::new(Semaphore::new(WARMERS)),
             #[cfg(test)]
             before_answer: Mutex::default(),
         }
@@ -524,7 +633,7 @@ impl Search {
     /// is a run of letters and digits, in any case. There is no query syntax and no stemming.
     ///
     /// It catches the workspace's index up first: the first query after a restart, an owner
-    /// change or an eviction reads every text of the workspace. `deadline` bounds the wait for a
+    /// change or an unload reads every text of the workspace. `deadline` bounds the wait for a
     /// turn, and then the reading of texts. A call past it still lists the ids it must check and
     /// reads up to 100 texts, so calling again always gets further, however short it is.
     /// Dropping the future is safe.
@@ -554,9 +663,7 @@ impl Search {
         let workspace = self.workspace(tenant, workspace, clock)?;
         let key = tenant.scope().prefix(workspace.space);
         let answer = self.answer(&key, &workspace, words, limit).await;
-        let closed = lock(&self.open).close_unused(&key, self.limits.open_bytes);
-        // Freed here, after the lock: a full index is many allocations.
-        drop(closed);
+        self.close_unused(&key);
         match &answer {
             Ok(answer) => tracing::debug!(
                 partition = workspace.partition.0,
@@ -582,16 +689,20 @@ impl Search {
     /// message's 12 rarest known words weigh, and two of them; one is enough when the message has at
     /// most three words. Nothing fits: no hit, and no error.
     ///
-    /// It catches the index up first and takes `deadline`, both as [`Self::query`]. Then it looks at
-    /// the store again: a hit whose text changed or was removed, or whose group was deleted, is
-    /// dropped, and the next best takes its place. **So nothing removed before that look is
-    /// answered.**
+    /// [`Fresh`] says whether it catches the index up first, as [`Self::query`]. With
+    /// [`Fresh::Held`] it only does when nothing is loaded. Then it looks at the store again: a hit
+    /// whose text changed or was removed, or whose group was deleted, is dropped, and the next best
+    /// takes its place. **So nothing removed before that look is answered.**
+    ///
+    /// `deadline` as in [`Self::query`]. When it passes while a recall loads the index, the texts
+    /// already read, at most 8 MiB, are still indexed before the recall is refused. **So a refusal
+    /// can come late**: measured, 0.13 s after a deadline of 0.3 s, and 0.4 s after one of 1 s.
     ///
     /// # Errors
     ///
     /// As [`Self::query`].
     pub async fn recall(
-        &self,
+        self: &Arc<Self>,
         user: &ScopedDb,
         space: u64,
         ask: &Ask<'_>,
@@ -607,14 +718,14 @@ impl Search {
         let workspace = self.workspace(user, space, clock)?;
         let key = user.scope().prefix(space);
         let words = index::words(ask.said);
-        let recalled = self.recalled(&key, &workspace, words, ask.limit).await;
-        let closed = lock(&self.open).close_unused(&key, self.limits.open_bytes);
-        drop(closed);
+        let recalled = self.recalled(&key, &workspace, words, ask).await;
+        self.close_unused(&key);
         match &recalled {
             Ok(recalled) => tracing::debug!(
                 partition = workspace.partition.0,
                 hits = recalled.hits.len(),
                 fetched = recalled.fetched,
+                behind = recalled.behind,
                 documents = recalled.documents,
                 unreadable = recalled.unreadable,
                 check_us = recalled.check.as_micros(),
@@ -629,57 +740,172 @@ impl Search {
         recalled
     }
 
+    /// Load the index of `space` of `user` soon, or catch it up, because a search is likely, such as
+    /// when the user opens the app. Only a hint: it does not wait, tells nothing, and does nothing
+    /// where this process does not lead. At most two run at once. A search does not wait in that
+    /// queue, but one of the same user waits for a load that has begun, and shares it. An index that
+    /// is not searched stays loaded for a minute after that.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime.
+    pub fn warm(self: &Arc<Self>, user: &ScopedDb, space: u64) {
+        if user.is_of(&self.db) {
+            lock(&self.open).open(&user.scope().prefix(space), KEPT_WARM);
+            let turn = Arc::clone(&self.warming).acquire_owned();
+            self.catch_up_after(user, space, turn, |shared| &shared.warming);
+        }
+    }
+
+    /// Drop the index of each user who has not searched for 20 minutes, or for whom
+    /// [`Self::warm`] loaded it a minute ago and no search came. Never one in use, or one that a
+    /// warm-up still waits to load. How many it dropped. Call it about every 30 seconds: nothing
+    /// else unloads an index because of its age.
+    ///
+    /// The memory goes back to the allocator, which may keep it. Whether to ask it for more, as with
+    /// `malloc_trim`, is the program's choice.
+    pub fn unload_idle(&self) -> usize {
+        let closed = lock(&self.open).close_idle(Instant::now());
+        let unloaded = closed.len();
+        // Freed here, after the lock: a full index is many allocations.
+        drop(closed);
+        tracing::debug!(unloaded, open = self.open_indexes(), "search_unloaded");
+        unloaded
+    }
+
+    /// Begin no more loads and catch-ups that no call waits for. The queue of [`Self::warm`] ends
+    /// here, and a later `warm` does nothing. What has begun goes on, and calls are still answered.
+    /// Call it before you drop the last `Search`: one that has begun keeps it alive, so the drop
+    /// alone does not stop the queue.
+    pub fn close(&self) {
+        self.warming.close();
+    }
+
+    /// How many indexes are loaded now, or being loaded.
+    #[must_use]
+    pub fn open_indexes(&self) -> usize {
+        lock(&self.open).indexes.len()
+    }
+
+    fn close_unused(&self, key: &[u8]) {
+        let closed = lock(&self.open).close_unused(key, self.limits.open_bytes);
+        // As in [`Self::unload_idle`].
+        drop(closed);
+    }
+
+    /// Once `turn` has come, catch up the index of `space` of `user`, if it is still open then. Not
+    /// a second time while one with the same flag, `waits`, waits for its turn. Nobody waits for it,
+    /// and until the turn comes it keeps the index loaded, but neither this `Search` nor the database
+    /// alive.
+    fn catch_up_after<T: Send + 'static>(
+        self: &Arc<Self>,
+        user: &ScopedDb,
+        space: u64,
+        turn: impl Future<Output = T> + Send + 'static,
+        waits: fn(&Shared) -> &AtomicBool,
+    ) {
+        let (scope, search) = (user.scope().clone(), Arc::downgrade(self));
+        let key = scope.prefix(space);
+        let open = lock(&self.open).indexes.get(&key).map(OpenIndex::parts);
+        let Some((slot, shared)) = open else {
+            return;
+        };
+        if waits(&shared).swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tokio::spawn(async move {
+            let _turn = turn.await;
+            // Before the marker is read: a push from here on starts another one.
+            waits(&shared).store(false, Ordering::Relaxed);
+            let Some(search) = search.upgrade() else {
+                return;
+            };
+            if search.warming.is_closed() {
+                return;
+            }
+            let Some(open) = lock(&search.open).indexes.get(&key).map(OpenIndex::parts) else {
+                return;
+            };
+            let user = search.db.scoped(scope);
+            let caught_up = async {
+                let workspace = search.workspace(&user, space, Clock::start(IN_BACKGROUND))?;
+                search.caught_up(&workspace, open).await
+            };
+            if let Err(error) = caught_up.await {
+                tracing::debug!(reason = reason(&error), "search_catch_up_stopped");
+            }
+            // The minute of a warm-up counts from here, also when it was refused. Until now `slot`
+            // kept the index in use.
+            drop(lock(&search.open).open(&key, KEPT_WARM));
+            drop(slot);
+            search.close_unused(&key);
+        });
+    }
+
+    /// What is loaded under `key`, when a recall may answer from it.
+    fn loaded(&self, key: &[u8], partition: PartitionId) -> Option<Arc<View>> {
+        let (_, shared) = lock(&self.open).open(key, KEPT);
+        let view = lock(&shared.view).clone()?;
+        let still = self.db.db().still_owner(partition, view.token);
+        still.then_some(view)
+    }
+
     async fn recalled(
-        &self,
+        self: &Arc<Self>,
         key: &[u8],
         workspace: &Workspace<'_>,
         words: Vec<String>,
-        limit: usize,
+        ask: &Ask<'_>,
     ) -> Result<Recalled, SearchError> {
-        let ready = self.caught_up(key, workspace).await?;
-        let (mut held, mut found) = ready
-            .held
-            .run(None, move |index| index.recall(words))
-            .await?;
+        let loaded = match ask.fresh {
+            Fresh::Now => None,
+            Fresh::Held => self.loaded(key, workspace.partition),
+        };
+        let (view, fetched) = match loaded {
+            Some(view) => (view, 0),
+            None => {
+                let open = lock(&self.open).open(key, KEPT);
+                let ready = self.caught_up(workspace, open).await?;
+                (ready.view, ready.fetched)
+            }
+        };
+        let (limit, from) = (ask.limit, Arc::clone(&view));
+        let (mut found, mut batch) = blocking(move || {
+            let mut found = from.recall(words)?;
+            let batch = found.next(limit, CHECKED_AT_ONCE)?;
+            Ok((found, batch))
+        })
+        .await?;
         #[cfg(test)]
         if let Some(step) = lock(&self.before_answer).take() {
             step();
         }
         let started = Instant::now();
         let mut hits = Vec::new();
-        // The groups that have their hit, or are no longer there.
-        let mut settled = BTreeSet::new();
-        while hits.len() < limit {
-            // The next best ones, until as many groups as hits are missing.
-            let (mut batch, mut groups) = (Vec::new(), BTreeSet::new());
-            while groups.len() < limit - hits.len() && batch.len() < CHECKED_AT_ONCE {
-                let Some(hit) = held.index().next_of(&mut found) else {
-                    break;
-                };
-                let hit = hit.inspect_err(|_| *held.slot = None)?;
-                let group = group_of(&hit.id).expect("only a text of a live group is indexed");
-                if !settled.contains(&group) {
-                    groups.insert(group);
-                    batch.push((group, hit));
-                }
-            }
-            if batch.is_empty() {
-                break;
-            }
+        // The first look also asks for the marker.
+        let mut behind = None;
+        while behind.is_none() || !batch.is_empty() {
+            let groups: BTreeSet<_> = batch.iter().map(|(group, _)| *group).collect();
             let texts = batch.iter().map(|(_, hit)| text_key(&hit.id));
-            let ids: Vec<_> = texts.chain(groups.iter().map(facts_key)).collect();
+            let mut ids: Vec<_> = texts.chain(groups.iter().map(facts_key)).collect();
+            if behind.is_none() {
+                ids.push(Bytes::from_static(MARKER_ID));
+            }
             let read = || workspace.tenant.versions_of(workspace.space, &ids);
-            let versions = self.led(workspace, ready.token, read).await?;
+            let mut versions = self.led(workspace, view.token, read).await?;
+            if behind.is_none() {
+                behind = Some(versions.pop() != Some(view.marker));
+            }
             let (texts, facts) = versions.split_at(batch.len());
             let facts: BTreeMap<_, _> = groups.iter().zip(facts).collect();
             let mut facts_read = 0;
             for ((group, hit), text) in batch.iter().zip(texts) {
-                if *text != Some(hit.version) || !settled.insert(*group) {
+                if *text != Some(hit.version) || !found.settle(*group) {
                     continue;
                 }
                 let live = match facts[group] {
                     None => false,
-                    Some(version) if held.index().has_facts(group, *version) => true,
+                    Some(version) if view.has_facts(group, *version) => true,
                     // Every push to the group moves its facts: read what they say now.
                     Some(_) => {
                         facts_read += 1;
@@ -697,17 +923,29 @@ impl Search {
                 facts_read,
                 "recall_checked"
             );
+            let missing = limit - hits.len();
+            (found, batch) = blocking(move || {
+                let batch = found.next(missing, CHECKED_AT_ONCE)?;
+                Ok((found, batch))
+            })
+            .await?;
         }
         let check = started.elapsed();
-        self.still_leads(workspace, ready.token, &mut held)?;
-        let index = held.index();
+        self.still_leads(key, workspace, view.token)?;
+        let behind = behind.unwrap_or_default();
+        if behind {
+            let wait = tokio::time::sleep(self.limits.wait);
+            let (user, space) = (workspace.tenant, workspace.space);
+            self.catch_up_after(user, space, wait, |shared| &shared.catching_up);
+        }
         Ok(Recalled {
             hits,
-            documents: index.documents(),
-            fetched: ready.caught.fetched,
-            unreadable: index.unreadable(),
+            documents: view.documents,
+            fetched,
+            unreadable: view.unreadable,
+            behind,
             check,
-            recovery_mode: ready.recovery_mode,
+            recovery_mode: view.recovery_mode,
         })
     }
 
@@ -735,15 +973,16 @@ impl Search {
     /// Drops the index and refuses, when this process stopped leading the partition under `token`.
     fn still_leads(
         &self,
+        key: &[u8],
         workspace: &Workspace<'_>,
         token: OwnerToken,
-        held: &mut Held,
     ) -> Result<(), SearchError> {
         let partition = workspace.partition;
         if self.db.db().still_owner(partition, token) {
             return Ok(());
         }
-        *held.slot = None;
+        let closed = lock(&self.open).indexes.remove(key);
+        drop(closed);
         Err(SearchError::NotOwner { partition })
     }
 
@@ -754,38 +993,41 @@ impl Search {
         words: Vec<String>,
         limit: usize,
     ) -> Result<Answer, SearchError> {
-        let ready = self.caught_up(key, workspace).await?;
-        let (mut held, (hits, matched)) = ready
-            .held
-            .run(None, move |index| index.search(&words, limit))
-            .await?;
+        let open = lock(&self.open).open(key, KEPT);
+        let ready = self.caught_up(workspace, open).await?;
+        let view = Arc::clone(&ready.view);
+        let (hits, matched) = blocking(move || view.search(&words, limit)).await?;
         #[cfg(test)]
         if let Some(step) = lock(&self.before_answer).take() {
             step();
         }
-        self.still_leads(workspace, ready.token, &mut held)?;
-        let index = held.index();
+        self.still_leads(key, workspace, ready.view.token)?;
         Ok(Answer {
             hits,
             matched,
-            documents: index.documents(),
-            fetched: ready.caught.fetched,
-            removed: ready.caught.removed,
+            documents: ready.view.documents,
+            fetched: ready.fetched,
+            removed: ready.removed,
             rebuilt: ready.rebuilt,
-            unreadable: index.unreadable(),
+            unreadable: ready.view.unreadable,
             recovery_mode: ready.recovery_mode,
         })
     }
 
-    /// The workspace's index, locked, once it holds everything that was stored when this call
-    /// looked.
-    async fn caught_up(&self, key: &[u8], workspace: &Workspace<'_>) -> Result<Ready, SearchError> {
+    /// What a search reads, once the index that is `open` holds everything that was
+    /// stored when this call looked. Calls for one workspace come one after the other, so those that
+    /// meet share one load.
+    async fn caught_up(
+        &self,
+        workspace: &Workspace<'_>,
+        open: (Slot, Arc<Shared>),
+    ) -> Result<Ready, SearchError> {
         let partition = workspace.partition;
-        let (slot, charge) = lock(&self.open).open(key);
+        let (slot, shared) = open;
         let Some(slot) = workspace.clock.wait(slot.lock_owned()).await else {
             return Err(SearchError::Behind { documents: 0 });
         };
-        let mut held = Held { slot, charge };
+        let mut held = Held { slot, shared };
 
         let token = self
             .db
@@ -793,175 +1035,244 @@ impl Search {
             .ownership(partition)
             .ok_or(SearchError::NotOwner { partition })?
             .token;
+        // After the wait, so that nothing pushed before this call is missed, and before the
+        // catch-up: a push during it moves the marker, so the next call looks again.
         let marker = || {
             let (user, id) = (workspace.tenant, Bytes::from_static(MARKER_ID));
             user.read(workspace.space, id, Look::Doc)
         };
         let probe = workspace.clock.admitted(marker).await?;
-        // Read before the walk: a write during the walk moves it, so the next query looks again.
-        let position = (probe.generation, probe.at);
+        let marker = match probe.seen {
+            Seen::Doc(marker) => Some(marker.version),
+            _ => None,
+        };
 
         let rebuilt = held.slot.as_ref().is_none_or(|index| index.token != token);
         if rebuilt {
             *held.slot = Some(WorkspaceIndex::new(token)?);
+            *lock(&held.shared.view) = None;
         }
-        let current = held.index().caught_up == Some(position);
+        let view = lock(&held.shared.view).clone();
+        let current = view.filter(|view| view.marker == marker);
         tracing::debug!(
             partition = partition.0,
             token = %token,
-            generation = position.0 .0,
-            at = position.1 .0,
+            marker,
             rebuilt,
-            current,
+            current = current.is_some(),
             "search_catch_up"
         );
-        let mut caught = Caught::default();
-        if !current {
-            held = self.catch_up(workspace, held, &mut caught).await?;
+        match &held.index().refused {
+            Some((at, refused)) if *at == marker => return Err(refused.clone()),
+            _ => {}
         }
-        held.index_mut().caught_up = Some(position);
+        let mut done = CatchUp {
+            marker,
+            ..CatchUp::default()
+        };
+        let view = match current {
+            Some(view) => view,
+            None => {
+                held = self.catch_up(workspace, held, &mut done).await?;
+                let view = Arc::new(held.index().view(marker, probe.recovery_mode));
+                *lock(&held.shared.view) = Some(Arc::clone(&view));
+                view
+            }
+        };
         Ok(Ready {
-            held,
-            token,
-            caught,
+            view,
+            fetched: done.fetched,
+            removed: done.removed,
             rebuilt,
             recovery_mode: probe.recovery_mode,
         })
     }
 
-    /// Make the index hold what is stored: read the facts of each group whose facts changed, walk
-    /// the workspace's texts by id and version, read each one the index does not hold at that
-    /// version, and drop each one that is gone. A text of a group that is not live is not read. One
-    /// damaged after it was indexed is not noticed here; reading it is what notices.
+    /// Make the index hold what is stored: read the facts of each group whose facts moved, walk the
+    /// texts of those groups by id and version, read each one the index does not hold at that
+    /// version, and drop each one that is gone. The first time it walks all texts at once. A text of
+    /// a group that is not live is not read. One damaged after it was indexed is not noticed here;
+    /// reading it is what notices.
+    ///
+    /// It reads no text while an id that the index holds is still to be met: that one may be gone. So
+    /// a workspace is refused for what is stored, not for what the index still held. A first load
+    /// reads as it lists. More ids than the limit: it stops at once. So it keeps at most a page over
+    /// [`MAX_DOCUMENTS`] of them, and the index, which drops the old texts with the first batch,
+    /// never grows past the limits by more than a batch, however many calls there are.
     async fn catch_up(
         &self,
         workspace: &Workspace<'_>,
         mut held: Held,
-        caught: &mut Caught,
+        done: &mut CatchUp,
     ) -> Result<Held, SearchError> {
         // Before the texts: whoever creates a group writes its facts first.
         self.catch_up_facts(workspace, &mut held).await?;
-        // The last document id of the page before: this page's range starts after it.
-        let mut after: Option<Bytes> = None;
-        let (mut documents, mut text_bytes) = (0, 0);
-        for page_number in 1_u32.. {
-            let permit = self.turn(workspace, &held).await?;
-            let from = after.as_ref().map(|id| text_key(id));
-            let page = self.listed(workspace, &held, TEXT_PREFIX, from).await?;
-            drop(permit);
-
-            // Through the page's last id, or to the end of the prefix when no page follows.
-            let last = page.next.as_ref().map(document_of);
-            let stored: BTreeSet<Bytes> =
-                page.entries.iter().map(|(id, _)| document_of(id)).collect();
-            let mut gone: Vec<Bytes> = held
-                .index()
-                .ids_between(after.as_ref(), last.as_ref())
-                .filter(|id| !stored.contains(*id))
-                .cloned()
-                .collect();
-            documents += stored.len();
-            let (mut stale, mut unread) = (Vec::new(), Vec::new());
-            for (id, version) in page.entries {
-                let document = document_of(&id);
-                if let Some(len) = held.index().len_at(&document, version) {
-                    text_bytes += len;
-                } else if let Some(found) = held.index().unread(&document) {
-                    unread.push(Changed {
-                        id: Bytes::copy_from_slice(&document),
-                        version,
-                        found,
-                    });
-                } else {
-                    stale.push((id, version));
-                }
-            }
-            tracing::debug!(
-                partition = workspace.partition.0,
-                page = page_number,
-                listed = stored.len(),
-                stale = stale.len(),
-                gone = gone.len(),
-                last = last.is_none(),
-                "search_page"
-            );
-            if documents > self.limits.documents || text_bytes > self.limits.text_bytes {
-                return Err(SearchError::WorkspaceTooLarge {
-                    documents,
-                    text_bytes,
-                });
-            }
-
-            let mut stale = stale.into_iter().peekable();
-            while stale.peek().is_some() || !gone.is_empty() || !unread.is_empty() {
+        let first = lock(&held.shared.view).is_none();
+        let walks: Vec<_> = if first {
+            vec![Bytes::new()]
+        } else {
+            let moved = held.index().moved().iter();
+            moved.map(|group| Bytes::copy_from_slice(group)).collect()
+        };
+        // The ids met, and what the index will hold: the new ones more, and the gone ones less.
+        let (mut met, mut documents) = (0, held.index().stored().0);
+        let mut page_number = 0;
+        for walk in walks {
+            // The last document id of the page before: this page's range starts after it.
+            let mut after: Option<Bytes> = None;
+            loop {
+                page_number += 1;
                 let permit = self.turn(workspace, &held).await?;
-                let (mut changed, mut batch_bytes) = (std::mem::take(&mut unread), 0);
-                let unread = changed.len();
-                let mut late = false;
-                let started = Instant::now();
-                // A page is at most 1,000 texts. Stop while one more of any size still fits.
-                while batch_bytes + MAX_VALUE <= self.limits.batch_bytes {
-                    if caught.fetched >= MIN_FETCHED
-                        && workspace.clock.passed()
-                        && stale.peek().is_some()
-                    {
-                        late = true;
-                        break;
-                    }
-                    let Some((id, version)) = stale.next() else {
-                        break;
-                    };
-                    let Some(text) = workspace.fetch(&id, version).await? else {
-                        gone.push(document_of(&id));
+                let from = after.as_ref().map(|id| text_key(id));
+                let page = self.listed(workspace, &held, text_key(&walk), from).await?;
+                drop(permit);
+
+                // Through the page's last id, or to the end of the walk when no page follows.
+                let last = page.next.as_ref().map(document_of);
+                let index = held.index();
+                let (gone, stale) = (done.gone.len(), done.stale.len());
+                let (listed, mut stored) = (page.entries.len(), BTreeSet::new());
+                for (id, version) in page.entries {
+                    let document = document_of(&id);
+                    if index.hidden(&document) {
                         continue;
-                    };
-                    caught.fetched += 1;
-                    let len = match &text.found {
-                        Found::Text(text) => text.len(),
-                        _ => 0,
-                    };
-                    batch_bytes += len;
-                    text_bytes += len;
-                    if text_bytes > self.limits.text_bytes {
-                        return Err(SearchError::WorkspaceTooLarge {
-                            documents,
-                            text_bytes,
-                        });
                     }
-                    changed.push(text);
+                    let known = index.knows(&document);
+                    documents += usize::from(!known);
+                    if !index.holds(&document, version) {
+                        match index.unread(&document) {
+                            None => {
+                                done.stale.push((id, version));
+                                done.old.extend(known.then(|| document.clone()));
+                            }
+                            Some(found) => done.unread.push(Changed {
+                                id: Bytes::copy_from_slice(&document),
+                                version,
+                                found,
+                            }),
+                        }
+                    }
+                    stored.insert(document);
                 }
-                let (fetched, gone) = (changed.len() - unread, std::mem::take(&mut gone));
-                let read = started.elapsed();
-                let removed;
-                (held, removed) = held
-                    .run(Some(permit), move |index| index.apply(&gone, changed))
-                    .await?;
-                caught.removed += removed;
+                let ids = index.ids_between(&walk, after.as_ref(), last.as_ref());
+                done.gone
+                    .extend(ids.filter(|id| !stored.contains(*id)).cloned());
+                let gone = done.gone.len() - gone;
+                documents -= gone;
+                let ahead = index
+                    .ids_between(&walk, last.as_ref(), None)
+                    .next()
+                    .is_some();
                 tracing::debug!(
                     partition = workspace.partition.0,
                     page = page_number,
-                    fetched,
-                    unread,
-                    batch_bytes,
-                    removed,
-                    documents = held.index().documents(),
-                    late,
-                    read_us = read.as_micros(),
-                    commit_us = (started.elapsed() - read).as_micros(),
-                    "search_batch"
+                    listed,
+                    stale = done.stale.len() - stale,
+                    gone,
+                    last = last.is_none(),
+                    "search_page"
                 );
-                if late {
-                    return Err(SearchError::Behind {
-                        documents: held.index().documents(),
-                    });
+                met += stored.len();
+                if met > self.limits.documents {
+                    return Err(held.refuse(done.marker, met, 0));
                 }
+                if last.is_none() {
+                    break;
+                }
+                if first && !ahead && done.stale.len() >= self.limits.page {
+                    held = self.read_listed(workspace, held, done).await?;
+                }
+                after = last;
             }
-            if last.is_none() {
-                break;
-            }
-            after = last;
         }
+        // With the groups that were not walked. Not earlier: a new one may come before a gone one.
+        if documents > self.limits.documents {
+            return Err(held.refuse(done.marker, documents, 0));
+        }
+        held = self.read_listed(workspace, held, done).await?;
+        held.index_mut().looked_at_groups();
         Ok(held)
+    }
+
+    /// The last part of [`Self::catch_up`]: read what `done` lists and index it, in batches.
+    async fn read_listed(
+        &self,
+        workspace: &Workspace<'_>,
+        mut held: Held,
+        done: &mut CatchUp,
+    ) -> Result<Held, SearchError> {
+        let mut stale = std::mem::take(&mut done.stale).into_iter().peekable();
+        let mut late = false;
+        loop {
+            // Before each batch, also the first: every call would add one to an index over the limit.
+            // What the first batch takes out does not count.
+            let index = held.index();
+            let (documents, text_bytes) = index.stored();
+            let text_bytes = text_bytes - index.text_bytes(done.gone.iter().chain(&done.old));
+            if text_bytes > self.limits.text_bytes {
+                let documents = documents - done.gone.len();
+                return Err(held.refuse(done.marker, documents, text_bytes));
+            }
+            if late {
+                return Err(SearchError::Behind {
+                    documents: held.index().documents(),
+                });
+            }
+            if stale.peek().is_none() && done.gone.is_empty() && done.unread.is_empty() {
+                return Ok(held);
+            }
+            let permit = self.turn(workspace, &held).await?;
+            let (mut changed, mut batch_bytes) = (std::mem::take(&mut done.unread), 0);
+            let unread = changed.len();
+            let started = Instant::now();
+            // Stop while one more of any size still fits.
+            while batch_bytes + MAX_VALUE <= self.limits.batch_bytes
+                && changed.len() - unread < self.limits.page
+            {
+                if done.fetched >= MIN_FETCHED && workspace.clock.passed() && stale.peek().is_some()
+                {
+                    late = true;
+                    break;
+                }
+                let Some((id, version)) = stale.next() else {
+                    break;
+                };
+                let Some(text) = workspace.fetch(&id, version).await? else {
+                    done.gone.push(document_of(&id));
+                    continue;
+                };
+                done.fetched += 1;
+                if let Found::Text(text) = &text.found {
+                    batch_bytes += text.len();
+                }
+                changed.push(text);
+            }
+            let (fetched, gone) = (changed.len() - unread, std::mem::take(&mut done.gone));
+            // All of them with the first batch: from here on the index holds only what is stored.
+            let old = std::mem::take(&mut done.old);
+            let read = started.elapsed();
+            let removed;
+            (held, removed) = held
+                .run(permit, move |index| {
+                    let removed = gone.iter().filter(|id| index.knows(id)).count();
+                    index.apply(&[gone, old].concat(), changed)?;
+                    Ok(removed)
+                })
+                .await?;
+            done.removed += removed;
+            tracing::debug!(
+                partition = workspace.partition.0,
+                fetched,
+                unread,
+                batch_bytes,
+                removed,
+                documents = held.index().documents(),
+                late,
+                read_us = read.as_micros(),
+                commit_us = (started.elapsed() - read).as_micros(),
+                "search_batch"
+            );
+        }
     }
 
     /// The first part of [`Self::catch_up`]: what the stored facts of each group say.
@@ -974,7 +1285,8 @@ impl Search {
         let mut after: Option<Bytes> = None;
         loop {
             let _permit = self.turn(workspace, held).await?;
-            let page = self.listed(workspace, held, FACTS_PREFIX, after).await?;
+            let prefix = Bytes::from_static(FACTS_PREFIX);
+            let page = self.listed(workspace, held, prefix, after).await?;
             for (id, version) in page.entries {
                 // An id of another length is nobody's group.
                 let Ok(group) = Group::try_from(&id[FACTS_PREFIX.len()..]) else {
@@ -1017,14 +1329,11 @@ impl Search {
         &self,
         workspace: &Workspace<'_>,
         held: &Held,
-        prefix: &'static [u8],
+        prefix: Bytes,
         after: Option<Bytes>,
     ) -> Result<VersionPage, SearchError> {
         let (user, page) = (workspace.tenant, self.limits.page);
-        let list = || {
-            let prefix = Bytes::from_static(prefix);
-            user.list_versions(workspace.space, prefix, after.clone(), page)
-        };
+        let list = || user.list_versions(workspace.space, prefix.clone(), after.clone(), page);
         self.led(workspace, held.index().token, list).await
     }
 

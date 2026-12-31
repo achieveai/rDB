@@ -1,8 +1,8 @@
 # ADR-rdb-0030: Pushed-text search — the app stores text in rDB, a throwaway index beside it answers with ids
 
-**Status:** Proposed. The plan was approved on 2026-12-29. Slice 1 is built; slices 2 to 5 and the saved
-copy are planned.
-**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory
+**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 and 2 are built; slices 3 to 5 and the
+saved copy are planned.
+**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slice 2 added 2026-12-31
 **Spec:** `docs/rdb/design-specification.md` §3.1 (only the owner serves), §4.3.3 (object namespace),
 §5.1–§5.3 (transactions, visibility), §8.1 and §8.4 (generations, read-only recovery). It amends none.
 
@@ -17,14 +17,14 @@ copy are planned.
 - One rule keeps group writes in order: read the group's facts, then write only if they have not changed.
 - Recall looks at the store again before it answers. So nothing removed before that look is returned.
 - Sized for about 1,000 active users on one machine.
-- **The weak spot today:** every search first lists all ids of that user, and index commits take turns.
-  Slice 2 changes both.
+- **The weak spot today:** a user with much text who comes back after a quiet time waits 2 to 4 seconds for the
+  first recall, unless the app warmed the index first. The saved copy (section 10) is meant to change that.
 
 | | Content | State |
 |---|---|---|
 | Faster list | ids and versions without opening the values | BUILT |
 | Slice 1 | final stored form, push, delete a group, recall with a hit check | BUILT |
-| Slice 2 | catch-up by marker, recall that does not wait, idle unload, warm-up, 8 writers | PLANNED |
+| Slice 2 | catch-up by marker, recall that does not wait, idle unload, warm-up, 8 writers | BUILT |
 | Slice 3 | filters by tag and date, word endings, common words, pasted text | PLANNED |
 | Slice 4 | remove one document, move a group, restore a group. **Before any real data** | PLANNED |
 | Slice 5 | a typed search box that forgives a missing word | PLANNED |
@@ -93,8 +93,9 @@ are still at that version.**
 
 So the writes to one group happen one after the other. Facts that did not change mean texts that did not.
 
-- **`push`:** read the facts; create them alone if there are none; read each document's record; then one
-  transaction with the texts, the facts byte for byte as read, and the marker. All documents or none.
+- **`push`:** read the facts; create them alone if there are none; list the group's texts once, and
+  read only the documents that may exist; then one transaction with the texts, the facts byte for byte as read,
+  and the marker. All documents or none.
   - Tags for the group count only when the group is new. So an old retry cannot change them.
   - **At most 253 documents a call** (255 operations less facts and marker), and about 1 MiB in all.
   - A push that is wrong or too large is refused before the group is made. One that fails later can leave an
@@ -106,8 +107,9 @@ So the writes to one group happen one after the other. Facts that did not change
 - **A lost race** starts again from the facts, 5 to 50 ms apart, until the deadline.
 - **The deadline holds** for both calls. No write starts with less than 100 ms left: a shorter deadline is
   always `Busy`, and hides nothing.
-- **An unknown outcome** is sent again as the same request, up to 3 times. It cannot land twice: it names the
-  facts version, and the first landing changed that.
+- **An unknown outcome** is sent again as the same request until the deadline, at most 250 ms apart, or until rDB
+  no longer knows the write. It cannot land twice: it names the facts version, and the first landing changed that.
+  A clearing batch is not sent again: the clearing reads the mark and lists what is left.
 - **No room in rDB** (`OVERLOADED`, nothing written) is asked again after 1 to 10 ms, until the deadline.
 
 The app writes these records only through these functions.
@@ -134,22 +136,34 @@ push one document from one place at a time.
 | `query` or `recall` answers | Means | The app |
 |---|---|---|
 | `NotOwner` | no node in this process leads the partition | asks `AsyncDb::route`, sends the search there |
-| `Behind` | the deadline passed while the index was catching up | calls again; finished work is kept |
+| `Behind` | the deadline passed while the index was catching up | calls again; finished work is kept. It can come late, because a started batch is finished first: about 0.13 s after a deadline of 0.3 s, 0.4 s after one of 1 s |
 | `WorkspaceTooLarge` | over a cap of section 8 | nothing helps yet but fewer texts |
 | `Query` | no word (typed only), text too long, or a wrong limit | fixes the call |
 | `Rdb`, `Index` | a read was refused; the index failed | follows `ApiError::retry`; calls again |
 
 ### 5. Search
 
-**Both kinds first catch the index up (BUILT):**
+**How the index catches up (BUILT):**
 
 1. Take the user's index. Made under another `OwnerToken` (generation, owner epoch): start empty.
-2. Read the marker's view: generation and position. Same as at the last catch-up: go on to the search.
-3. List all facts, then all texts, by id and version. Read what is new. Drop what is gone.
+2. Read the marker. Same version as at the last catch-up: nothing to do.
+3. List the facts, then the texts of only those groups whose facts moved. Read what is new. Drop what is gone.
 4. Search. Then `Db::still_owner`; false gives `NotOwner`.
 
-So every write acknowledged before the search started counts, unless `recovery_mode` is true. The marker is
-written, but the catch-up does not use its version yet.
+Up to 8 pages or index commits run at once, for all users together. **A write past the helpers may stay unseen until
+the index is next loaded,** because it moves neither the marker nor the facts. A later push to the same group
+shows it sooner, and the hit check of a recall drops a text deleted that way.
+
+**Who waits for it (BUILT):**
+
+| Call | Waits | Promise |
+|---|---|---|
+| `query`, and `recall` with `Fresh::Now` | yes | every write acknowledged before the call counts, unless `recovery_mode` |
+| `recall` with `Fresh::Held` | only when nothing is loaded | may miss new text, and then says `behind`. A catch-up starts 10 s after that recall |
+
+- `Fresh::Held` still checks its hits (below), so it never returns what was removed before that look.
+- A text pushed again under the same id is found by neither its old nor its new words until the catch-up.
+- The 10 s start at a recall, not at the push. Someone who asks for the first time later still misses once.
 
 **Typed, `Search::query` (BUILT).** Every word must match. No query syntax, no word endings. There is no
 second look at the store: a write **during** the search may or may not show.
@@ -166,10 +180,16 @@ second look at the store: a write **during** the search may or may not show.
 - So a remove acknowledged before that look is never returned. One that lands during it can be.
 - These numbers are a first choice, tried on a small made-up set. Slice 3 tries them on more.
 
-**PLANNED, slice 2.** The catch-up compares the marker's version, then lists only groups whose facts moved.
-Typed search keeps today's promise (`Fresh::Now`). Recall may use the index as it is (`Fresh::Held`), so it
-can miss the last few seconds, and says so. It still checks its hits. Then a write past the helpers is missed
-until the next load.
+**Load, unload and close (BUILT).** The app calls all three. Nothing is unloaded for its age unless the app asks;
+past the memory limit of section 8 the least recently used go by themselves.
+
+- `Search::warm`: a hint that a user is likely to search soon, such as when they open the app. It loads the index
+  in the background, two at a time. A search does not wait in that queue.
+- `Search::unload_idle`, about every 30 s: drops an index 20 minutes after its last search, or one minute after
+  a warm-up that no search followed. The minute starts when the load has ended.
+- `Search::close`, **before the database is shut down**: no waiting warm-up or catch-up begins any more. One that
+  has begun goes on, for about a minute at most, and shutdown is refused until it has ended. Without `close` the
+  whole queue of warm-ups runs first.
 
 **PLANNED, slices 3 and 5.** Filters by tag and date for both kinds. The typed box says for each hit whether
 all words matched or only some (`fit`).
@@ -210,17 +230,26 @@ all words matched or only some (`fit`).
   spaces is one long word and is not served. An accent typed in two ways gives two words.
 - Segments under 100 documents merge as one size, so an edit does not rewrite a whole index. A segment with
   over 30% deleted is rewritten.
-- One permit for each `Search`: one page of ids or one index commit at a time, for all users.
 
-| Limit | Built | Planned, slice 2 |
-|---|---|---|
-| Stored texts a space, marks too | 10,000 | 100,000 |
-| Text a space | 64 MiB | 256 MiB |
-| All open indexes, counted (`MAX_OPEN_BYTES`) | 256 MiB, then the least recently used go | a safety net only |
-| Index commits at once | 1 | 8 |
-| Idle index | stays until the limit | dropped after 5 minutes, when the app calls `unload_idle` |
+| Limit | Value |
+|---|---|
+| Stored texts a space, marks too, but not those of a deleted group | 100,000 |
+| Text a space | 256 MiB |
+| All open indexes, counted (`MAX_OPEN_BYTES`) | 8 GiB, then the least recently used go. The end of a warm-up counts as a use. A safety net |
+| Pages of ids and index commits at once, all users | 8 |
+| Warm-ups at once | 2 |
 
-- Past a size cap the search is **refused**, not answered in part. A partial answer that says so comes later.
+- Past a size cap the search is **refused**, not answered in part, while pushes go on. After enough deletes it
+  answers again by itself; a deleted group counts for nothing from its hiding on. (Known gap, for
+  slice 3: not when the way down is a group whose facts became unreadable. Then only a new load helps.) A partial
+  answer that says so comes later.
+- **A user near the cap needs a warm-up or a longer deadline.** With 100,000 short texts, nothing loaded
+  and a deadline of 0.3 s, the first answer came after 214 tries, 86 s. The whole load takes about 10 s.
+- **Known gap, for slice 3: big loads at once can cost rDB its lease.** With 3 or 4 users of 250 texts of 1 MB
+  loading together, the owner thread ran 1.13 s late, the lease expired by 1 ms, and the partition refused every
+  recall. Seen in 1 of 8 rounds, and in 2 of 8 with an older build. How long it lasts is not measured. 40 users of
+  28 MB, warmed two at a time, and 300 users with
+  ordinary texts loaded eight at a time did not cause it: there the owner thread ran at most 0.12 s late.
 - The count is an estimate. Texts with only different words held 1.6 times their count, and an index in use
   is never dropped.
 - **Giving memory back is the program's job.** glibc keeps freed memory. The library does not touch the
@@ -253,6 +282,9 @@ A mark holds no text. It stays for good, or until a restore (slice 4).
 
 - Today a restart rebuilds each index from the texts, at about 8.9 MiB/s: 0.6 s for 5.7 MiB of text, 3.4 s for
   30 MiB. With 1,000 active users the queue after a restart is about 80 s. All arithmetic, not measured.
+- **Measured in slice 2:** loading 300 users took 62 s on a fresh folder and 221 s on one that had been restarted
+  about 15 times. Each restart adds a generation that every read must try (ADR-rdb-0010), until rDB flattens them.
+  Once it took 87 s on a folder started for the third time; the cause is not known.
 - So the index will be saved as rows in the user's own space, when it is unloaded. Every copy of the partition
   then has it. **It is needed before about 700 active users on one machine** (arithmetic).
 - Two fences belong to it. A save lands only under the owner token the index was built with. And the copy
@@ -299,7 +331,7 @@ The harsh text misses the recall line in every form, the chosen one by 0.7 ms. T
 - Raw conversations and the search text are two stores. The app must repeat a push that failed.
 - **All pushes of one user meet at the marker**, and those of one group at its facts. Many writers of one user
   slow each other down.
-- Until slice 2, a search after a write lists the whole space, and one user's rebuild makes others wait.
+- **Recall slows down with rDB's generation chain.** The numbers of slice 2 below hold for a short chain only.
 - **No real data before slice 4:** until then one document cannot be removed for good, only a whole group.
 - Search needs the owner's process. Forwarding, the gateway and C# need their own design.
 
@@ -334,7 +366,7 @@ partition, control store in memory. Line: 3 ms p99.
 - Met when quiet and with a calm user. **Missed in five of six cases with pushes that never pause.** Before
   `versions_of` it was 4.2 to 4.8 ms when quiet.
 - 9, 16 and 32 users at once on one partition: 0 of 15,390 calls refused. With 16, recall p99 is 284 ms, because
-  index commits take turns. With a deadline of 20 ms no recall of 16 users came through. That is slice 2.
+  index commits took turns. With a deadline of 20 ms no recall of 16 users came through. Slice 2 changed that.
 
 **The faster list,** measured before groups existed: three runs, 10,000 documents of 2 KB in one space.
 
@@ -346,8 +378,34 @@ partition, control store in memory. Line: 3 ms p99.
 | Another workspace's write meanwhile, p99 | 8.8 ms | 27 ms | 7.3 to 8.2 ms |
 | Extra process memory | 64 MiB | 45 to 47, first index 77 | 61 to 95 MiB, **missed in two of three** |
 
-**Not measured yet:** what many users cost the rDB owner thread, recall under load with rDB, and real
-conversations. Slice 2 brings a load command for the first two.
+**Slice 2 under load.** One partition, made-up text, a folder that was fresh (300 users) or started for the
+third time (the higher rate), `Fresh::Held`; the owner thread is the one rDB
+thread that does all its work. The second column is the push and recall rate of about 1,000 users.
+
+| | 300 users | Rate of 1,000 users | Line |
+|---|---|---|---|
+| Recall, p99 | 4.3 ms | 5.5 ms | 50 ms |
+| Search work on the owner thread, pushes too | 5.4% | 21.3% | 6% / 25% |
+| Another user's write, p99, worse by | 1.3 ms | 4.5 ms | 5 ms |
+| Hit check, p99 | 2.9 ms | 4.1 ms | 3 ms, at 300 users |
+
+- **On a folder restarted about 15 times most lines were missed.** At 300 users recall p99 was 1,187 ms, because
+  users whose index had been dropped had to load it again. That build dropped an idle index after 5 minutes, not
+  20. At the higher rate recall p99 was 9.9 ms, within its line; the other lines were missed.
+- The hit check is at its line, not clearly under it: an earlier build had 3.2 ms.
+- One more run at the higher rate does not count for other users' writes: RocksDB compacted during its quiet part.
+- One user who comes back, by hand: 94 ms with 0.8 MB of text, 1.9 s with 28 MB; under 1 ms when warmed 2 s before.
+- By hand: 0 deleted texts in about 83,000 recalls made right after a change, beside pushes that never paused.
+  With 32 such users and a deadline of 20 ms about 10% were refused (`OVERLOADED`); with 16 and 50 ms, 3 of 61,440.
+- By hand: 104 indexes dropped at the very moment of another call; the answers were the same. Seven kills of the
+  process on a real rEtcd, in loads and unloads: nothing lost.
+
+- By hand, 40 warm-ups waiting and then a close: it was open again after 7.0 s, against 6.0 s with none waiting.
+- By hand, a user with 400 MiB: refused 20 of 20 times after small pushes, with memory level at 575 MiB. After
+  enough deletes answered again without a restart.
+
+**Not measured:** real conversations, a power cut, owner moves between machines, and a close while a push or a
+recall is under way.
 
 ## Decisions
 
@@ -362,7 +420,7 @@ Still open:
 
 1. **Is "remove is not erase" acceptable?** Recommended for now, said plainly to users. A legal erase promise
    needs ADR-rdb-0010 O4 first.
-2. When a user passes the size cap: a refusal, or a partial answer that says so. To decide after slice 2.
+2. When a user passes the size cap: a refusal, or a partial answer that says so. To decide before real data.
 
 ## References
 
