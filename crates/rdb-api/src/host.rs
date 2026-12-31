@@ -363,6 +363,12 @@ const IDLE_WAIT: Duration = Duration::from_millis(1_000);
 /// D10: the most letters `Host::run` takes from its mailbox before it runs the due duties.
 const MAIL_BEFORE_DUTIES: usize = 256;
 
+/// The age from which a turn of `Host::run` reads its mailbox only twice more before the due
+/// duties. The count alone is no limit on time: 256 reads of 1 MB took 3.7 s, the timer that renews
+/// the grant fired that late more than once, and the grant (`Budgets::grant_millis`) ran out. Half
+/// the dispatch margin (`Budgets::dispatch_margin_millis`).
+const MAIL_TURN: Duration = Duration::from_millis(50);
+
 /// A-R192a: a step of a node's thread longer than this is logged at info (`host_slow_step`).
 const SLOW_STEP_MILLIS: u64 = 250;
 
@@ -4086,12 +4092,17 @@ impl Host {
             // behind the health eval `run_due` queues, and L1 would judge exposure on progress
             // the mailbox already had. A drain can stall in turn (a slow barrier fsync, D10's
             // row), so the mailbox is read again after every drain, until a read finds nothing.
-            // At most `MAIL_BEFORE_DUTIES` letters, so a busy mailbox cannot starve the duties.
+            // At most `MAIL_BEFORE_DUTIES` letters, so a busy mailbox cannot starve the duties. Nor
+            // can one that fills again while slow letters are carried out, once the turn is
+            // `MAIL_TURN` old. Two more reads then, not one: what the first takes can stall the drain,
+            // as a long inventory read does, and the second takes the answers that came meanwhile.
             let mut taken = 0;
+            let (turn, mut late_reads) = (Instant::now(), 0);
             loop {
                 if self.fault.is_none() {
                     self.drain();
                 }
+                late_reads += u32::from(turn.elapsed() >= MAIL_TURN);
                 let before = taken;
                 while taken < MAIL_BEFORE_DUTIES {
                     match rx.try_recv() {
@@ -4103,7 +4114,7 @@ impl Host {
                         Err(TryRecvError::Empty) => break,
                     }
                 }
-                if taken == before || taken == MAIL_BEFORE_DUTIES {
+                if taken == before || taken == MAIL_BEFORE_DUTIES || late_reads == 2 {
                     break;
                 }
             }

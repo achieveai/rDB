@@ -411,6 +411,76 @@ fn a_full_mailbox_runs_the_due_duties_after_the_cap_before_reading_on() {
     );
 }
 
+/// A mailbox that fills again while slow letters are carried out holds the due duties back for a
+/// time, not for `MAIL_BEFORE_DUTIES` letters. Reads of 1 MB for two callers did that, at 14 ms
+/// each, until the grant ran out. Here each ask brings a timer whose offers sleep, 0.1 s in all, and
+/// the caller asks again 20 ms after its ask was taken, so the next one waits before this one is
+/// done. `Stop` comes after 8 asks, under the cap, with the flush duty due from the start. One ask
+/// takes longer than `MAIL_TURN`, so the turn is that old after the first, and reads twice more. Cut:
+/// `MAIL_TURN` not looked at, and the node stops with no flush line, red; only one more read, and
+/// the duty runs after 2 asks, red. Unit, about 1.5 s.
+#[config_log::retcd_test]
+fn slow_mail_that_never_stops_lets_the_due_duties_run_in_time() {
+    const METHOD: &str = "slow_mail_that_never_stops_lets_the_due_duties_run_in_time";
+    const ASKS: usize = 8;
+    let rt = current_thread();
+    let dir = config_testkit::fs::temp_dir();
+    let mut host = host_over(&dir.path().join("node"), &rt);
+    host.engine
+        .commit(rdb_core::contracts::storage::Batch {
+            id: rdb_core::contracts::ids::BatchId(1),
+            partition: PartitionId(2),
+            generation: Generation(1),
+            seq: Seq(1),
+            writes: Vec::new(),
+        })
+        .expect("commit");
+    host.step_pause = Duration::from_millis(20);
+    host.next_flush = host.clock.now();
+    let at = host.clock.now();
+    let (tx, rx) = mpsc::channel();
+    let (asking, asked) = mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        for _ in 0..ASKS {
+            tx.send(Msg::Inject {
+                partition: PartitionId(2),
+                correlation: CorrelationId::default(),
+                kind: EventKind::Timer(TimerFired {
+                    id: HEALTH_EVAL_TIMER,
+                    version: TimerVersion(0),
+                    scheduled_at: at,
+                }),
+            })
+            .expect("send");
+            let (reply, taken) = mpsc::channel();
+            tx.send(Msg::Inspect {
+                partition: PartitionId(2),
+                reply,
+            })
+            .expect("send");
+            let _ = asking.send(());
+            taken.recv().expect("taken");
+            // The read that took this ask is over before the next one comes.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        tx.send(Msg::Stop).expect("send");
+    });
+    asked.recv().expect("the first ask waits");
+    host.run(&rx);
+    caller.join().expect("caller");
+
+    let lines = config_testkit::logs::lines_for_current_test(module_path!(), METHOD);
+    let flush = lines
+        .iter()
+        .position(|line| line["@m"] == "host_duty" && line["kind"] == "flush")
+        .expect("the flush duty ran before Stop");
+    let asked = lines[..flush]
+        .iter()
+        .filter(|line| line["@m"] == "inject")
+        .count();
+    assert_eq!(asked, 3, "the asks done before the due duty");
+}
+
 /// PR #60 review F4: a queued event that faults the node ends its turn. The mailbox holds
 /// `MAIL_BEFORE_DUTIES` letters, then `Stop`, with the flush duty due: first an injected
 /// timer whose offer faults (`fail_step_view`), then stale-boot letters that change nothing.
