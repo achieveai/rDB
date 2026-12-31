@@ -624,9 +624,8 @@ fn s5_30_a_same_node_recovery_after_a_fence_seals_the_copies_and_writes_resume()
     let reboot = BootId(trio.nodes[2].0.boot.0 + 1);
     let mailbox = trio.nodes[2].1.clone();
     trio.links.register(NodeId(3), mailbox, reboot);
-    for node in 0..2 {
-        trio.nodes[node]
-            .1
+    for node in &trio.nodes[..2] {
+        node.1
             .send(Msg::PeerBooted {
                 node: NodeId(3),
                 boot: reboot,
@@ -690,9 +689,8 @@ fn s5_30b_copies_sealed_before_the_owner_re_acquires_do_not_stop_the_next_commit
     let reboot = BootId(trio.nodes[2].0.boot.0 + 1);
     let mailbox = trio.nodes[2].1.clone();
     trio.links.register(NodeId(3), mailbox, reboot);
-    for node in 0..2 {
-        trio.nodes[node]
-            .1
+    for node in &trio.nodes[..2] {
+        node.1
             .send(Msg::PeerBooted {
                 node: NodeId(3),
                 boot: reboot,

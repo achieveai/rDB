@@ -1829,9 +1829,8 @@ pub(super) fn restart_three(
     host.boot = boot;
     tune(&mut host);
     trio.nodes.push((host, tx, rx));
-    for node in 0..2 {
-        trio.nodes[node]
-            .1
+    for node in &trio.nodes[..2] {
+        node.1
             .send(Msg::PeerBooted {
                 node: NodeId(3),
                 boot,
