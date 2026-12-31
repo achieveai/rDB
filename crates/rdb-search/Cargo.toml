@@ -8,7 +8,8 @@ description = "Word search over text an app stores in rDB (ADR-rdb-0030): a thro
 # The arrow points one way: no crate depends on `rdb-search` (ADR-rdb-0030).
 [dependencies]
 rdb-api = { workspace = true }
-tantivy = { workspace = true }
+# `stemmer`: a recall finds `repairing` for `repaired`. It adds one crate, `frostem`.
+tantivy = { workspace = true, features = ["stemmer"] }
 tokio = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }

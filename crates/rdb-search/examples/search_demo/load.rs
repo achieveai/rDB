@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use rdb_api::{Scope, ScopedDb};
-use rdb_search::{push, Ask, Document, Fresh, Group, Search};
+use rdb_search::{push, Ask, Document, Filter, Fresh, Group, Search};
 use tokio::task::JoinSet;
 use tracing::field::Field;
 use tracing::instrument::WithSubscriber as _;
@@ -489,6 +489,9 @@ impl Load {
         let said = user.message(&self.words, &mut rng);
         let ask = Ask {
             said: &said,
+            pasted: "",
+            filter: &Filter::default(),
+            now: crate::clock(),
             limit: RECALLED,
             fresh: Fresh::Held,
         };

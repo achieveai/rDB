@@ -44,14 +44,18 @@ fn text(rest: &str, version: u64, text: &str) -> Changed {
     Changed {
         id: id(rest),
         version,
-        found: Found::Text(text.to_owned()),
+        found: Found::Text(crate::index::Text {
+            text: text.to_owned(),
+            when: None,
+            tags: Vec::new(),
+        }),
     }
 }
 
 /// An index that holds document `a`.
 fn one_document() -> WorkspaceIndex {
     let mut index = WorkspaceIndex::new(TOKEN).expect("an empty index");
-    index.set_facts(G, 1, GroupState::Live);
+    index.set_facts(G, 1, GroupState::Live(Arc::default()));
     index.apply(&[], vec![text("a", 1, "alpha")]).expect("a");
     index
 }
@@ -382,6 +386,9 @@ impl Tenant {
     ) -> Result<Recalled, SearchError> {
         let ask = Ask {
             said,
+            pasted: "",
+            filter: &Filter::default(),
+            now: 0,
             limit: 10,
             fresh,
         };
@@ -486,6 +493,9 @@ fn sixteen_users_at_once_on_one_partition_are_all_answered() {
                     assert!(pushed.is_ok(), "push: {pushed:?}");
                     let ask = Ask {
                         said: &said,
+                        pasted: "",
+                        filter: &Filter::default(),
+                        now: 0,
                         limit: 10,
                         fresh: Fresh::Now,
                     };
@@ -994,6 +1004,9 @@ fn a_recall_answers_nothing_that_went_before_its_last_look() {
         events.take("");
         let ask = Ask {
             said: "alpha",
+            pasted: "",
+            filter: &Filter::default(),
+            now: 0,
             limit: 1,
             fresh: Fresh::Held,
         };
@@ -1548,6 +1561,17 @@ fn a_user_who_deletes_enough_is_answered_again_whatever_the_order() {
             assert_eq!(found, Ok(if way == "deleted" { 2 } else { 3 }), "{way}");
         }
 
+        // The facts of the group of the one text held can no longer be read, so it has no text.
+        let t = world.tenant("no facts");
+        t.put("0", "twenty-one bytes long").await;
+        let refused = t.query("twenty", LONG).await;
+        assert!(refused.is_err(), "{refused:?}");
+        t.raw(facts_key(&G), b"\xFF\x02").await;
+        let beta = [document("1", "beta")];
+        t.push([b'b'; 16], &beta).await.expect("a push");
+        let found = t.query("beta", LONG).await.map(|answer| answer.matched);
+        assert_eq!(found, Ok(1));
+
         // A batch has as many texts as a page, however small they are.
         let t = world.tenant("tiny");
         t.put("0", "x").await;
@@ -1676,7 +1700,9 @@ fn closing_starts_no_queued_load_and_lets_the_database_shut_down() {
         for user in &users {
             search.warm(user, 1);
         }
-        while Arc::strong_count(&search) <= WARMERS {
+        // A load that has begun has its index locked.
+        let begun = |index: &&OpenIndex| index.slot.try_lock().is_err();
+        while lock(&search.open).indexes.values().filter(begun).count() < WARMERS {
             tokio::task::yield_now().await;
         }
         search.close();
@@ -1780,6 +1806,54 @@ fn a_recall_that_does_not_wait_says_it_is_behind_and_shows_nothing_deleted() {
         };
         let groups = tokio::time::timeout(LONG, caught_up).await;
         assert_eq!(groups.expect("it catches up by itself"), "ac");
+    });
+}
+
+/// A recall whose deadline passes while it loads an index leaves the rest to one load that nobody
+/// waits for, however often the user asks meanwhile. The later answer comes from that load.
+/// Integration (~2 s): one database of three nodes.
+#[retcd_test]
+fn a_first_load_goes_on_after_the_deadline_of_its_recall() {
+    let world = World::open(1, LIMITS);
+    let search = &world.search;
+    world.on(async {
+        for (app, fresh) in [("now", Fresh::Now), ("held", Fresh::Held)] {
+            let t = world.tenant(app);
+            for batch in 0..3 {
+                let documents = (0..50).map(|n| document(&format!("{batch}-{n}"), "alpha"));
+                let documents: Vec<_> = documents.collect();
+                t.push(G, &documents).await.expect("50 texts");
+            }
+            let t = &t;
+            let recall = |documents| async move {
+                let behind = t.recall_with("alpha", fresh, Duration::ZERO).await;
+                assert_eq!(behind.err(), Some(SearchError::Behind { documents }));
+            };
+            let turns = u32::try_from(WARMERS).expect("a few");
+            let waits = search.warming.acquire_many(turns).await.expect("open");
+            recall(100).await;
+            // The load takes its turn, and then waits for the work.
+            let all = u32::try_from(WORKERS).expect("a few");
+            let work = search.work.acquire_many(all).await.expect("open");
+            drop(waits);
+            let begun = async {
+                let slot = Arc::clone(&lock(&search.open).indexes[&t.db.scope().prefix(1)].slot);
+                while slot.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                for _ in 0..3 {
+                    recall(0).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(LONG, begun).await.expect("a load");
+            assert_eq!(search.warming.available_permits(), WARMERS - 1, "one load");
+            drop(work);
+            drop(search.warming.acquire_many(turns).await);
+            let recalled = world.tenant(app).recall_with("alpha", fresh, LONG).await;
+            let recalled = recalled.expect("an answer");
+            assert_eq!((recalled.documents, recalled.fetched), (150, 0), "{app}");
+        }
     });
 }
 
@@ -2152,5 +2226,95 @@ fn a_partition_that_moves_to_another_process_during_a_call_is_not_owner() {
         }
         let read = t.db.get(1, text_key(&id("a"))).await;
         assert!(read.expect("over the link").value.is_some());
+    });
+}
+
+/// What was pushed is what a filter sees: the tags of the group and of the text, and the date, also
+/// after a second push of the same text with others. What a recall cannot take is refused.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_recall_filters_by_what_was_pushed_last_and_refuses_what_it_cannot_take() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let tag = Bytes::from_static;
+    let with = |tags: &[&'static [u8]]| Filter {
+        tags: tags.iter().map(|one| vec![tag(one)]).collect(),
+        ..Filter::default()
+    };
+    let recall = async |said: &str, pasted: &str, filter: &Filter| {
+        let ask = Ask {
+            said,
+            pasted,
+            filter,
+            now: 0,
+            limit: 10,
+            fresh: Fresh::Now,
+        };
+        let recalled = t.search.recall(&t.db, 1, &ask, LONG).await;
+        recalled.map(|recalled| recalled.hits.len())
+    };
+    world.on(async {
+        let mut invoice = document("a", "invoice");
+        invoice.when = Some(10);
+        invoice.tags = vec![tag(b"draft")];
+        let pushed = push(&t.db, 1, G, &[tag(b"ws:a")], &[invoice.clone()], LONG).await;
+        pushed.expect("a push");
+        let early = Filter {
+            before: Some(11),
+            ..Filter::default()
+        };
+        assert_eq!(
+            recall("invoice", "", &with(&[b"ws:a", b"draft"])).await,
+            Ok(1)
+        );
+        assert_eq!(recall("", "invoice", &early).await, Ok(1), "pasted");
+
+        invoice.when = Some(20);
+        invoice.tags = vec![tag(b"sent")];
+        t.push(G, &[invoice]).await.expect("a second push");
+        assert_eq!(
+            recall("invoice", "", &with(&[b"ws:a", b"sent"])).await,
+            Ok(1)
+        );
+        assert_eq!(recall("invoice", "", &with(&[b"draft"])).await, Ok(0));
+        assert_eq!(recall("invoice", "", &early).await, Ok(0));
+
+        // The date counts as of `now`. Were it not passed on, both would be new, and `a` come first.
+        const DAY: i64 = 86_400_000;
+        for (group, day) in [([b'a'; 16], 1), ([b'b'; 16], 60)] {
+            let mut place = document("p", "my parking place");
+            place.when = Some(day * DAY);
+            t.push(group, &[place]).await.expect("a push");
+        }
+        let ask = Ask {
+            said: "parking",
+            pasted: "",
+            filter: &Filter::default(),
+            now: 90 * DAY,
+            limit: 10,
+            fresh: Fresh::Now,
+        };
+        let recalled = t.search.recall(&t.db, 1, &ask, LONG).await;
+        let groups = recalled.expect("an answer").hits;
+        let groups: Vec<_> = groups.iter().map(|hit| hit.id[0]).collect();
+        assert_eq!(groups, b"ba");
+
+        let refused = |answer| matches!(answer, Err(SearchError::Query(_)));
+        let nothing = Filter {
+            tags: vec![Vec::new()],
+            ..Filter::default()
+        };
+        let backwards = Filter {
+            from: Some(11),
+            ..early
+        };
+        assert!(refused(recall("invoice", "", &nothing).await));
+        assert!(refused(recall("invoice", "", &backwards).await));
+        let most = "x".repeat(MAX_MESSAGE_BYTES);
+        let over = format!("{most}x");
+        let all = Filter::default();
+        assert_eq!(recall(&most, &most, &all).await, Ok(0));
+        assert!(refused(recall(&over, "", &all).await));
+        assert!(refused(recall("", &over, &all).await));
     });
 }

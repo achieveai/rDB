@@ -8,8 +8,9 @@
 //!
 //! It opens three data nodes in this process on RocksDB under `--dir`, prints `ready`, and reads
 //! one command a line from stdin. Every command ends with a line that starts `ok` or `err` and
-//! ends with `ms=`, how long it took.
+//! ends with `ms=`, how long it took. **To try it, start it without arguments and type `help`.**
 //!
+//! - `--dir D`: where the data goes. When not given, a new folder that is deleted at the end.
 //! - `--control E`: an external rEtcd. The same `--dir` and E open again in a later run. Without
 //!   it the control store is in memory, so only `reopen` works, not a second run on the folder.
 //! - `--partitions N`: 4 when not given. `promote` needs 1.
@@ -19,10 +20,17 @@
 //! |---|---|
 //! | `push G R [@DATE] [TAG ..] TEXT` | `rdb_search::push` of document `R` of group `G`. ` ++ R ..` adds another to the same call |
 //! | `newtags [TAG ..]` | the tags a later push gives a group that does not exist yet |
+//! | `forget G` | `delete G`, and an error when there is no `G` |
 //! | `delete G` | `rdb_search::delete_group`: hides the group, then deletes its texts |
 //! | `delete G stop` | the same, stopped after it is hidden and before a text is deleted. The log has no lines of it |
 //! | `write-ms N` | how long each later push and delete may take. 10,000 at the start |
-//! | `recall MESSAGE` | what the message reminds of; `check_ms` is the last look at the store. `behind=true`: something was pushed or deleted since the index last caught up. `recovery=true`: from a read-only recovery copy |
+//! | `help` | how to try it, in plain words |
+//! | `docs` | push 21 small made-up texts, `D1` to `D21` |
+//! | `remember [@DATE] [TAG ..] TEXT` | push it as a group of its own, with the date of now when none is given |
+//! | `texts on`, `texts off` | whether `recall` also prints the start of each text it found. On when someone types |
+//! | `filter [from=DATE] [before=DATE] [TAG\|TAG ..] [not=TAG] [notgroup=G]` | what later recalls look through; TAGs with `\|` between: one of them. `filter` alone: everything again |
+//! | `now DATE` | the time later recalls and `remember` take for now. `now` alone: the clock |
+//! | `recall MESSAGE [++ PASTED]` | what the message, and the text pasted into it, reminds of; `check_ms` is the last look at the store. `behind=true`: something was pushed or deleted since the index last caught up. `recovery=true`: from a read-only recovery copy |
 //! | `fresh now`, `fresh held` | whether a later recall waits for the newest texts, `now` at the start, or answers from what is loaded |
 //! | `warm` | load the index of the workspace, without a wait |
 //! | `open` | how many indexes are loaded, and the memory of this process in MiB |
@@ -33,6 +41,7 @@
 //! | `wipe [PREFIX]` | `ScopedDb::delete_prefix` |
 //! | `ws N`, `tenant APP [SUB]` | go to another workspace or tenant; the same `Search` serves all |
 //! | `par A; B \|\| C; D` | the branches at the same time, each one's commands in order |
+//! | `bg A; B \|\| C; D` | as `par`, but it answers at once, and the lines of the branches come between those of later commands. `reopen` lets the running command of each branch end, and starts none after it |
 //! | `load USERS SECONDS [RATE [RECALLS]]` | made-up users at once, and one table: another user's writes, the owner thread, recalls. RATE: messages a minute of each user, 1 when not given. RECALLS: for each message, 1 to 5, or 3 to 5 when not given. The first run in a folder stores 6 MiB a user. Recalls of a loaded index and of a dropped one are counted apart. It ends with 20 minutes of quiet, until every index is idle, and then users who come back, every second one warmed |
 //! | `reopen` | shut the database down and open the folder again |
 //! | `promote N` | make node N the owner of partition 1, and wait until it serves |
@@ -52,11 +61,12 @@
 mod load;
 
 use std::future::Future;
-use std::io::{BufRead as _, Write as _};
-use std::path::PathBuf;
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use config_core::ConfigStore;
@@ -67,10 +77,11 @@ use rdb_api::{
     StorageOptions, Timeouts, MAX_PAGE,
 };
 use rdb_search::{
-    delete_group, push, Ask, Deleted, Document, Fresh, Group, PushError, Record, Search,
-    SearchError, FACTS_PREFIX, MAX_HITS, TEXT_PREFIX,
+    delete_group, push, Ask, Deleted, Document, Filter, Fresh, Group, Hit, PushError, Record,
+    Search, SearchError, FACTS_PREFIX, MAX_HITS, TEXT_PREFIX,
 };
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tracing::field::Field;
 use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
@@ -80,12 +91,132 @@ const WRITE: Duration = Duration::from_secs(10);
 /// How long an open may take to be ready: after a kill, the old grants run out first.
 const READY: Duration = Duration::from_secs(90);
 /// The most groups, and the most texts, `list` prints.
-const LISTED: usize = 20;
+const LISTED: usize = 100;
 /// The most groups `recall` answers.
 const RECALLED: usize = 10;
 
+/// What `help` prints.
+const HELP: &str = "\
+This is a memory for one person. You give it texts. Then you say something, as you would to an
+assistant, and it shows which of the texts your words remind it of. It only compares words: it does
+not know that a car is an automobile.
+
+  1. Type:  docs
+     It learns 21 small made-up texts, such as a receipt, a recipe and a lost cat.
+  2. Type:  recall The router lost its password again after the power cut
+     The best text comes first. The last line is for testers; you can ignore it.
+  3. Type:  recall Thanks, that works!
+     Small talk should remind it of nothing.
+  4. Add your own:  remember Anna's birthday is on the 3rd of May, she likes tulips
+     It answers with a name, such as m22.
+  5. Ask in your own words:  recall When is Anna's birthday?
+  6. Remove one:  forget m22
+
+What to look for: is the right text first? Does it stay quiet when nothing fits?
+
+More, when you want it
+  remember @2026-03-05 home:garden The fence needs paint
+                     with a date and a tag. A tag is one word with a colon inside.
+  recall My question ++ text I pasted
+                     a pasted text, such as an error message, is judged by itself.
+  filter home:garden only texts with this tag.      filter not=home:garden   none of them.
+  filter from=2026-03-01 before=2026-04-01          only texts of March.
+  filter             everything again. A filter stays on until then.
+  list               what is stored.
+  now 2027-06-01     act as if it were that day: newer texts count a little more than old ones.
+  tenant ben         be another person, with an empty memory. tenant demo is where you began.
+
+Leave with Ctrl-D. Unless you started it with --dir, everything is deleted then.
+Use made-up texts only.";
+
+/// What `docs` pushes: the group, how many days ago it happened, and `[TAG ..] TEXT`.
+const DOCS: [(&str, Option<i64>, &str); 21] = [
+    (
+        "D1",
+        Some(300),
+        "Red tandem bicycle with two leather saddles, needs new tyres.",
+    ),
+    (
+        "D2",
+        Some(40),
+        "ws:home Receipt from John Smith for repairing the kitchen sink.",
+    ),
+    (
+        "D3",
+        Some(2_700),
+        "Wedding photographs from the beach, June 2019.",
+    ),
+    (
+        "D4",
+        Some(90),
+        "ws:home Recipe: grandmother's apple crumble with cinnamon.",
+    ),
+    (
+        "D5",
+        Some(20),
+        "Café opening hours: Monday to Friday, closed on holidays.",
+    ),
+    (
+        "D6",
+        Some(60),
+        "ws:work Invoice 4471 for office chairs and a standing desk.",
+    ),
+    (
+        "D7",
+        Some(200),
+        "ws:work Meeting notes: the budget for the new warehouse was rejected.",
+    ),
+    (
+        "D8",
+        Some(10),
+        "Lost cat, black with white paws, last seen near the station.",
+    ),
+    (
+        "D9",
+        Some(120),
+        "ws:home How to reset the router password after a power cut.",
+    ),
+    (
+        "D10",
+        Some(270),
+        "Blue bicycle, stolen from the station in March.",
+    ),
+    ("D11", Some(150), "Running shoes, size 42, worn twice."),
+    ("D12", Some(30), "Automobile insurance renewal letter."),
+    ("D13", Some(400), "ws:home Plumber: Joe Miller, 555 0199."),
+    ("D14", None, "What was the name of the song from the film?"),
+    (
+        "D15",
+        Some(15),
+        "The letter from the bank, and what it was about.",
+    ),
+    ("D16", None, "Bus timetable for the city."),
+    ("D17", Some(80), "ws:work Business plan, draft two."),
+    (
+        "D18",
+        Some(500),
+        "ws:home Apartment lease: information for tenants.",
+    ),
+    (
+        "D19",
+        Some(35),
+        "ws:home Note: recipt for the garden fence is in the blue folder.",
+    ),
+    (
+        "D20",
+        None,
+        "kind:memory User prefers short answers and metric units",
+    ),
+    (
+        "D21",
+        Some(3),
+        "ws:work The warehouse budget was approved after the second meeting",
+    ),
+];
+
 struct Args {
-    dir: PathBuf,
+    /// `None`: a new folder.
+    dir: Option<PathBuf>,
     control: Option<Vec<String>>,
     partitions: u32,
     deadline: Duration,
@@ -105,7 +236,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        dir: dir.ok_or("--dir is needed")?,
+        dir,
         control,
         partitions,
         deadline: Duration::from_millis(deadline_ms),
@@ -171,20 +302,80 @@ fn instant(text: &str) -> Result<i64, String> {
     if let Ok(millis) = text.parse() {
         return Ok(millis);
     }
+    let numbers = |text: &str, between| -> Vec<i64> {
+        let parts = text.split(between);
+        parts.map(|part| part.parse().unwrap_or(-1)).collect()
+    };
     let (day, time) = text.split_once('T').unwrap_or((text, "00:00"));
-    let day: Vec<i64> = day.split('-').map(number).collect::<Result<_, _>>()?;
-    let time: Vec<i64> = time.split(':').map(number).collect::<Result<_, _>>()?;
+    let (day, time) = (numbers(day, '-'), numbers(time, ':'));
     match (&day[..], &time[..]) {
-        (&[year, month @ 1..=12, day @ 1..=31], &[hour @ 0..=23, minute @ 0..=59]) => {
+        (&[year @ 0..=9_999, month @ 1..=12, day @ 1..=31], &[hour @ 0..=23, minute @ 0..=59])
+            if days_to(year, month) + day <= days_to(year + month / 12, month % 12 + 1) =>
+        {
             Ok(((days_to(year, month) + day - 1) * 1_440 + hour * 60 + minute) * 60_000)
         }
-        _ => Err(format!("{text:?} is not a date")),
+        _ => Err(format!("{text:?} is not a date like 2026-03-05")),
     }
+}
+
+/// The time now, in milliseconds since 1970.
+fn clock() -> i64 {
+    let since = SystemTime::UNIX_EPOCH.elapsed();
+    let since = since.expect("the clock is past 1970");
+    i64::try_from(since.as_millis()).expect("some time to go")
+}
+
+/// `when` as a DATE, with the time unless it is midnight.
+fn date(when: i64) -> String {
+    let days = when.div_euclid(86_400_000);
+    // The year that has it, counted from one that is surely not later.
+    let mut year = 1970 + days.div_euclid(366);
+    while days_to(year + 1, 1) <= days {
+        year += 1;
+    }
+    let month = (1..=12).rev().find(|month| days_to(year, *month) <= days);
+    let month = month.expect("January at least");
+    let day = days - days_to(year, month) + 1;
+    let minutes = when.rem_euclid(86_400_000) / 60_000;
+    let time = format!("T{:02}:{:02}", minutes / 60, minutes % 60);
+    let time = if minutes == 0 { "" } else { &time };
+    format!("{year}-{month:02}-{day:02}{time}")
+}
+
+/// `[from=DATE] [before=DATE] [TAG|TAG ..] [not=TAG] [notgroup=G]`.
+fn filter(text: &str) -> Result<Filter, String> {
+    let mut filter = Filter::default();
+    for part in text.split_whitespace() {
+        let one = |text| tag(text).ok_or(format!("{text:?} is not a tag, A:B"));
+        if let Some(date) = part.strip_prefix("from=") {
+            filter.from = Some(instant(date)?);
+        } else if let Some(date) = part.strip_prefix("before=") {
+            filter.before = Some(instant(date)?);
+        } else if let Some(tag) = part.strip_prefix("not=") {
+            filter.not_tags.push(one(tag)?);
+        } else if let Some(name) = part.strip_prefix("notgroup=") {
+            filter.not_groups.push(group(name)?);
+        } else {
+            filter
+                .tags
+                .push(part.split('|').map(one).collect::<Result<_, _>>()?);
+        }
+    }
+    let ends = filter.from.zip(filter.before);
+    if ends.is_some_and(|(from, before)| from >= before) {
+        return Err("`from` is not before `before`".to_owned());
+    }
+    Ok(filter)
 }
 
 /// `R [@DATE] [TAG ..] TEXT`.
 fn document(text: &str) -> Result<Document, String> {
-    let (rest, mut text) = word(text);
+    let (rest, text) = word(text);
+    dated(unescape(rest)?, text)
+}
+
+/// `[@DATE] [TAG ..] TEXT`, as document `rest`.
+fn dated(rest: Bytes, mut text: &str) -> Result<Document, String> {
     let mut when = None;
     if let (Some(date), after) = (word(text).0.strip_prefix('@'), word(text).1) {
         when = Some(instant(date)?);
@@ -196,7 +387,7 @@ fn document(text: &str) -> Result<Document, String> {
         text = after;
     }
     Ok(Document {
-        rest: unescape(rest)?,
+        rest,
         when,
         tags,
         text: text.to_owned(),
@@ -311,7 +502,7 @@ fn record(record: Record, texts: bool) -> String {
             let mut line = format!("tags=[{}]", tags.join(" "));
             if texts {
                 let start: String = text.chars().take(40).collect();
-                let when = when.map_or("none".to_owned(), |when| when.to_string());
+                let when = when.map_or("none".to_owned(), date);
                 line += &format!(" when={when} text={start:?}");
             }
             line
@@ -345,10 +536,18 @@ struct Session {
     new_tags: Vec<Bytes>,
     deadline: Duration,
     fresh: Fresh,
+    /// What a recall looks through.
+    filter: Filter,
+    /// The time a recall takes for now. `None`: the clock.
+    now: Option<i64>,
+    /// Whether `recall` prints texts.
+    texts: bool,
     /// How long a push or a delete may take.
     write: Duration,
     /// How long the last command's query took.
     queried: Option<Duration>,
+    /// Set before the database closes: a branch then runs no further command.
+    closing: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -361,8 +560,12 @@ impl Session {
             new_tags: Vec::new(),
             deadline,
             fresh: Fresh::Now,
+            filter: Filter::default(),
+            now: None,
+            texts: std::io::stdin().is_terminal(),
             write: WRITE,
             queried: None,
+            closing: Arc::default(),
         }
     }
 
@@ -391,16 +594,69 @@ impl Session {
             "push" => {
                 let documents = second.split(" ++ ").map(document);
                 let documents = documents.collect::<Result<Vec<_>, _>>()?;
-                let (group, tags) = (group(first)?, &self.new_tags);
-                push(&self.tenant, self.ws, group, tags, &documents, self.write)
-                    .await
-                    .map(|()| String::new())
-                    .map_err(push_error)
+                self.push(group(first)?, &documents).await?;
+                Ok(String::new())
             }
             "newtags" => {
                 let tags = rest.split_whitespace().map(tag).collect::<Option<_>>();
                 self.new_tags = tags.ok_or("a tag is A:B")?;
                 Ok(String::new())
+            }
+            "help" => {
+                out.extend(HELP.lines().map(str::to_owned));
+                Ok(String::new())
+            }
+            "docs" => {
+                for (group_name, days, text) in DOCS {
+                    let when = days.map(|days| self.now() - days * 86_400_000);
+                    let mut document = dated(Bytes::from_static(b"1"), text)?;
+                    document.when = when;
+                    self.push(group(group_name)?, &[document]).await?;
+                }
+                Ok(format!("texts={}", DOCS.len()))
+            }
+            "remember" => {
+                let mut document = dated(Bytes::from_static(b"1"), rest)?;
+                if document.text.trim().is_empty() {
+                    return Err("write the text after `remember`".to_owned());
+                }
+                document.when = document.when.or(Some(self.now()));
+                // One more than there are, deleted ones too: their marks stay.
+                let name = format!(
+                    "m{}",
+                    self.records(FACTS_PREFIX, &mut Vec::new()).await? + 1
+                );
+                self.push(group(&name)?, &[document]).await?;
+                Ok(name)
+            }
+            "texts" => {
+                self.texts = match rest {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("{other:?} is not `on` or `off`")),
+                };
+                Ok(String::new())
+            }
+            "filter" => {
+                let kept = |e| format!("{e}; the filter from before still holds");
+                self.filter = filter(rest).map_err(kept)?;
+                Ok(String::new())
+            }
+            "now" => {
+                self.now = (!rest.is_empty()).then(|| instant(rest)).transpose()?;
+                Ok(date(self.now()))
+            }
+            // As `delete`, for one who types: a name that is not there is an error.
+            "forget" => {
+                let facts = Bytes::from([FACTS_PREFIX, &group(first)?].concat());
+                let got = self.tenant.get(self.ws, facts).await;
+                match got.map_err(|e| api_error(&e))?.value {
+                    Some((_, facts)) if Record::of_facts(&facts) != Record::Deleted => {}
+                    _ => return Err(format!("nothing is stored as {first:?}")),
+                }
+                let deleted = delete_group(&self.tenant, self.ws, group(first)?, self.write);
+                deleted.await.map_err(push_error)?;
+                Ok("forgotten".to_owned())
             }
             "delete" => {
                 let delete = delete_group(&self.tenant, self.ws, group(first)?, self.write);
@@ -417,7 +673,7 @@ impl Session {
                 self.write = Duration::from_millis(number(first)?);
                 Ok(String::new())
             }
-            "recall" => self.recall(rest).await,
+            "recall" => self.recall(rest, out).await,
             "fresh" => {
                 self.fresh = match rest {
                     "now" => Fresh::Now,
@@ -487,18 +743,33 @@ impl Session {
                 let delivered = self.db.db().links().heal(a, b);
                 Ok(format!("delivered={delivered}"))
             }
-            other => Err(format!("unknown command {other:?}")),
+            other => Err(format!("unknown command {other:?}; type help")),
         }
+    }
+
+    fn now(&self) -> i64 {
+        self.now.unwrap_or_else(clock)
+    }
+
+    async fn push(&self, group: Group, documents: &[Document]) -> Result<(), String> {
+        let tags = &self.new_tags;
+        push(&self.tenant, self.ws, group, tags, documents, self.write)
+            .await
+            .map_err(push_error)
     }
 
     fn loaded(&self) -> String {
         format!("open={} memory={}", self.search.open_indexes(), memory())
     }
 
-    async fn recall(&mut self, said: &str) -> Result<String, String> {
+    async fn recall(&mut self, message: &str, out: &mut Vec<String>) -> Result<String, String> {
         let started = Instant::now();
+        let (said, pasted) = message.split_once(" ++ ").unwrap_or((message, ""));
         let ask = Ask {
             said,
+            pasted,
+            filter: &self.filter,
+            now: self.now(),
             limit: RECALLED,
             fresh: self.fresh,
         };
@@ -508,6 +779,9 @@ impl Session {
             .await;
         self.queried = Some(started.elapsed());
         let recalled = recalled.map_err(search_error)?;
+        if self.texts {
+            out.extend(self.shown(&recalled.hits).await?);
+        }
         let hits: Vec<_> = recalled
             .hits
             .iter()
@@ -530,6 +804,34 @@ impl Session {
             },
             ms(recalled.check),
         ))
+    }
+
+    /// `hits` with the start of their texts.
+    async fn shown(&self, hits: &[Hit]) -> Result<Vec<String>, String> {
+        let mut lines = Vec::new();
+        for (n, hit) in (1..).zip(hits) {
+            let id = [TEXT_PREFIX, &hit.id].concat();
+            let got = self.tenant.get(self.ws, Bytes::from(id)).await;
+            let got = got.map_err(|e| api_error(&e))?.value;
+            let Some(Record::Live { when, text, .. }) = got.map(|(_, v)| Record::of_text(&v))
+            else {
+                continue;
+            };
+            let when = when.map_or("no date".to_owned(), date);
+            let start: String = text.chars().take(100).collect();
+            let id = shown_document(&hit.id);
+            lines.push(format!(
+                "  {n}. {id} ({when}, score {:.2}) {start}",
+                hit.score
+            ));
+        }
+        if lines.is_empty() {
+            lines.push("  Nothing comes to mind.".to_owned());
+        }
+        if self.filter != Filter::default() {
+            lines.push("  (A filter is on. Type filter to see everything again.)".to_owned());
+        }
+        Ok(lines)
     }
 
     async fn search(&mut self, words: &str) -> Result<String, String> {
@@ -633,19 +935,26 @@ impl Session {
     }
 
     /// `A; B || C; D`: each branch on its own task, its commands in order.
-    async fn par(&self, branches: &str) {
-        let started = Instant::now();
+    fn start(&self, branches: &str) -> Vec<JoinHandle<()>> {
         let mut running = Vec::new();
         for (n, branch) in branches.split("||").enumerate() {
             let (mut session, branch) = (self.clone(), branch.to_owned());
             running.push(tokio::spawn(async move {
                 for command in branch.split(';') {
+                    if session.closing.load(Ordering::Relaxed) {
+                        break;
+                    }
                     session.run(command.trim(), &format!("[{}] ", n + 1)).await;
                 }
             }));
         }
+        running
+    }
+
+    async fn par(&self, branches: &str) {
+        let started = Instant::now();
         let mut failed = false;
-        for branch in running {
+        for branch in self.start(branches) {
             failed |= branch.await.is_err();
         }
         let end = if failed {
@@ -666,12 +975,12 @@ fn say(line: &str) {
     std::io::stdout().flush().expect("stdout");
 }
 
-async fn open(args: &Args, store: &Arc<dyn ConfigStore>) -> Result<AsyncDb, String> {
+async fn open(args: &Args, dir: &Path, store: &Arc<dyn ConfigStore>) -> Result<AsyncDb, String> {
     let config = DbConfig {
         failover: None,
         partitions: Some(args.partitions),
         ack_floor: true,
-        dir: args.dir.clone(),
+        dir: dir.to_owned(),
         hold: Vec::new(),
         timeouts: Timeouts::default(),
         dedup_cap: None,
@@ -703,11 +1012,13 @@ async fn close(session: Session) -> Result<(), String> {
         mut db,
         search,
         tenant,
+        closing,
         ..
     } = session;
+    closing.store(true, Ordering::Relaxed);
     search.close();
     drop((search, tenant));
-    // A catch-up that a recall or `warm` started may still run.
+    // A catch-up that a recall or `warm` started may still run, or a command of `bg`.
     let started = Instant::now();
     loop {
         db = match db.shutdown().await {
@@ -719,7 +1030,7 @@ async fn close(session: Session) -> Result<(), String> {
     }
 }
 
-async fn serve(args: &Args) -> Result<(), String> {
+async fn serve(args: &Args, dir: &Path) -> Result<(), String> {
     let store: Arc<dyn ConfigStore> = match &args.control {
         Some(endpoints) => Arc::new(
             config_client::GrpcClient::connect(
@@ -731,12 +1042,20 @@ async fn serve(args: &Args) -> Result<(), String> {
         None => Arc::new(config_testkit::MemStore::new()),
     };
     let scope = Scope::new(b"demo", None).map_err(|e| e.to_string())?;
-    let mut session = Session::new(open(args, &store).await?, scope, 1, args.deadline);
+    let mut session = Session::new(open(args, dir, &store).await?, scope, 1, args.deadline);
     say("ready");
+    let typed = std::io::stdin().is_terminal();
+    if typed {
+        say("Type help and press Enter to see how to try it.");
+    }
     let mut line = Vec::new();
     loop {
         line.clear();
-        // Nothing else runs between two commands, so this may block its thread.
+        if typed {
+            print!("> ");
+            std::io::stdout().flush().expect("stdout");
+        }
+        // On the main thread, where nothing else runs, so this may block.
         let read = std::io::stdin().lock().read_until(b'\n', &mut line);
         if read.map_err(|e| format!("stdin: {e}"))? == 0 {
             return close(session).await;
@@ -749,12 +1068,16 @@ async fn serve(args: &Args) -> Result<(), String> {
         match word(command) {
             ("", "") => {}
             ("par", branches) => session.par(branches).await,
+            ("bg", branches) => {
+                session.start(branches);
+                say("ok bg ms=0.0");
+            }
             ("load", rest) => session.load(rest).await,
             ("reopen", _) => {
                 let started = Instant::now();
                 let (scope, ws) = (session.tenant.scope().clone(), session.ws);
                 close(session).await?;
-                session = Session::new(open(args, &store).await?, scope, ws, args.deadline);
+                session = Session::new(open(args, dir, &store).await?, scope, ws, args.deadline);
                 say(&format!("ok reopened {}", ms(started.elapsed())));
             }
             _ => session.run(command, "").await,
@@ -770,8 +1093,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Deleted when it is dropped, at the end.
+    let new = args.dir.is_none().then(config_testkit::fs::temp_dir);
+    let given = args.dir.as_deref();
+    let dir = given.or(new.as_ref().map(|new| new.path()));
+    let dir = dir.expect("one of the two").to_owned();
     let mut log = config_log::LogConfig::for_application("search_demo");
-    log.dir = args.dir.join("logs");
+    log.dir = dir.join("logs");
     log.file_name = "search_demo.jsonl".to_owned();
     if std::env::var_os("RUST_LOG").is_none() {
         log.filter = "info,rdb_search=debug,rdb_api::txn_deletes=debug".to_owned();
@@ -790,7 +1118,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match rt.block_on(serve(&args)) {
+    match rt.block_on(serve(&args, &dir)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             say(&format!("err {why}"));

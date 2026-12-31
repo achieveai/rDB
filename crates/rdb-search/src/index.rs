@@ -8,19 +8,23 @@ use bytes::Bytes;
 use rdb_api::OwnerToken;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::indexer::LogMergePolicy;
-use tantivy::postings::Postings as _;
+use tantivy::postings::{Postings as _, SegmentPostings, TermInfo};
 use tantivy::query::{BooleanQuery, Query, TermQuery};
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value as _, INDEXED, STORED,
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value as _, FAST, INDEXED,
+    STORED,
 };
-use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
+use tantivy::tokenizer::{
+    AsciiFoldingFilter, Language, LowerCaser, RawTokenizer, SimpleTokenizer, Stemmer, TextAnalyzer,
+};
 use tantivy::{
-    doc, DocAddress, DocSet as _, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher,
-    TantivyDocument, Term, TERMINATED,
+    doc, DocAddress, DocId, DocSet as _, Index, IndexReader, IndexWriter, InvertedIndexReader,
+    ReloadPolicy, Searcher, SegmentReader, TantivyDocument, Term, TERMINATED,
 };
 
+use crate::common::{is_common, is_in, ASKING, SUBJECTS};
 use crate::stored::{group_of, Group};
-use crate::{Hit, SearchError};
+use crate::{Filter, Hit, SearchError};
 
 /// The name [`analyzer`] is registered under.
 const ANALYZER: &str = "words";
@@ -39,23 +43,122 @@ const MAX_DELETED: f32 = 0.3;
 /// words in a workspace of 300 needed 256.
 const PER_DOCUMENT: usize = 256;
 
-/// The words of a message a recall looks for: the rarest ones some document holds.
+/// The words of a message a recall looks for: the rarest ones some document holds. Common words, such
+/// as `please` and `the`, are none.
 const RECALL_WORDS: usize = 12;
 /// The part of those words' weight a recalled document holds at least.
 const RECALL_FLOOR: f32 = 0.3;
 /// A message of at most this many different words, known or not, may recall a document by one of
-/// them. A longer one needs two.
+/// them. A longer one needs two. Common words do not count.
 const SHORT_MESSAGE: usize = 3;
+/// How long until a document has lost half of what it gets for being new, in milliseconds: 30 days.
+const HALF_LIFE: f64 = 30.0 * 24.0 * 60.0 * 60.0 * 1_000.0;
 /// BM25's usual constants: how soon more of one word stops counting, and how much a long text
 /// counts against it.
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
+/// What a word counts that a text holds with another ending than the message. The word as typed is
+/// the better evidence.
+const OTHER_ENDING: f32 = 0.5;
 
-/// Split at anything that is not a letter or a digit; lower case. The same for text and query.
+/// Split at anything that is not a letter or a digit; without accents, lower case. In this order, or
+/// `İ` keeps a loose dot. The same for text and query.
 fn analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(AsciiFoldingFilter)
         .filter(LowerCaser)
         .build()
+}
+
+/// Cuts the ending off an English word, in lower case.
+struct Endings(TextAnalyzer);
+
+impl Endings {
+    fn new() -> Self {
+        let stemmer = Stemmer::new(Language::English);
+        Self(
+            TextAnalyzer::builder(RawTokenizer::default())
+                .filter(stemmer)
+                .build(),
+        )
+    }
+
+    fn cut(&mut self, word: &str) -> String {
+        let mut words = self.0.token_stream(word);
+        words
+            .next()
+            .map_or_else(String::new, |word| word.text.clone())
+    }
+}
+
+/// A word of a message.
+struct Word {
+    /// As the index holds it, in lower case and without accents.
+    text: String,
+    /// It is written as a name inside a sentence: a capital, then a small letter. So `Will` and `Go`
+    /// can be one, and `I`, `OK` and the first word of a sentence are none.
+    name: bool,
+}
+
+impl Word {
+    /// Whether it tells what a message is about.
+    fn tells(&self) -> bool {
+        self.name || !is_common(&self.text)
+    }
+}
+
+/// After one of these a word is the first of a sentence, or of a text that is quoted.
+const FIRST_AFTER: [char; 11] = ['.', '!', '?', ':', '\n', '…', '"', '“', '„', '(', '['];
+
+/// The words of `message`, in order.
+fn words_of(message: &str) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut end = 0;
+    analyzer().token_stream(message).process(&mut |token| {
+        let between = &message[end..token.offset_from];
+        let first = words.is_empty() || between.contains(FIRST_AFTER);
+        let mut letters = message[token.offset_from..token.offset_to].chars();
+        let capital = letters.next().is_some_and(char::is_uppercase);
+        let name = !first && capital && letters.next().is_some_and(char::is_lowercase);
+        end = token.offset_to;
+        words.push(Word {
+            text: token.text.clone(),
+            name,
+        });
+    });
+    words
+}
+
+/// The words of a message that have one stem.
+struct Telling {
+    stem: String,
+    words: BTreeSet<String>,
+}
+
+impl Telling {
+    /// `words`, each only once, whatever its ending.
+    fn of<'a>(words: impl Iterator<Item = &'a Word>, endings: &mut Endings) -> Vec<Self> {
+        let mut telling = BTreeMap::<_, BTreeSet<_>>::new();
+        for word in words {
+            let forms = telling.entry(endings.cut(&word.text)).or_default();
+            forms.insert(word.text.clone());
+        }
+        let telling = telling.into_iter();
+        telling.map(|(stem, words)| Self { stem, words }).collect()
+    }
+
+    /// What every other form of the word begins with: the stem. Its last letter can differ when it
+    /// is one of `eily`, as in `hope` and `hoping`, `tri` and `try`, `capabl` and `capability`,
+    /// `sky` and `skies`; of 57,769 words of English manuals no other one did. None: only the words
+    /// themselves count. So it is for a word with a digit, and for a stem of one letter: hardly a
+    /// word has such a stem, and a user's ids would be read by the thousand.
+    fn beginning(&self) -> Option<&str> {
+        let plain = !self.stem.contains(|c: char| c.is_ascii_digit());
+        let cut = self.stem.strip_suffix(['e', 'i', 'l', 'y']);
+        let cut = cut.filter(|cut| cut.chars().count() >= 2);
+        let beginning = cut.unwrap_or(&self.stem);
+        (plain && beginning.chars().count() >= 2).then_some(beginning)
+    }
 }
 
 fn merge_policy() -> Box<LogMergePolicy> {
@@ -88,10 +191,27 @@ struct Known {
     found: Found<usize>,
 }
 
+/// A text, and what a filter asks of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Text {
+    pub text: String,
+    /// When it happened, in milliseconds since 1970.
+    pub when: Option<i64>,
+    /// Its own tags. Those of its group are in the group's facts.
+    pub tags: Vec<Bytes>,
+}
+
+impl Text {
+    /// The bytes it counts for.
+    pub(crate) fn len(&self) -> usize {
+        self.text.len() + self.tags.iter().map(Bytes::len).sum::<usize>()
+    }
+}
+
 /// What a stored text is to a search. `T`: the text itself, or its length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Found<T> {
-    /// A text of a live group.
+    /// A text of a live group. Its length has that of its tags in it.
     Text(T),
     /// A mark in a text's place.
     Mark,
@@ -101,7 +221,7 @@ pub(crate) enum Found<T> {
     NoFacts,
 }
 
-impl Found<String> {
+impl Found<Text> {
     fn measured(&self) -> Found<usize> {
         match self {
             Self::Text(text) => Found::Text(text.len()),
@@ -133,9 +253,10 @@ impl Found<usize> {
 }
 
 /// What the stored facts say of a group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GroupState {
-    Live,
+    /// With its tags. Each text of the group has them too.
+    Live(Arc<[Bytes]>),
     Deleted,
     Unreadable,
 }
@@ -155,7 +276,7 @@ pub(crate) struct Changed {
     /// The version it was read at.
     pub version: u64,
     /// What it is.
-    pub found: Found<String>,
+    pub found: Found<Text>,
 }
 
 /// The fields of one document in the word index.
@@ -164,7 +285,14 @@ struct Fields {
     id: Field,
     version: Field,
     text: Field,
+    /// When it happened. Only of a text that has a date.
+    when: Field,
+    /// Its tags and those of its group.
+    tags: Field,
 }
+
+/// The name of [`Fields::when`].
+const WHEN: &str = "when";
 
 /// One workspace's index, and what it holds of each document.
 pub(crate) struct WorkspaceIndex {
@@ -228,6 +356,8 @@ impl WorkspaceIndex {
                     .set_index_option(IndexRecordOption::WithFreqs),
             ),
         );
+        let when = schema.add_i64_field(WHEN, FAST);
+        let tags = schema.add_bytes_field("tags", INDEXED);
         let index = Index::create_in_ram(schema.build());
         index.tokenizers().register(ANALYZER, analyzer());
         let reader = index
@@ -239,7 +369,13 @@ impl WorkspaceIndex {
             refused: None,
             index,
             reader,
-            fields: Fields { id, version, text },
+            fields: Fields {
+                id,
+                version,
+                text,
+                when,
+                tags,
+            },
             known: BTreeMap::new(),
             groups: BTreeMap::new(),
             moved: BTreeSet::new(),
@@ -307,18 +443,26 @@ impl WorkspaceIndex {
     /// Whether the group of `id` is deleted. Its texts are as good as gone: they are not kept here,
     /// and count for nothing, so their clearing changes nothing.
     pub(crate) fn hidden(&self, id: &[u8]) -> bool {
-        self.group_state(id) == Some(GroupState::Deleted)
+        self.group_state(id) == Some(&GroupState::Deleted)
     }
 
     /// What the text of `id`, which is not hidden, is without reading it: when its group has no
     /// facts to go by.
     pub(crate) fn unread<T>(&self, id: &[u8]) -> Option<Found<T>> {
-        (self.group_state(id) != Some(GroupState::Live)).then_some(Found::NoFacts)
+        (self.tags_of(id).is_none()).then_some(Found::NoFacts)
     }
 
-    fn group_state(&self, id: &[u8]) -> Option<GroupState> {
+    fn group_state(&self, id: &[u8]) -> Option<&GroupState> {
         let group = group_of(id).and_then(|group| self.groups.get(&group));
-        group.map(|(_, state)| *state)
+        group.map(|(_, state)| state)
+    }
+
+    /// The tags of the group of `id`. `None`: it is not live.
+    fn tags_of(&self, id: &[u8]) -> Option<&Arc<[Bytes]>> {
+        match self.group_state(id)? {
+            GroupState::Live(tags) => Some(tags),
+            _ => None,
+        }
     }
 
     /// Whether it holds the facts of `group` at `version`.
@@ -379,11 +523,19 @@ impl WorkspaceIndex {
         }
         for each in &changed {
             if let Found::Text(text) = &each.found {
-                writer.add_document(doc!(
+                let mut document = doc!(
                     self.fields.id => &each.id[..],
                     self.fields.version => each.version,
-                    self.fields.text => text.as_str(),
-                ))?;
+                    self.fields.text => text.text.as_str(),
+                );
+                if let Some(when) = text.when {
+                    document.add_i64(self.fields.when, when);
+                }
+                let of_group = self.tags_of(&each.id).into_iter().flat_map(|tags| &**tags);
+                for tag in text.tags.iter().chain(of_group) {
+                    document.add_bytes(self.fields.tags, tag);
+                }
+                writer.add_document(document)?;
             }
         }
         writer.commit()?;
@@ -463,69 +615,177 @@ impl View {
             .ok_or_else(|| SearchError::Index("a hit has no id or no version".to_owned()))
     }
 
-    /// The documents that `message`, the words of one message, recalls. Any of its words may
-    /// match. A word no living document holds has no weight and takes no place; of the others the
-    /// [`RECALL_WORDS`] rarest count. A document must hold [`RECALL_FLOOR`] of their weight, and
-    /// two of them unless the message is a [`SHORT_MESSAGE`].
-    pub(crate) fn recall(self: Arc<Self>, message: Vec<String>) -> Result<Recall, SearchError> {
-        let message: BTreeSet<_> = message.into_iter().collect();
-        let least = if message.len() <= SHORT_MESSAGE { 1 } else { 2 };
-        let searcher = &self.searcher;
-        let segments = searcher.segment_readers();
+    /// The documents that pass `filter` and that `said`, or a text `pasted` into it, recalls. Each of
+    /// the two is judged by itself, and the better score counts, then how new a document is `now`.
+    pub(crate) fn recall(
+        self: Arc<Self>,
+        said: &str,
+        pasted: &str,
+        filter: &Filter,
+        now: i64,
+    ) -> Result<Recall, SearchError> {
+        let passing = self.passing(filter)?;
+        let mut endings = Endings::new();
+        let words = words_of(said);
+        let telling = Telling::of(words.iter().filter(|word| word.tells()), &mut endings);
+        let (mut fits, known) = self.judge(&telling, &passing, &mut endings)?;
+        // `so where do i work` has only common words. Better one text too many than no answer.
+        if !known && words.iter().any(|word| is_in(ASKING, &word.text)) {
+            let mut subjects = Telling::of(words.iter(), &mut endings);
+            subjects.retain(|word| SUBJECTS.contains(&&*word.stem));
+            fits = self.judge(&subjects, &passing, &mut endings)?.0;
+        }
+        let words = words_of(pasted);
+        let telling = Telling::of(words.iter().filter(|word| word.tells()), &mut endings);
+        fits.extend(self.judge(&telling, &passing, &mut endings)?.0);
+        let mut found = BTreeMap::<_, f32>::new();
+        for (address, score) in fits {
+            let best = found.entry(address).or_default();
+            *best = best.max(score);
+        }
+        let segments = self.searcher.segment_readers().iter();
+        let dates = segments
+            .map(|segment| segment.fast_fields().column_opt::<i64>(WHEN))
+            .collect::<tantivy::Result<Vec<_>>>()?;
+        let mut found: Vec<_> = found
+            .into_iter()
+            .map(|(address, score)| {
+                let dates = &dates[address.segment_ord as usize];
+                let when = dates.as_ref().and_then(|dates| dates.first(address.doc_id));
+                (score * newness(when, now), address)
+            })
+            .collect();
+        found.sort_by(|(a, at_a), (b, at_b)| b.total_cmp(a).then(at_a.cmp(at_b)));
+        Ok(Recall {
+            view: self,
+            found: found.into_iter(),
+            settled: BTreeSet::new(),
+        })
+    }
+
+    /// For each segment, which of its documents are alive and pass `filter`.
+    fn passing(&self, filter: &Filter) -> Result<Vec<Vec<bool>>, SearchError> {
+        let segments = self.searcher.segment_readers().iter();
+        segments
+            .map(|segment| self.passing_in(segment, filter))
+            .collect::<tantivy::Result<_>>()
+            .map_err(SearchError::from)
+    }
+
+    fn passing_in(&self, segment: &SegmentReader, filter: &Filter) -> tantivy::Result<Vec<bool>> {
+        let alive = segment.alive_bitset();
+        let mut pass: Vec<_> = (0..segment.max_doc())
+            .map(|doc| alive.is_none_or(|alive| alive.is_alive(doc)))
+            .collect();
+        if filter.from.is_some() || filter.before.is_some() {
+            let dates = segment.fast_fields().column_opt::<i64>(WHEN)?;
+            for (doc, pass) in (0..).zip(&mut pass) {
+                let when = dates.as_ref().and_then(|dates| dates.first(doc));
+                *pass &= when.is_some_and(|when| {
+                    filter.from.is_none_or(|from| from <= when)
+                        && filter.before.is_none_or(|before| when < before)
+                });
+            }
+        }
+        let tags = segment.inverted_index(self.fields.tags)?;
+        let tagged = |tag: &Bytes| {
+            let term = Term::from_field_bytes(self.fields.tags, tag);
+            let postings = tags.read_postings(&term, IndexRecordOption::Basic)?;
+            tantivy::Result::Ok(postings.into_iter().flat_map(documents))
+        };
+        for any in &filter.tags {
+            let mut one = vec![false; pass.len()];
+            for tag in any {
+                tagged(tag)?.for_each(|(doc, _)| one[doc as usize] = true);
+            }
+            pass.iter_mut()
+                .zip(one)
+                .for_each(|(pass, one)| *pass &= one);
+        }
+        for tag in &filter.not_tags {
+            tagged(tag)?.for_each(|(doc, _)| pass[doc as usize] = false);
+        }
+        let ids = segment.inverted_index(self.fields.id)?;
+        for group in &filter.not_groups {
+            let mut of_group = ids.terms().range().ge(group).into_stream()?;
+            while of_group.advance() && of_group.key().starts_with(group) {
+                let postings =
+                    ids.read_postings_from_terminfo(of_group.value(), IndexRecordOption::Basic)?;
+                documents(postings).for_each(|(doc, _)| pass[doc as usize] = false);
+            }
+        }
+        Ok(pass)
+    }
+
+    /// The documents of `passing` that a message of these `telling` words recalls, and their scores;
+    /// and whether they hold any of the words at all. Any may match, with any ending. A word that none
+    /// of these documents holds has no weight and takes no place; of the others the [`RECALL_WORDS`]
+    /// rarest count. A document must hold [`RECALL_FLOOR`] of their weight, and two of them unless the
+    /// message is a [`SHORT_MESSAGE`].
+    fn judge(
+        &self,
+        telling: &[Telling],
+        passing: &[Vec<bool>],
+        endings: &mut Endings,
+    ) -> Result<(Vec<(DocAddress, f32)>, bool), SearchError> {
+        let least = if telling.len() <= SHORT_MESSAGE { 1 } else { 2 };
+        let segments = self.searcher.segment_readers();
         let inverted = segments
             .iter()
             .map(|segment| segment.inverted_index(self.fields.text))
             .collect::<tantivy::Result<Vec<_>>>()?;
 
-        // Rarest first. This count still has deleted documents in it, so it only orders them.
+        // Rarest first. This count also has documents that do not pass, so it only orders the words.
         let mut rarest = Vec::new();
-        for word in message {
-            let term = Term::from_field_text(self.fields.text, &word);
-            let documents = searcher.doc_freq(&term)?;
+        for word in telling {
+            let mut forms = Vec::new();
+            for (at, inverted) in inverted.iter().enumerate() {
+                let found = forms_of(word, inverted, endings);
+                let found = found.map_err(tantivy::TantivyError::from)?;
+                forms.extend(found.into_iter().map(|form| (at, form)));
+            }
+            let documents: u32 = forms.iter().map(|(_, (form, _))| form.doc_freq).sum();
             if documents > 0 {
-                rarest.push((documents, term));
+                rarest.push((documents, forms));
             }
         }
-        rarest.sort();
+        rarest.sort_by_key(|(documents, _)| *documents);
 
         let norms = segments
             .iter()
             .map(|segment| segment.get_fieldnorms_reader(self.fields.text))
             .collect::<tantivy::Result<Vec<_>>>()?;
-        let total = searcher.num_docs() as f32;
+        let total = passing.iter().flatten().filter(|pass| **pass).count() as f32;
         // Per segment, per document: how many of the words it holds, their weight, its score.
-        let mut held: Vec<Vec<(u8, f32, f32)>> = segments
+        let mut held: Vec<Vec<(u8, f32, f32)>> = passing
             .iter()
-            .map(|segment| vec![(0, 0.0, 0.0); segment.max_doc() as usize])
+            .map(|segment| vec![(0, 0.0, 0.0); segment.len()])
             .collect();
         let (mut words, mut all) = (0, 0.0);
-        for (_, term) in rarest {
+        for (_, forms) in rarest {
             if words == RECALL_WORDS {
                 break;
             }
-            let mut living = Vec::new();
-            for (at, segment) in segments.iter().enumerate() {
-                let postings = inverted[at].read_postings(&term, IndexRecordOption::WithFreqs);
-                let Some(mut postings) = postings.map_err(tantivy::TantivyError::from)? else {
-                    continue;
-                };
-                let alive = segment.alive_bitset();
-                while postings.doc() != TERMINATED {
-                    let doc = postings.doc();
-                    if alive.is_none_or(|alive| alive.is_alive(doc)) {
-                        living.push((at, doc, postings.term_freq() as f32));
+            // How often each document holds the word, in any form. This is for the order only: a word
+            // with another ending is one of the words it holds, and has the whole weight.
+            let mut holding = BTreeMap::<_, f32>::new();
+            for (at, (form, counts)) in forms {
+                let postings =
+                    inverted[at].read_postings_from_terminfo(&form, IndexRecordOption::WithFreqs);
+                for (doc, times) in documents(postings.map_err(tantivy::TantivyError::from)?) {
+                    if passing[at][doc as usize] {
+                        *holding.entry((at, doc)).or_default() += times as f32 * counts;
                     }
-                    postings.advance();
                 }
             }
-            if living.is_empty() {
+            if holding.is_empty() {
                 continue;
             }
             words += 1;
-            let documents = living.len() as f32;
+            let documents = holding.len() as f32;
             let weight = (1.0 + (total - documents + 0.5) / (documents + 0.5)).ln();
             all += weight;
-            for (at, doc, times) in living {
+            for ((at, doc), times) in holding {
                 let mean = inverted[at].total_num_tokens() as f32 / segments[at].max_doc() as f32;
                 let length = norms[at].fieldnorm(doc) as f32;
                 let (count, held, score) = &mut held[at][doc as usize];
@@ -540,17 +800,62 @@ impl View {
         for (segment, documents) in (0..).zip(held) {
             for (doc, (count, held, score)) in (0..).zip(documents) {
                 if count >= least && held >= RECALL_FLOOR * all {
-                    found.push((score, DocAddress::new(segment, doc)));
+                    found.push((DocAddress::new(segment, doc), score));
                 }
             }
         }
-        found.sort_by(|(a, at_a), (b, at_b)| b.total_cmp(a).then(at_a.cmp(at_b)));
-        Ok(Recall {
-            view: self,
-            found: found.into_iter(),
-            settled: BTreeSet::new(),
-        })
+        Ok((found, words > 0))
     }
+}
+
+/// The words in one segment that are `word` with some ending, and what each counts.
+fn forms_of(
+    word: &Telling,
+    inverted: &InvertedIndexReader,
+    endings: &mut Endings,
+) -> std::io::Result<Vec<(TermInfo, f32)>> {
+    let mut forms = Vec::new();
+    // As typed.
+    for word in &word.words {
+        forms.extend(inverted.terms().get(word)?.map(|form| (form, 1.0)));
+    }
+    let Some(beginning) = word.beginning() else {
+        return Ok(forms);
+    };
+    let mut stored = inverted.terms().range().ge(beginning).into_stream()?;
+    while stored.advance() && stored.key().starts_with(beginning.as_bytes()) {
+        // A stem keeps its digits, and this one has none.
+        if stored.key().iter().any(u8::is_ascii_digit) {
+            continue;
+        }
+        let form = std::str::from_utf8(stored.key()).unwrap_or_default();
+        if !word.words.contains(form) && endings.cut(form) == word.stem {
+            forms.push((stored.value().clone(), OTHER_ENDING));
+        }
+    }
+    Ok(forms)
+}
+
+/// The documents of `postings`, deleted ones too, and how often each holds the term.
+fn documents(mut postings: SegmentPostings) -> impl Iterator<Item = (DocId, u32)> {
+    std::iter::from_fn(move || {
+        let doc = postings.doc();
+        (doc != TERMINATED).then(|| {
+            let times = postings.term_freq();
+            postings.advance();
+            (doc, times)
+        })
+    })
+}
+
+/// What the score of a document of `when` is multiplied with: 1 when it is new, half when it is old
+/// or has no date.
+fn newness(when: Option<i64>, now: i64) -> f32 {
+    let new = when.map_or(0.0, |when| {
+        let age = now.saturating_sub(when).max(0) as f64;
+        (-age / HALF_LIFE).exp2()
+    });
+    (0.5 + 0.5 * new) as f32
 }
 
 impl Recall {

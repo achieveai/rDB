@@ -1,8 +1,8 @@
 # ADR-rdb-0030: Pushed-text search — the app stores text in rDB, a throwaway index beside it answers with ids
 
-**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 and 2 are built; slices 3 to 5 and the
+**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 3 are built; slices 4 and 5 and the
 saved copy are planned.
-**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slice 2 added 2026-12-31
+**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slices 2 and 3 added 2026-12-31
 **Spec:** `docs/rdb/design-specification.md` §3.1 (only the owner serves), §4.3.3 (object namespace),
 §5.1–§5.3 (transactions, visibility), §8.1 and §8.4 (generations, read-only recovery). It amends none.
 
@@ -25,7 +25,7 @@ saved copy are planned.
 | Faster list | ids and versions without opening the values | BUILT |
 | Slice 1 | final stored form, push, delete a group, recall with a hit check | BUILT |
 | Slice 2 | catch-up by marker, recall that does not wait, idle unload, warm-up, 8 writers | BUILT |
-| Slice 3 | filters by tag and date, word endings, common words, pasted text | PLANNED |
+| Slice 3 | recall: filters by tag and date, word endings, common words, pasted text, newer first | BUILT |
 | Slice 4 | remove one document, move a group, restore a group. **Before any real data** | PLANNED |
 | Slice 5 | a typed search box that forgives a missing word | PLANNED |
 | After that | the saved copy of the index, typing errors | PLANNED |
@@ -136,9 +136,9 @@ push one document from one place at a time.
 | `query` or `recall` answers | Means | The app |
 |---|---|---|
 | `NotOwner` | no node in this process leads the partition | asks `AsyncDb::route`, sends the search there |
-| `Behind` | the deadline passed while the index was catching up | calls again; finished work is kept. It can come late, because a started batch is finished first: about 0.13 s after a deadline of 0.3 s, 0.4 s after one of 1 s |
+| `Behind` | the deadline passed while the index was catching up | calls again; finished work is kept, and a recall's first load goes on by itself. It can come late, because a started batch is finished first: about 0.13 s after a deadline of 0.3 s, 0.4 s after one of 1 s |
 | `WorkspaceTooLarge` | over a cap of section 8 | nothing helps yet but fewer texts |
-| `Query` | no word (typed only), text too long, or a wrong limit | fixes the call |
+| `Query` | no word (typed only), text too long, a wrong limit, an empty list of tags, or dates the wrong way round | fixes the call |
 | `Rdb`, `Index` | a read was refused; the index failed | follows `ApiError::retry`; calls again |
 
 ### 5. Search
@@ -150,9 +150,9 @@ push one document from one place at a time.
 3. List the facts, then the texts of only those groups whose facts moved. Read what is new. Drop what is gone.
 4. Search. Then `Db::still_owner`; false gives `NotOwner`.
 
-Up to 8 pages or index commits run at once, for all users together. **A write past the helpers may stay unseen until
-the index is next loaded,** because it moves neither the marker nor the facts. A later push to the same group
-shows it sooner, and the hit check of a recall drops a text deleted that way.
+Up to 8 pages or index commits run at once, for all users together. **What a write past the helpers adds or
+changes is seen only after the next push to its group, or when the index is next loaded,** because it moves neither
+the marker nor the facts. The hit check of a recall drops a text deleted that way; a typed search still finds it.
 
 **Who waits for it (BUILT):**
 
@@ -170,15 +170,35 @@ second look at the store: a write **during** the search may or may not show.
 
 **Recall, `Search::recall` (BUILT):**
 
-- Any word may match. The 12 rarest words that some living document holds count; the others do not.
+- Any telling word may match. The 12 rarest that some document holds count; the others do not. "Some document"
+  means a living one that passes the filter.
 - A document needs 30% of the weight of those words, and at least two of them. One is enough when the message
-  has at most three different words.
+  has at most three different telling words.
+- **Common words do not count:** 394 English words, such as `the`, `please` and `thanks`. So most small talk recalls
+  nothing. Two exceptions, because silence on a plain question is worse than one text too many:
+  - Written as a name inside a sentence (`Will`, `Go`), a common word counts.
+  - A message without a known telling word is judged by `back`, `go`, `may`, `will`, `work` and `write`, if it also
+    has a word for the speaker or a question word. So "Where do I work?" finds "I work as a welder". The price:
+    here one word is enough, so "Ok, I will" recalls every text with `will`, up to `Ask::limit`, and "I'm back" the
+    back pain.
+- **Endings:** `repairing` finds `repaired`. English only. The endings are cut from the message and from the words
+  the index holds, at query time; nothing stored depends on it. Another ending than typed counts half, for the
+  order only.
+- **Pasted text** (`Ask::pasted`, at most 16 KiB, as the message) is judged by itself. A document that fits either
+  is a hit.
+- **Newer counts more:** a document that is old or has no date gets half the score of a new one; the lead halves in 30
+  days. This is weak on purpose: an older text whose words fit better still comes first. **So the app hands the
+  dates to the agent together with the texts.**
+- **`Filter`:** from a time, before a time, tags (one of each list), without tags, without groups such as the
+  conversation that is going on. A document has its own tags and those of its group. One without a date does not
+  pass a date.
 - One hit a group, its best document. Nothing fits: no hit, no error.
 - **The hit check.** One read, `versions_of`, asks for the versions of the hits' texts and facts. A text that
   changed or went is dropped, and so is a hit whose group is no longer live. The next best takes its place.
   Facts that only moved are read again, since every push moves them.
 - So a remove acknowledged before that look is never returned. One that lands during it can be.
-- These numbers are a first choice, tried on a small made-up set. Slice 3 tries them on more.
+- **It compares words, not meaning.** `car` does not find `automobile`. "When were we in the US?" finds nothing,
+  because `us` in capitals is not taken for a name.
 
 **Load, unload and close (BUILT).** The app calls all three. Nothing is unloaded for its age unless the app asks;
 past the memory limit of section 8 the least recently used go by themselves.
@@ -191,7 +211,9 @@ past the memory limit of section 8 the least recently used go by themselves.
   has begun goes on, for about a minute at most, and shutdown is refused until it has ended. Without `close` the
   whole queue of warm-ups runs first.
 
-**PLANNED, slices 3 and 5.** Filters by tag and date for both kinds. The typed box says for each hit whether
+- A recall whose deadline passes during the first load starts such a warm-up by itself. So asking again is enough.
+
+**PLANNED, slice 5.** The filter for typed searches too. The typed box says for each hit whether
 all words matched or only some (`fit`).
 
 ### 6. The faster list and the check read (BUILT, owner's process only)
@@ -224,32 +246,35 @@ all words matched or only some (`fit`).
 
 **BUILT:**
 
-- Tantivy, pinned `=0.27.0`, no default features, `Index::create_in_ram`. Nothing on disk. `index.rs` is the
+- Tantivy, pinned `=0.27.0`, no default features but `stemmer`, `Index::create_in_ram`. Nothing on disk. `index.rs` is the
   only file that names its types; `stored.rs` the only one that knows the bytes.
+- `stemmer` adds one crate, `frostem` (BSD-3-Clause, no dependencies). A new version of it changes nothing stored.
 - Words are split at anything not a letter or digit, in lower case. So Chinese or Japanese text without
-  spaces is one long word and is not served. An accent typed in two ways gives two words.
+  spaces is one long word and is not served.
+- Accents are folded: `cafe` finds `café`. So a foreign word can become a common English one: `thé` counts as `the`.
+  Only for Latin letters. An accent stored as a sign of its own after its letter, as in file names from a Mac, still
+  cuts the word there, so that word is not found.
 - Segments under 100 documents merge as one size, so an edit does not rewrite a whole index. A segment with
   over 30% deleted is rewritten.
 
 | Limit | Value |
 |---|---|
 | Stored texts a space, marks too, but not those of a deleted group | 100,000 |
-| Text a space | 256 MiB |
+| Text a space, with the texts' own tags | 256 MiB |
 | All open indexes, counted (`MAX_OPEN_BYTES`) | 8 GiB, then the least recently used go. The end of a warm-up counts as a use. A safety net |
 | Pages of ids and index commits at once, all users | 8 |
 | Warm-ups at once | 2 |
 
 - Past a size cap the search is **refused**, not answered in part, while pushes go on. After enough deletes it
-  answers again by itself; a deleted group counts for nothing from its hiding on. (Known gap, for
-  slice 3: not when the way down is a group whose facts became unreadable. Then only a new load helps.) A partial
+  answers again by itself; a deleted group counts for nothing from its hiding on. A partial
   answer that says so comes later.
 - **A user near the cap needs a warm-up or a longer deadline.** With 100,000 short texts, nothing loaded
-  and a deadline of 0.3 s, the first answer came after 214 tries, 86 s. The whole load takes about 10 s.
-- **Known gap, for slice 3: big loads at once can cost rDB its lease.** With 3 or 4 users of 250 texts of 1 MB
-  loading together, the owner thread ran 1.13 s late, the lease expired by 1 ms, and the partition refused every
-  recall. Seen in 1 of 8 rounds, and in 2 of 8 with an older build. How long it lasts is not measured. 40 users of
-  28 MB, warmed two at a time, and 300 users with
-  ordinary texts loaded eight at a time did not cause it: there the owner thread ran at most 0.12 s late.
+  and a deadline of 0.3 s, the first answer came after 28 to 30 tries, 11 to 12 s.
+- **Loads of big texts once cost rDB its right to serve.** `Host::run` took up to 256 messages before it looked at its
+  timers, and a read of 1 MB costs it about 14 ms. With four users of 250 such texts loading together, timers ran
+  up to 3.5 s late. In 2 of 8 rounds the owner did not renew its grant of 6 s in time, and fenced itself. It came
+  back after about 0.5 s, but under a new owner token, so every index was loaded again. `Host::run` now also ends
+  a turn by time (`MAIL_TURN`): 0 of 8 rounds, at most 0.26 s late, and loads as fast as before.
 - The count is an estimate. Texts with only different words held 1.6 times their count, and an index in use
   is never dropped.
 - **Giving memory back is the program's job.** glibc keeps freed memory. The library does not touch the
@@ -332,6 +357,9 @@ The harsh text misses the recall line in every form, the chosen one by 0.7 ms. T
 - **All pushes of one user meet at the marker**, and those of one group at its facts. Many writers of one user
   slow each other down.
 - **Recall slows down with rDB's generation chain.** The numbers of slice 2 below hold for a short chain only.
+- **Slice 4 owes the filter one thing.** Today nothing can change the tags of a group. When something can, the index
+  must read that group's texts again, and the hit check must compare tags. Else a moved text shows under its old
+  tags.
 - **No real data before slice 4:** until then one document cannot be removed for good, only a whole group.
 - Search needs the owner's process. Forwarding, the gateway and C# need their own design.
 
@@ -347,7 +375,7 @@ and `text_delete`. Both are gone, and so is the plain value without a head.
 - By hand, on the build before the last small corrections: six kills of the process on a real rEtcd. All 500
   acknowledged pushes were there; of 36 in doubt, 5 landed whole, 31 not at all, none half.
 - On that build recall put the right text first for 21 of 21 questions. **It also answered 4 of 9 messages of
-  small talk.** That is slice 3.
+  small talk.** Slice 3 changed that.
 - `Unsettled` and a resend were reached by hand, by cutting the owner's links during 24 pushes: 17 `Ok` after
   a wait, all stored; 5 `Unsettled`, of which 4 were stored whole and 1 not at all; 2 refused, not stored.
   `Restored` is covered by an automatic test only.
@@ -404,8 +432,39 @@ thread that does all its work. The second column is the push and recall rate of 
 - By hand, a user with 400 MiB: refused 20 of 20 times after small pushes, with memory level at 575 MiB. After
   enough deletes answered again without a restart.
 
-**Not measured:** real conversations, a power cut, owner moves between machines, and a close while a push or a
-recall is under way.
+**Slice 3, how well recall answers.** Made-up texts and messages. The rules were tuned on other sets. This set was
+written by someone who knew nothing of the rules. It was used once, on the final build but for one change to how
+`İ` is read. "With chat" adds texts of ordinary small talk to the store. The lines were set before the run.
+
+| | Alone | With chat | Line |
+|---|---|---|---|
+| 25 usual questions, right text first | 24 | 24 | 93% |
+| 30 short or hasty ones, right text first | **21, missed** | 21 | 80%, alone |
+| 50 messages of small talk that recall nothing | 44 | **32, missed** | 82% / 67% |
+
+- Both misses were accepted as limits of this slice. Of the 9 short ones, 3 had the right text second.
+- **What it misses:**
+  - **A longer message of which one word is known.** Four telling words need two hits. "snack for Ines" finds
+    the text about Ines; "buying a snack for Ines, what to avoid" finds nothing.
+  - What needs meaning: "my head is pounding" does not find the migraines.
+  - A typing mistake, and a common word that is not one of the six.
+- With chat, small talk mostly brings back older chat that has the same word.
+
+**Slice 3 under load,** 300 users as above, two runs on the final build, beside the final build of slice 2:
+
+| | Slice 2 | Slice 3 | Line |
+|---|---|---|---|
+| Recall, p50 / p99 | - / 4.3 ms | 3.2 / 23.3 and 24.9 ms | 50 ms |
+| Hit check, p99 | 2.9 ms | 2.1 and 2.6 ms; 14.2 and 10.5 in two other runs | 3 ms |
+| Another user's write, p99, worse by | 1.3 ms | 0.8 and 1.2 ms | 5 ms |
+
+- Slice 3 looks for more words in each recall, all endings of each. That is where its time goes.
+- The two slow hit checks are not explained. No recall was refused in any run.
+- At the rate of 1,000 users, on an earlier build of slice 3: recall p99 23.2 ms, at most 118 ms, 0 refused.
+- By hand: 9,295 checks of filters, 8,700 of filters beside writers, and 102,400 recalls beside deletes: none wrong.
+
+**Not measured:** real conversations, languages other than English, a power cut, owner moves between machines, and
+load on a real rEtcd or with several partitions.
 
 ## Decisions
 

@@ -20,7 +20,11 @@ fn text(id: &str, version: u64, text: &str) -> Changed {
     Changed {
         id: Bytes::copy_from_slice(id.as_bytes()),
         version,
-        found: Found::Text(text.to_owned()),
+        found: Found::Text(Text {
+            text: text.to_owned(),
+            when: None,
+            tags: Vec::new(),
+        }),
     }
 }
 
@@ -32,7 +36,7 @@ fn with_facts() -> WorkspaceIndex {
     let mut index = new_index();
     for id in [A, B] {
         let group = group_of(id.as_bytes()).expect("a group");
-        index.set_facts(group, 1, GroupState::Live);
+        index.set_facts(group, 1, GroupState::Live(Arc::default()));
     }
     index
 }
@@ -224,16 +228,27 @@ fn a_search_needs_every_word_and_counts_past_the_limit() {
 
 /// The documents `message` recalls, best first.
 fn recalled(index: &WorkspaceIndex, message: &str) -> Vec<String> {
+    recalled_with(index, message, "", &Filter::default(), 0)
+}
+
+fn recalled_with(
+    index: &WorkspaceIndex,
+    said: &str,
+    pasted: &str,
+    filter: &Filter,
+    now: i64,
+) -> Vec<String> {
     let view = Arc::new(index.view(None, false));
-    let found = Arc::clone(&view).recall(words(message)).expect("a recall");
+    let found = Arc::clone(&view).recall(said, pasted, filter, now);
+    let found = found.expect("a recall");
     let hits = found.found.map(|(score, at)| view.hit(score, at));
     hits.map(|hit| String::from_utf8(hit.expect("a hit").id.to_vec()).expect("a text id"))
         .collect()
 }
 
 /// Which documents a message recalls. One word is enough only for a message of at most three, and
-/// words that nobody stored count for that; else two. They need 30% of the weight, and rare words
-/// weigh most. The best one comes first.
+/// words that nobody stored count for that, but common words do not; else two. They need 30% of the
+/// weight, and rare words weigh most. The best one comes first.
 #[retcd_test]
 fn a_message_recalls_what_holds_enough_of_its_rare_words() {
     let mut index = new_index();
@@ -249,9 +264,11 @@ fn a_message_recalls_what_holds_enough_of_its_rare_words() {
         ("harbour qqq zzz", &["both", "boat"]),
         ("harbour qqq zzz yyy", &[]),
         ("harbour harbour harbour harbour", &["both", "boat"]),
-        ("is a harbour invoice paid", &["both"]),
-        // `the` and `usual` are two words, and weigh next to nothing here.
-        ("the usual harbour repair boat", &["boat"]),
+        ("qqq zzz harbour invoice", &["both"]),
+        // The common words do not count, so these are three words.
+        ("is a harbour invoice paid", &["both", "bill", "boat"]),
+        // `usual` and `words` are two words, and weigh next to nothing here.
+        ("usual words harbour repair boat", &["boat"]),
         ("qqq", &[]),
         ("", &[]),
     ] {
@@ -305,4 +322,246 @@ fn the_words_of_a_removed_document_weigh_nothing() {
     assert_eq!(index.apply(&gone, Vec::new()).expect("a remove"), 1);
     assert_eq!(held(&index, "ghost"), 1, "still in the segment");
     assert_eq!(recalled(&index, message), ["here"]);
+}
+
+/// Common words are not looked for, but a message about the speaker's work or back, or that asks who
+/// or where, is not left without an answer, however it is put. The word as typed is the better
+/// evidence, and another ending is some.
+#[retcd_test]
+fn a_question_of_common_words_finds_what_it_is_about() {
+    let mut index = new_index();
+    let texts = [
+        ("work", "My work is at the town archive"),
+        ("nurse", "I worked as a nurse"),
+        ("back", "My back hurts since Tuesday"),
+        ("cat", "Our cat hides, they say, when visitors come"),
+    ];
+    let batch = texts.map(|(id, said)| text(id, 1, said));
+    index.apply(&[], batch.into()).expect("a batch");
+    for (message, want) in [
+        ("Where do I work?", &["work", "nurse"][..]),
+        ("where do we work", &["work", "nurse"]),
+        ("How is my back?", &["back"]),
+        ("Where do I work, zzz?", &["work", "nurse"]),
+        ("so where do i work", &["work", "nurse"]),
+        ("Hi, where do I work? I forgot.", &["work", "nurse"]),
+        ("tell me about work", &["work", "nurse"]),
+        ("who can work", &["work", "nurse"]),
+        // Not about the speaker and nothing asked, and a word that is no subject.
+        ("Thanks, that works!", &[]),
+        ("Does it work?", &[]),
+        ("What did they say to me?", &[]),
+        // The cat is what it is about.
+        ("Does my cat work?", &["cat"]),
+    ] {
+        assert_eq!(recalled(&index, message), want, "{message:?}");
+    }
+}
+
+/// A capital inside a sentence makes a common word a name.
+#[retcd_test]
+fn a_common_word_is_looked_for_when_it_is_written_as_a_name() {
+    let mut index = new_index();
+    let batch = vec![
+        text("will", 1, "Will is my lawyer and I say it is ok"),
+        text("rain", 1, "rain all day"),
+    ];
+    index.apply(&[], batch).expect("a batch");
+    for (message, want) in [
+        ("Call Will", &["will"][..]),
+        ("call will", &[]),
+        ("Will that do?", &[]),
+        ("Thanks. Will do", &[]),
+        ("Thanks… Will do", &[]),
+        ("They said \"Will do\"", &[]),
+        ("ok (Will do)", &[]),
+        ("CALL WILL", &[]),
+        // Asked for, so it is looked for although it is no name here.
+        ("who is will", &["will"]),
+        ("That is OK, I think", &[]),
+    ] {
+        assert_eq!(recalled(&index, message), want, "{message:?}");
+    }
+}
+
+/// A word finds its other endings, and no other word that begins like it, with or without accents. A
+/// word with a digit finds only itself.
+#[retcd_test]
+fn a_word_finds_its_other_endings() {
+    let mut index = new_index();
+    let stored = [
+        "repaired", "hope", "tries", "capable", "skies", "lying", "carpet", "x4471", "ued", "Café",
+        "İzmir",
+    ];
+    let batch = stored.map(|word| text(word, 1, word));
+    index.apply(&[], batch.into()).expect("a batch");
+    for (message, want) in [
+        ("repairing", Some("repaired")),
+        ("hoping", Some("hope")),
+        ("trying cry", None),
+        ("capabilities", Some("capable")),
+        ("sky", Some("skies")),
+        ("lying", Some("lying")),
+        ("car", None),
+        ("x4471", Some("x4471")),
+        ("x447", None),
+        // Words of one letter have no endings.
+        ("u", None),
+        // People leave accents out, or type them in.
+        ("cafe", Some("Café")),
+        ("CAFÉS", Some("Café")),
+        // Its lower case is an `i` and a loose dot, which no accent filter takes away.
+        ("izmir", Some("İzmir")),
+    ] {
+        assert_eq!(
+            recalled(&index, message),
+            Vec::from_iter(want),
+            "{message:?}"
+        );
+    }
+    // So it is with typed searches.
+    for query in ["cafe", "CAFÉ"] {
+        assert_eq!(found(&index, query), [("Café".to_owned(), 1)], "{query:?}");
+    }
+    // Each document holds one of three words, 33% of the weight: whatever the ending, all of it.
+    let found = recalled(&index, "repairing, hoping, capabilities");
+    assert_eq!(found.len(), 3, "{found:?}");
+}
+
+/// A long paste does not drown the question beside it, nor the other way round. Only a question
+/// that is said, and not one in the paste, is judged by common words.
+#[retcd_test]
+fn a_pasted_text_is_judged_apart() {
+    let mut index = new_index();
+    let batch = vec![
+        text("boat", 1, "the harbour repair of the boat"),
+        text("list", 1, "copper zinc nickel iron silver gold tin lead"),
+        text("work", 1, "my work with Will"),
+    ];
+    index.apply(&[], batch).expect("a batch");
+    let question = "Who paid the harbour repair last spring?";
+    let paste = "copper zinc nickel iron silver gold tin lead";
+    let all = Filter::default();
+    let mut both = recalled_with(&index, question, paste, &all, 0);
+    both.sort();
+    assert_eq!(both, ["boat", "list"]);
+    let one = format!("{question} {paste}");
+    assert_eq!(recalled(&index, &one), ["list"], "why the two are apart");
+    assert!(recalled_with(&index, "", "Where do I work?", &all, 0).is_empty());
+    assert_eq!(recalled_with(&index, "", "ask Will", &all, 0), ["work"]);
+}
+
+/// Of the same words, the newer text comes first, and one without a date last.
+#[retcd_test]
+fn of_the_same_words_the_newer_text_comes_first() {
+    const DAY: i64 = 86_400_000;
+    let now = 1_000 * DAY;
+    let of = |id: &str, when| {
+        let mut changed = text(id, 1, "my parking place");
+        if let Found::Text(text) = &mut changed.found {
+            text.when = when;
+        }
+        changed
+    };
+    let mut index = new_index();
+    let batch = vec![
+        of("undated", None),
+        of("a month", Some(now - 30 * DAY)),
+        of("today", Some(now)),
+        of("two months", Some(now - 60 * DAY)),
+    ];
+    index.apply(&[], batch).expect("a batch");
+    let all = Filter::default();
+    assert_eq!(
+        recalled_with(&index, "parking", "", &all, now),
+        ["today", "a month", "two months", "undated"]
+    );
+    assert_eq!(newness(Some(now - 30 * DAY), now), 0.75);
+    assert_eq!(newness(Some(now + 30 * DAY), now), 1.0, "as new");
+}
+
+/// What a filter lets through, by dates, by a text's own tags and those of its group, and by group.
+/// A word that only the others hold is an unknown one.
+#[retcd_test]
+fn a_filter_is_passed_by_date_tag_and_group() {
+    const C: &str = "the third group.";
+    const MARCH_1: i64 = 1_772_323_200_000;
+    const MARCH_5: i64 = MARCH_1 + 4 * 86_400_000;
+    let tag = Bytes::from_static;
+    let mut index = new_index();
+    let mut batch = Vec::new();
+    for (id, of_group, own, when, said) in [
+        (
+            A,
+            &b"ws:a"[..],
+            Some(&b"home"[..]),
+            Some(MARCH_1),
+            "an invoice",
+        ),
+        (B, b"ws:b", None, Some(MARCH_5), "the invoice of a plumber"),
+        (C, b"ws:a", None, None, "one more invoice"),
+    ] {
+        let group = group_of(id.as_bytes()).expect("a group");
+        index.set_facts(group, 1, GroupState::Live([tag(of_group)].into()));
+        let mut changed = text(id, 1, said);
+        if let Found::Text(text) = &mut changed.found {
+            text.when = when;
+            text.tags = own.map(tag).into_iter().collect();
+        }
+        batch.push(changed);
+    }
+    index.apply(&[], batch).expect("a batch");
+    let counted = index.text_bytes([Bytes::from(A)].iter());
+    assert_eq!(counted, "an invoice".len() + "home".len());
+    let all = Filter::default;
+    let tags = |tags: &[&[&'static [u8]]]| Filter {
+        tags: tags
+            .iter()
+            .map(|any| any.iter().map(|one| tag(one)).collect())
+            .collect(),
+        ..all()
+    };
+    let from = |from| Filter {
+        from: Some(from),
+        ..all()
+    };
+    let before = |before| Filter {
+        before: Some(before),
+        ..all()
+    };
+    for (filter, want) in [
+        (all(), &[A, B, C][..]),
+        (from(MARCH_1), &[A, B]),
+        (from(MARCH_1 + 1), &[B]),
+        (before(MARCH_5), &[A]),
+        (before(MARCH_5 + 1), &[A, B]),
+        (tags(&[&[b"ws:a"]]), &[A, C]),
+        (tags(&[&[b"ws:a"], &[b"home"]]), &[A]),
+        (tags(&[&[b"home", b"ws:b"]]), &[A, B]),
+        (tags(&[&[b"ws:"]]), &[]),
+        (
+            Filter {
+                not_tags: vec![tag(b"home")],
+                ..all()
+            },
+            &[B, C],
+        ),
+        (
+            Filter {
+                not_groups: vec![*b"the first group."],
+                ..all()
+            },
+            &[B, C],
+        ),
+    ] {
+        let mut found = recalled_with(&index, "invoice", "", &filter, 0);
+        found.sort();
+        let mut want = want.to_vec();
+        want.sort_unstable();
+        assert_eq!(found, want, "{filter:?}");
+    }
+    // `plumber` would have most of the weight here.
+    let of_a = tags(&[&[b"ws:a"]]);
+    let found = recalled_with(&index, "invoice plumber", "", &of_a, 0);
+    assert_eq!(found.len(), 2, "{found:?}");
 }

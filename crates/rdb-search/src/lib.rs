@@ -13,8 +13,9 @@
 //! Only a recall with [`Fresh::Held`] does not wait for that.
 //!
 //! A push and a delete move the space's marker and the facts of their group, and a catch-up
-//! looks only where those moved. **So a write past these functions is seen only when the index is
-//! next loaded.**
+//! looks only where those moved. **So what a write past these functions adds or changes is seen only
+//! after the next push to its group, or when the index is next loaded.** A text it deletes is no
+//! longer recalled, but still found by a typed search until then.
 //!
 //! An index stays loaded until [`Search::unload_idle`] finds it unused. The app calls that about
 //! every 30 seconds: nothing here runs by itself.
@@ -23,6 +24,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod common;
 mod index;
 mod stored;
 
@@ -41,7 +43,7 @@ use rdb_api::{
 };
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
-use index::{Changed, Found, GroupState, View, WorkspaceIndex};
+use index::{Changed, Found, GroupState, Text, View, WorkspaceIndex};
 use stored::{facts_key, text_key, MARKER_ID};
 
 pub use stored::{
@@ -51,7 +53,8 @@ pub use stored::{
 
 /// The most stored texts one workspace may have. Those of a deleted group do not count.
 pub const MAX_DOCUMENTS: usize = 100_000;
-/// The most text one workspace may have, in bytes. Counted as [`MAX_DOCUMENTS`].
+/// The most text one workspace may have, in bytes, with the texts' own tags. Counted as
+/// [`MAX_DOCUMENTS`].
 pub const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 /// The most the open indexes of one [`Search`] count for together. Each counts 64 KiB, and for each
 /// document its text, its id twice and 256 bytes. Past it the least recently used are dropped, and
@@ -64,7 +67,7 @@ pub const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OPEN_BYTES: usize = 8 * 1024 * 1024 * 1024;
 /// The longest query, in bytes.
 pub const MAX_QUERY_BYTES: usize = 1_024;
-/// The longest message [`Search::recall`] takes, in bytes.
+/// The longest message [`Search::recall`] takes, in bytes, and the longest text pasted into it.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 /// The most hits one query answers.
 pub const MAX_HITS: usize = 100;
@@ -127,11 +130,47 @@ pub struct Answer {
     pub recovery_mode: bool,
 }
 
+/// Which documents a recall looks through. The default is all of them. A document has its own tags
+/// and those of its group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// Only what happened at this time or later, in milliseconds since 1970, as [`Document::when`].
+    /// A document without a date does not pass this, nor [`Self::before`].
+    pub from: Option<i64>,
+    /// Only what happened earlier than this time.
+    pub before: Option<i64>,
+    /// A document needs one tag of each list: `[[a], [b]]` is both, `[[a, b]]` is one of them.
+    pub tags: Vec<Vec<Bytes>>,
+    /// And none of these tags.
+    pub not_tags: Vec<Bytes>,
+    /// Not the documents of these groups, such as the conversation that is going on.
+    pub not_groups: Vec<Group>,
+}
+
+impl Filter {
+    fn check(&self) -> Result<(), SearchError> {
+        if self.tags.iter().any(Vec::is_empty) {
+            return Err(SearchError::Query("a list of tags is empty"));
+        }
+        let ends = self.from.zip(self.before);
+        if ends.is_some_and(|(from, before)| from >= before) {
+            return Err(SearchError::Query("`from` is not before `before`"));
+        }
+        Ok(())
+    }
+}
+
 /// What [`Search::recall`] looks for.
 #[derive(Debug, Clone, Copy)]
 pub struct Ask<'a> {
     /// What the user said: one message, in their own words.
     pub said: &'a str,
+    /// What they pasted into it, such as an error text, when the app can tell it apart. Empty: none.
+    pub pasted: &'a str,
+    /// Which documents to look through.
+    pub filter: &'a Filter,
+    /// The time now, in milliseconds since 1970: newer documents count more.
+    pub now: i64,
     /// The most groups to answer, 1 to 100. 10 is usual.
     pub limit: usize,
     /// Whether to wait for the newest texts.
@@ -260,7 +299,7 @@ struct Shared {
     charge: AtomicUsize,
     /// What a search reads. `None` until the first catch-up has ended.
     view: Mutex<Option<Arc<View>>>,
-    /// A load that [`Search::warm`] started waits for its turn.
+    /// A load that [`Search::warm`] or a recall started waits for its turn, or runs.
     warming: AtomicBool,
     /// The catch-up that a recall started waits for its time.
     catching_up: AtomicBool,
@@ -564,7 +603,7 @@ impl Workspace<'_> {
                 id,
                 version,
                 found: match Record::of_text(&bytes) {
-                    Record::Live { text, .. } => Found::Text(text),
+                    Record::Live { when, tags, text } => Found::Text(Text { text, when, tags }),
                     Record::Deleted => Found::Mark,
                     Record::Plain | Record::Unreadable => Found::Unreadable,
                 },
@@ -588,7 +627,7 @@ impl Workspace<'_> {
                     facts.version,
                     match &facts.value {
                         Value::Bytes(bytes) => match Record::of_facts(bytes) {
-                            Record::Live { .. } => GroupState::Live,
+                            Record::Live { tags, .. } => GroupState::Live(tags.into()),
                             Record::Deleted => GroupState::Deleted,
                             Record::Plain | Record::Unreadable => GroupState::Unreadable,
                         },
@@ -684,15 +723,30 @@ impl Search {
         answer
     }
 
-    /// What `ask` reminds of: for each group at most its best document, best `limit` first. Any of
-    /// the message's words may match, and the rare ones count most. A document needs 30% of what the
-    /// message's 12 rarest known words weigh, and two of them; one is enough when the message has at
-    /// most three words. Nothing fits: no hit, and no error.
+    /// What `ask` reminds of: for each group at most its best document, best `limit` first. Nothing
+    /// fits: no hit, and no error. That is the usual answer to small talk.
+    ///
+    /// Any of the message's words may match, with or without accents, and the rare ones count most.
+    /// One with another English ending matches too, but counts less for the order. Common words,
+    /// such as `the`, `please` and `thanks`, do not count, unless one is written as a name inside a
+    /// sentence, such as `Will`. When no document holds a word that counts, and the message has a
+    /// word for the speaker, such as `my`, or a question word, a few common words count after all,
+    /// such as `work` in `so where do i work`; this is not done for a pasted text.
+    ///
+    /// A document needs 30% of what the message's 12 rarest known words weigh, and two of them; one
+    /// is enough when the message has at most three words. A word is known when a document that
+    /// passes the filter holds it. Text pasted into the message is judged by itself, and a document
+    /// that fits either is a hit. Last, a document that is old or has no date gets half the score
+    /// of a new one: a month halves the lead.
     ///
     /// [`Fresh`] says whether it catches the index up first, as [`Self::query`]. With
     /// [`Fresh::Held`] it only does when nothing is loaded. Then it looks at the store again: a hit
     /// whose text changed or was removed, or whose group was deleted, is dropped, and the next best
     /// takes its place. **So nothing removed before that look is answered.**
+    ///
+    /// When `deadline` passes before the index is loaded for the first time, the load goes on as if
+    /// [`Self::warm`] had started it. So ask again a little later: each call then says
+    /// [`SearchError::Behind`], with 0 documents while the load runs, until one is answered.
     ///
     /// `deadline` as in [`Self::query`]. When it passes while a recall loads the index, the texts
     /// already read, at most 8 MiB, are still indexed before the recall is refused. **So a refusal
@@ -709,16 +763,19 @@ impl Search {
         deadline: Duration,
     ) -> Result<Recalled, SearchError> {
         let clock = Clock::start(deadline);
-        if ask.said.len() > MAX_MESSAGE_BYTES {
+        if ask.said.len() > MAX_MESSAGE_BYTES || ask.pasted.len() > MAX_MESSAGE_BYTES {
             return Err(SearchError::Query("the message is over 16 KiB"));
         }
+        ask.filter.check()?;
         if !(1..=MAX_HITS).contains(&ask.limit) {
             return Err(SearchError::Query("the limit is not 1 to 100"));
         }
         let workspace = self.workspace(user, space, clock)?;
         let key = user.scope().prefix(space);
-        let words = index::words(ask.said);
-        let recalled = self.recalled(&key, &workspace, words, ask).await;
+        let recalled = self.recalled(&key, &workspace, ask).await;
+        if matches!(recalled, Err(SearchError::Behind { .. })) && !self.is_loaded(&key) {
+            self.warm(user, space);
+        }
         self.close_unused(&key);
         match &recalled {
             Ok(recalled) => tracing::debug!(
@@ -794,9 +851,9 @@ impl Search {
     }
 
     /// Once `turn` has come, catch up the index of `space` of `user`, if it is still open then. Not
-    /// a second time while one with the same flag, `waits`, waits for its turn. Nobody waits for it,
-    /// and until the turn comes it keeps the index loaded, but neither this `Search` nor the database
-    /// alive.
+    /// a second time while one with the same flag, `waits`, waits for its turn, or loads the index
+    /// for the first time. Nobody waits for it, and until the turn comes it keeps the index loaded,
+    /// but neither this `Search` nor the database alive.
     fn catch_up_after<T: Send + 'static>(
         self: &Arc<Self>,
         user: &ScopedDb,
@@ -815,8 +872,10 @@ impl Search {
         }
         tokio::spawn(async move {
             let _turn = turn.await;
-            // Before the marker is read: a push from here on starts another one.
-            waits(&shared).store(false, Ordering::Relaxed);
+            if lock(&shared.view).is_some() {
+                // Before the marker is read: a push from here on starts another one.
+                waits(&shared).store(false, Ordering::Relaxed);
+            }
             let Some(search) = search.upgrade() else {
                 return;
             };
@@ -834,12 +893,20 @@ impl Search {
             if let Err(error) = caught_up.await {
                 tracing::debug!(reason = reason(&error), "search_catch_up_stopped");
             }
+            waits(&shared).store(false, Ordering::Relaxed);
             // The minute of a warm-up counts from here, also when it was refused. Until now `slot`
             // kept the index in use.
             drop(lock(&search.open).open(&key, KEPT_WARM));
             drop(slot);
             search.close_unused(&key);
         });
+    }
+
+    /// Whether the index under `key` has caught up once.
+    fn is_loaded(&self, key: &[u8]) -> bool {
+        let open = lock(&self.open);
+        let index = open.indexes.get(key);
+        index.is_some_and(|index| lock(&index.shared.view).is_some())
     }
 
     /// What is loaded under `key`, when a recall may answer from it.
@@ -854,7 +921,6 @@ impl Search {
         self: &Arc<Self>,
         key: &[u8],
         workspace: &Workspace<'_>,
-        words: Vec<String>,
         ask: &Ask<'_>,
     ) -> Result<Recalled, SearchError> {
         let loaded = match ask.fresh {
@@ -869,9 +935,11 @@ impl Search {
                 (ready.view, ready.fetched)
             }
         };
-        let (limit, from) = (ask.limit, Arc::clone(&view));
+        let (limit, now, from) = (ask.limit, ask.now, Arc::clone(&view));
+        let (said, pasted) = (ask.said.to_owned(), ask.pasted.to_owned());
+        let filter = ask.filter.clone();
         let (mut found, mut batch) = blocking(move || {
-            let mut found = from.recall(words)?;
+            let mut found = from.recall(&said, &pasted, &filter, now)?;
             let batch = found.next(limit, CHECKED_AT_ONCE)?;
             Ok((found, batch))
         })
@@ -909,7 +977,8 @@ impl Search {
                     // Every push to the group moves its facts: read what they say now.
                     Some(_) => {
                         facts_read += 1;
-                        matches!(workspace.facts(group).await?, Some((_, GroupState::Live)))
+                        let facts = workspace.facts(group).await?;
+                        matches!(facts, Some((_, GroupState::Live(_))))
                     }
                 };
                 if live {
@@ -1205,10 +1274,12 @@ impl Search {
         let mut late = false;
         loop {
             // Before each batch, also the first: every call would add one to an index over the limit.
-            // What the first batch takes out does not count.
+            // A text that the first batch takes out or replaces does not count.
             let index = held.index();
             let (documents, text_bytes) = index.stored();
-            let text_bytes = text_bytes - index.text_bytes(done.gone.iter().chain(&done.old));
+            let unread = done.unread.iter().map(|text| &text.id);
+            let replaced = done.gone.iter().chain(&done.old).chain(unread);
+            let text_bytes = text_bytes - index.text_bytes(replaced);
             if text_bytes > self.limits.text_bytes {
                 let documents = documents - done.gone.len();
                 return Err(held.refuse(done.marker, documents, text_bytes));
