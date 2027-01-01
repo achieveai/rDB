@@ -73,6 +73,13 @@ pub(crate) fn is_common(word: &str) -> bool {
     is_in(COMMON, word)
 }
 
+/// Whether a common word is `beginning`, in lower case, or begins so.
+pub(crate) fn begins_common(beginning: &str) -> bool {
+    let first = COMMON.partition_point(|word| *word < beginning);
+    let word = COMMON.get(first);
+    word.is_some_and(|word| word.starts_with(beginning))
+}
+
 #[cfg(test)]
 #[config_log_macros::retcd_test]
 fn the_lists_are_in_order() {

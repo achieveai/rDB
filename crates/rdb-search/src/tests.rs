@@ -1700,8 +1700,10 @@ fn a_typed_search_answers_nothing_that_went_before_its_last_look() {
 
 /// An answer says that it guessed, and whether a limit left out a guess, and so does the log line.
 /// No event names a word, typed or stored. What was removed is no guess any more, and does not
-/// count for the limit. Nothing shown counts nothing.
-/// Cuts: `guesses_cut` left out of the answer, and of the log line; removed texts counted.
+/// count for the limit. Nothing shown counts nothing. While somebody types, the last word may be
+/// the beginning of one, which is no guess; once they are done, it is a whole word.
+/// Cuts: one of the two calls reads the words as the other does; `guesses_cut` left out of the
+/// answer, and of the log line; removed texts counted.
 /// Integration (~1 s): one database of three nodes.
 #[retcd_test]
 fn an_answer_says_that_it_guessed_and_names_no_word() {
@@ -1711,10 +1713,18 @@ fn an_answer_says_that_it_guessed_and_names_no_word() {
     let logged = tracing_subscriber::registry().with(events.clone());
     let logged = tracing::Dispatch::new(logged);
     // The hits that fit by a guess, `matched`, `groups` and `guesses_cut`.
-    let search = |words: &'static str| {
+    let search = |words: &'static str, typing: bool| {
         let (t, events, logged) = (&t, &events, logged.clone());
         async move {
-            let answer = t.query(words, LONG).with_subscriber(logged).await;
+            let all = Filter::default();
+            let answer = if typing {
+                let answer = t
+                    .search
+                    .query_while_typing(&t.db, 1, words, &all, 100, LONG);
+                answer.with_subscriber(logged).await
+            } else {
+                t.query(words, LONG).with_subscriber(logged).await
+            };
             let answer = answer.expect("an answer");
             let all = lock(&events.0).join("\n");
             for word in [words, "receipt", "fence", "zorka"] {
@@ -1741,15 +1751,17 @@ fn an_answer_says_that_it_guessed_and_names_no_word() {
         ];
         let documents: Vec<_> = zorks.chain(others).collect();
         t.push(G, &documents).await.expect("a push");
-        assert_eq!(search("recipt").await, (1, 1, 1, false));
-        assert_eq!(search("fire quartz").await, (0, 0, 0, false));
+        assert_eq!(search("recipt", false).await, (1, 1, 1, false));
+        assert_eq!(search("fire quartz", false).await, (0, 0, 0, false));
         // The fence, too, holds one word as typed.
-        assert_eq!(search("anna recipt").await, (1, 2, 1, false));
+        assert_eq!(search("anna recipt", false).await, (1, 2, 1, false));
+        assert_eq!(search("receip", true).await, (0, 1, 1, false));
+        assert_eq!(search("receip", false).await, (1, 1, 1, false));
         // 21 close words, in texts of one group.
-        assert_eq!(search("zork").await, (1, 20, 1, true));
+        assert_eq!(search("zork", false).await, (1, 20, 1, true));
         t.remove(G, &["a", "paid"]).await.expect("a removal");
-        assert_eq!(search("zork").await, (1, 20, 1, false));
-        assert_eq!(search("recipt").await, (0, 0, 0, false));
+        assert_eq!(search("zork", false).await, (1, 20, 1, false));
+        assert_eq!(search("recipt", false).await, (0, 0, 0, false));
     });
 }
 
@@ -1829,30 +1841,62 @@ fn a_group_missed_beside_a_change_is_told_and_found_next() {
     });
 }
 
-/// A group of more texts than one look asks for does not hide the next group. And a push between
-/// two looks drops a hit that the first did not reach: the answer says `behind`.
-/// Integration (~1 s): one database of three nodes, 121 short texts.
+/// The look at the store takes the best text of each group first, so the many texts of one group do
+/// not hide the next group, and cost no second look. What went without a word to the index takes
+/// more looks, and the answer is as if it had never been there: the next best of its group counts
+/// at its own place, before or after the other groups. And a push between two looks drops a hit
+/// that the first did not reach: the answer says `behind`.
+/// One cut each: the next 100 texts, whatever their groups; only the best of each group; hits in
+/// the order in which the looks found them; a look past the best of a group that has to wait;
+/// `behind` of the first look only.
+/// Integration (~1 s): one database of three nodes, 127 short texts.
 #[retcd_test]
 fn a_push_between_two_looks_is_told_too() {
     let world = World::open(1, LIMITS);
-    let t = world.tenant("app");
+    let (t, other) = (world.tenant("app"), world.tenant("other"));
+    let events = Events::default();
+    let logged = tracing_subscriber::registry().with(events.clone());
+    let logged = tracing::Dispatch::new(logged);
+    // The groups found, in order, and `behind`.
+    let find = async |t: &Tenant, texts: usize, typed: bool, limit: usize| {
+        let filter = Filter::default();
+        let (ids, behind): (Vec<_>, _) = if typed {
+            let answer = t.search.query(&t.db, 1, "alpha", &filter, limit, LONG);
+            let answer = answer.await.expect("an answer");
+            assert_eq!((answer.matched, answer.groups), (texts, 3));
+            let ids = answer.hits.into_iter().map(|hit| hit.id);
+            (ids.collect(), answer.behind)
+        } else {
+            let ask = Ask {
+                said: "alpha",
+                pasted: "",
+                filter: &filter,
+                now: 0,
+                limit,
+                fresh: Fresh::Now,
+            };
+            let recalled = t.search.recall(&t.db, 1, &ask, LONG).await;
+            let recalled = recalled.expect("an answer");
+            let ids = recalled.hits.into_iter().map(|hit| hit.id);
+            (ids.collect(), recalled.behind)
+        };
+        let groups = ids.iter().map(|id| char::from(id[0]));
+        (groups.collect::<String>(), behind)
+    };
+    // Deleted past the helpers: no search is told.
+    let lose = async |t: &Tenant, id: Bytes| {
+        let deleted = t.db.write(1, id, Change::Delete, None).await;
+        deleted.expect("a delete past the helpers");
+    };
+    let key = |group: u8, rest: &str| text_key(&[&[group; 16][..], rest.as_bytes()].concat());
     world.on(async {
         let many: Vec<_> = (0..120)
-            .map(|n| document(&format!("{n}"), "alpha"))
+            .map(|n| document(&format!("{n:03}"), "alpha"))
             .collect();
         t.push([b'm'; 16], &many).await.expect("a push");
+        t.push([b'k'; 16], &many[..1]).await.expect("a push");
         let one = [document("a", "alpha and more")];
         t.push([b'o'; 16], &one).await.expect("a push");
-        // The groups found, and `behind`.
-        let typed = || async {
-            let answer = t.query("alpha", LONG).await.expect("an answer");
-            assert_eq!((answer.matched, answer.groups), (121, 2));
-            (answer.hits.len(), answer.behind)
-        };
-        let recall = || async {
-            let recalled = t.recall("alpha").await.expect("an answer");
-            (recalled.hits.len(), recalled.behind)
-        };
         let between = || {
             let (pusher, one, rt) = (t.clone(), one.clone(), tokio::runtime::Handle::current());
             at("hits_checked", 1, move || {
@@ -1860,11 +1904,65 @@ fn a_push_between_two_looks_is_told_too() {
                 pushed.expect("the same text again");
             })
         };
-        assert_eq!(typed().await, (2, false));
-        assert_eq!(typed().with_subscriber(between()).await, (1, true));
-        assert_eq!(typed().await, (2, false));
-        assert_eq!(recall().with_subscriber(between()).await, (1, true));
-        assert_eq!(recall().await, (2, false));
+        // The answer, and what each look asked for.
+        let looks = async |typed: bool, limit: usize| {
+            let found = find(&t, 122, typed, limit)
+                .with_subscriber(logged.clone())
+                .await;
+            let looks = events.take("hits_checked").into_iter().map(|line| {
+                let texts = line.split_once("texts=").expect("a count").1;
+                texts.split(" facts").next().expect("a count").to_owned()
+            });
+            (found.0, found.1, looks.collect::<Vec<_>>().join(", "))
+        };
+        let answer = |groups: &str, looks: &str| (groups.to_owned(), false, looks.to_owned());
+        for typed in [true, false] {
+            assert_eq!(looks(typed, 100).await, answer("kmo", "100 groups=3"));
+        }
+        lose(&t, key(b'k', "000")).await;
+        for typed in [true, false] {
+            let two = find(&t, 122, typed, 2).await;
+            assert_eq!(two, ("mo".to_owned(), false));
+            let missed = find(&t, 122, typed, 2).with_subscriber(between()).await;
+            assert_eq!(missed, ("m".to_owned(), true));
+            let two = looks(typed, 2).await;
+            assert_eq!(two, answer("mo", "100 groups=2, 1 groups=1"));
+        }
+        // The first look finds the other group, the second the 111th text of this one.
+        for document in &many[..110] {
+            let rest = std::str::from_utf8(&document.rest).expect("a number");
+            lose(&t, key(b'm', rest)).await;
+        }
+        for typed in [true, false] {
+            let all = looks(typed, 100).await;
+            assert_eq!(all, answer("mo", "100 groups=3, 22 groups=1"));
+        }
+
+        // In this order: a, b, c, a.
+        let first = [
+            document("1", "alpha"),
+            document("2", "alpha red wire fence"),
+        ];
+        other.push([b'a'; 16], &first).await.expect("a push");
+        for (group, said) in [(b'b', "alpha red"), (b'c', "alpha red wire")] {
+            let pushed = other.push([group; 16], &[document("1", said)]).await;
+            pushed.expect("a push");
+        }
+        for typed in [true, false] {
+            assert_eq!(find(&other, 4, typed, 2).await, ("ab".to_owned(), false));
+        }
+        for (lost, limits) in [
+            (key(b'a', "1"), [(1, "b"), (2, "bc"), (3, "bca")]),
+            (facts_key(&[b'b'; 16]), [(1, "c"), (2, "ca"), (3, "ca")]),
+        ] {
+            lose(&other, lost).await;
+            for (limit, want) in limits {
+                for typed in [true, false] {
+                    let found = find(&other, 4, typed, limit).await;
+                    assert_eq!(found, (want.to_owned(), false), "{limit}, typed: {typed}");
+                }
+            }
+        }
 
         // Nothing fits what is loaded, and it is still told.
         let new = [document("a", "omega")];
@@ -1872,6 +1970,102 @@ fn a_push_between_two_looks_is_told_too() {
         let held = t.recall_with("omega", Fresh::Held, LONG).await;
         let held = held.map(|held| (held.hits.len(), held.behind));
         assert_eq!(held, Ok((0, true)));
+    });
+}
+
+/// The many texts of a group are all gone, and a recall that does not wait finds them in what is
+/// loaded. Of a deleted group it reads the facts, and looks at no more of its texts. A group that
+/// is still there can have one left, so it looks at all; but it reads the facts once, and each id
+/// once from the index. A group with one text is not asked for its facts: there is nothing to save.
+/// What was read holds until the facts move again: a group hidden between two looks is not shown.
+/// One cut each: the facts not read for a group with no text left; read again in each look; read
+/// also when no text waits; held when they moved; ids read again in each look.
+/// Integration (~1 s): one database of three nodes, 755 short texts.
+#[retcd_test]
+fn a_long_group_that_is_gone_costs_one_look_and_no_id_is_read_twice() {
+    let world = World::open(1, LIMITS);
+    let many: Vec<_> = (0..300)
+        .map(|n| document(&format!("{n}"), "alpha"))
+        .collect();
+    let one = [document("a", "alpha and more")];
+    // The groups found in what is loaded, in order, and `behind`.
+    let held = async |t: &Tenant, limit: usize| {
+        let ask = Ask {
+            said: "alpha",
+            pasted: "",
+            filter: &Filter::default(),
+            now: 0,
+            limit,
+            fresh: Fresh::Held,
+        };
+        let held = t.search.recall(&t.db, 1, &ask, LONG).await;
+        let held = held.expect("an answer");
+        let groups = held.hits.iter().map(|hit| char::from(hit.id[0]));
+        (groups.collect::<String>(), held.behind)
+    };
+    world.on(async {
+        for (app, deleted, looks) in [
+            ("deleted", true, [(10, 1), (1, 2)]),
+            ("again", false, [(10, 4), (1, 4)]),
+        ] {
+            let t = world.tenant(app);
+            let push_many = async || {
+                for some in many.chunks(150) {
+                    t.push([b'm'; 16], some).await.expect("150 texts");
+                }
+            };
+            push_many().await;
+            for group in *b"op" {
+                t.push([group; 16], &one).await.expect("a push");
+            }
+            assert_eq!(t.recalled("alpha").await.len(), "m0 oa pa".len());
+            if deleted {
+                t.delete_group([b'm'; 16]).await.expect("cleared");
+            } else {
+                push_many().await;
+            }
+            t.push([b'p'; 16], &one).await.expect("the same again");
+
+            for (limit, looks) in looks {
+                let events = Events::default();
+                let logged = tracing_subscriber::registry().with(events.clone());
+                let held = held(&t, limit).with_subscriber(logged).await;
+                assert_eq!(held, ("o".to_owned(), true), "{app}");
+                let checks = events.take("hits_checked");
+                let count = |field: &str| {
+                    let counts = checks.iter().map(|line| {
+                        let count = line.split_once(field).expect("a count").1;
+                        let count = count.split(' ').next().expect("a number");
+                        count.parse::<usize>().expect("a number")
+                    });
+                    counts.collect::<Vec<_>>()
+                };
+                assert_eq!(checks.len(), looks, "{app}: {checks:?}");
+                assert_eq!(count("facts_read=").iter().sum::<usize>(), 1, "{checks:?}");
+                assert_eq!(count("ids_read=").last(), Some(&302), "{checks:?}");
+            }
+        }
+
+        // The first look sees that the group is there, and the second one of its texts.
+        let t = world.tenant("hidden");
+        t.push([b'm'; 16], &many[..150]).await.expect("150 texts");
+        t.push([b'o'; 16], &one).await.expect("a push");
+        t.recalled("alpha").await;
+        let first = t.recall_with("alpha", Fresh::Held, LONG).await;
+        let first = first.expect("an answer").hits[0].id.clone();
+        let mut again = many[..150].to_vec();
+        again.sort_by(|a, b| a.rest.cmp(&b.rest));
+        assert_eq!(&first[16..], &again[0].rest[..], "in this order");
+        t.push([b'm'; 16], &again[..120]).await.expect("the same");
+        assert_eq!(held(&t, 10).await, ("mo".to_owned(), true));
+        // What `delete_group` writes first.
+        let deleted = hex("FF 01 A1 67 64 65 6C 65 74 65 64 F5");
+        let (hider, rt) = (t.clone(), tokio::runtime::Handle::current());
+        let between = at("hits_checked", 1, move || {
+            rt.block_on(hider.raw(facts_key(&[b'm'; 16]), &deleted));
+        });
+        let hidden = held(&t, 10).with_subscriber(between).await;
+        assert_eq!(hidden, ("o".to_owned(), true));
     });
 }
 

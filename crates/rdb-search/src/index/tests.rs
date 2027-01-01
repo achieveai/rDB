@@ -80,8 +80,13 @@ fn found(index: &WorkspaceIndex, query: &str) -> Vec<(String, u64)> {
 /// What somebody who types `query` with `filter` sees, in order: each id and its fit, the scores,
 /// and whether a limit left out a guess.
 fn fits(index: &WorkspaceIndex, query: &str, filter: &Filter) -> (String, Vec<f32>, bool) {
+    shown(index, &words_of(query), filter)
+}
+
+/// As [`fits`], of the words that somebody typed.
+fn shown(index: &WorkspaceIndex, words: &[Word], filter: &Filter) -> (String, Vec<f32>, bool) {
     let view = Arc::new(index.view(None, false));
-    let typed = Arc::clone(&view).search(&words_of(query), filter);
+    let typed = Arc::clone(&view).search(words, filter);
     let typed = typed.expect("a search");
     let hits = typed.ranking.found.map(|(score, at, fit)| {
         let hit = view.hit(score, at).expect("a hit");
@@ -565,6 +570,95 @@ fn the_guesses_tried_depend_on_living_texts_alone() {
             .for_each(|hit| *hit = hit.split(' ').next().expect("an id"));
         ids.sort_unstable();
         assert_eq!((&ids.join(" ")[..], found.2), (want, cut), "{query:?}");
+    }
+}
+
+/// What shows while somebody types: the last word may be only the beginning of one. It waits while
+/// it says too little, never counts as a mistake, and a stored word still stands for one typed
+/// word.
+/// One cut each: no beginning looked for, or also after a space; one letter more and less; a wait
+/// for no common word, or for a name, or for the only word; one letter alone is a beginning; common
+/// words found beside other words; the stored words of a finished word, or those a guess stands
+/// for, counted for the unfinished one; a word typed again counted again; a waiting word that lifts
+/// nothing, or that counts beside common words only; what counts less for the order, and counted
+/// once; a guess for the unfinished word.
+#[retcd_test]
+fn the_last_word_may_be_only_the_beginning_of_one() {
+    let mut index = new_index();
+    let batch = [
+        ("tandem", "red tandem bicycle"),
+        ("blue", "blue bicycle"),
+        ("wine", "red wine"),
+        ("cat", "lost cat"),
+        ("books", "catalogue of books"),
+        ("invoice", "invoice 4471"),
+        ("receipt", "receipt from john"),
+        ("a plan", "plan with an end"),
+        ("plan b", "plan b at the end"),
+        ("about", "what was it about"),
+        ("tyres", "new tyres"),
+        ("paper", "newspaper"),
+        ("box", "lamp for somebody"),
+        ("painted", "painted"),
+        ("painter", "painter"),
+        ("son", "son of Will"),
+        ("willow", "willow"),
+        ("lina", "Lina called"),
+        ("lena", "Lena swims"),
+        ("signed", "Contract signed in May"),
+        ("boat", "Jack called about the boat"),
+        ("smith", "jack smith"),
+    ];
+    let mut batch = Vec::from(batch.map(|(id, said)| tagged(id, said, b"ws:a")));
+    batch.push(tagged("gone", "red bicycle", b"ws:a"));
+    batch.push(tagged("other", "red bicycle", b"ws:b"));
+    index.apply(&[], batch).expect("a batch");
+    let gone = [Bytes::from("gone")];
+    assert_eq!(index.apply(&gone, Vec::new()).expect("a removal"), 1);
+    let while_typing = |words: &str| shown(&index, &words_so_far(words), &of_a());
+    for (words, want) in [
+        ("red b", "wine All, tandem All"),
+        ("red bi", "wine All, tandem All"),
+        ("red bic", "tandem All"),
+        ("red bic ", "wine Weak, tandem Weak"),
+        ("red zeb", "wine Weak, tandem Weak"),
+        ("the bic", "blue All, tandem All"),
+        ("cat", "cat All, books All"),
+        ("cat ", "cat All"),
+        ("447", "invoice All"),
+        // Two letters, and one that is a word.
+        ("bi", ""),
+        ("b", "plan b All"),
+        // `fro` can become `from`. `Som` is a name, and that `somebody` is none.
+        ("receipt fro", "receipt All"),
+        ("receipt som", "receipt All"),
+        ("lamp Som", "box Weak"),
+        ("about Will", "son All, willow All"),
+        // Two common words: as any search of these alone.
+        ("about will", "about All, boat All"),
+        ("new", "tyres All, paper All"),
+        ("wha", "about All"),
+        // The letter counts for nothing, but for the order.
+        ("plan b", "plan b All, a plan All"),
+        ("what about the", "about All"),
+        // `painted` is the same word, and `painter` another one.
+        ("paint", "painted All, painter All"),
+        ("bicylce", ""),
+        ("bicylce ", "blue Guessed, tandem Guessed"),
+        ("recipt joh", "receipt Guessed"),
+        ("lena lin", "lena Weak, lina Weak"),
+        ("contract jack con", "smith Weak, signed Weak, boat Weak"),
+        ("jack smith jack", "smith All"),
+    ] {
+        assert_eq!(while_typing(words).0, want, "{words:?}");
+    }
+    assert_eq!(while_typing("what about the"), while_typing("what about "));
+    assert_eq!(while_typing(""), fits(&index, "", &of_a()), "nothing typed");
+    // Nothing else begins so, or only its plural: the same score as the finished word, to the last
+    // bit.
+    for words in ["boat", "books", "painted", "tyre"] {
+        let finished = fits(&index, words, &of_a());
+        assert_eq!(while_typing(words), finished, "{words:?}");
     }
 }
 

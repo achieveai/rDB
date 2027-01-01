@@ -1,7 +1,7 @@
 //! [`WorkspaceIndex`]: one workspace's words, in memory. The only file that names Tantivy types.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ use tantivy::{
     ReloadPolicy, Searcher, SegmentReader, TantivyDocument, Term, TERMINATED,
 };
 
-use crate::common::{is_common, is_in, ASKING, SUBJECTS};
+use crate::common::{begins_common, is_common, is_in, ASKING, SUBJECTS};
 use crate::stored::{group_of, Group};
 use crate::{Filter, Fit, Hit, SearchError};
 
@@ -76,6 +76,11 @@ const MISSPELLED: usize = 4;
 const MISSPELLED_BYTES: usize = 40;
 /// From this many letters on, two mistakes are forgiven when no stored word is one away.
 const TWO_MISTAKES: usize = 8;
+/// What a stored word counts that the last typed word, not finished yet, is only the beginning of.
+const ONLY_BEGINS: f32 = 0.25;
+/// How many letters an unfinished word has at least that is looked for: every second text has a
+/// word that begins with the usual two.
+const UNFINISHED: usize = 3;
 /// From this many letters on, a guess alone makes a document [`Fit::Weak`]: `boil` finds `oil`.
 const WEAK_GUESS: usize = 6;
 
@@ -116,12 +121,20 @@ pub(crate) struct Word {
     /// It is written as a name inside a sentence: a capital, then a small letter. So `Will` and `Go`
     /// can be one, and `I`, `OK` and the first word of a sentence are none.
     name: bool,
+    /// Somebody still types it, so it may be only the beginning of the word they mean.
+    unfinished: bool,
 }
 
 impl Word {
     /// Whether it tells what a message is about.
     fn tells(&self) -> bool {
         self.name || !is_common(&self.text)
+    }
+
+    /// Whether it, unfinished, says too little to look for: it is short, or can still become a
+    /// common word, which would not count either.
+    fn waits(&self) -> bool {
+        self.text.chars().count() < UNFINISHED || (!self.name && begins_common(&self.text))
     }
 }
 
@@ -142,9 +155,22 @@ pub(crate) fn words_of(message: &str) -> Vec<Word> {
         words.push(Word {
             text: token.text.clone(),
             name,
+            unfinished: false,
         });
     });
     words
+}
+
+/// As [`words_of`], of somebody who still types `words`. The last word is unfinished until
+/// something follows it. But one or two letters alone are a word as typed, for nothing else is.
+pub(crate) fn words_so_far(words: &str) -> Vec<Word> {
+    let mut so_far = words_of(words);
+    let alone = so_far.len() == 1;
+    if let Some(last) = so_far.last_mut() {
+        let open = words.ends_with(char::is_alphanumeric);
+        last.unfinished = open && !(alone && last.text.chars().count() < UNFINISHED);
+    }
+    so_far
 }
 
 /// The words of a message that have one stem. An empty stem: one word that counts only as typed.
@@ -153,6 +179,16 @@ struct Telling {
     words: BTreeSet<String>,
     /// The stored words it may be a misspelling of.
     close: Vec<Telling>,
+    /// It is not finished yet.
+    unfinished: Option<Unfinished>,
+}
+
+/// Which stored words an unfinished word may **not** become, though they begin so.
+struct Unfinished {
+    /// Those with the stem of another word of the query: a stored word stands for one typed word.
+    others: Vec<String>,
+    /// The common ones.
+    no_common: bool,
 }
 
 impl Telling {
@@ -168,6 +204,7 @@ impl Telling {
             stem,
             words,
             close: Vec::new(),
+            unfinished: None,
         });
         telling.collect()
     }
@@ -179,6 +216,7 @@ impl Telling {
             stem: String::new(),
             words: BTreeSet::from([word]),
             close: Vec::new(),
+            unfinished: None,
         });
         typed.collect()
     }
@@ -196,8 +234,17 @@ impl Telling {
         (plain && beginning.chars().count() >= 2).then_some(beginning)
     }
 
-    /// The word as typed, when it may be misspelled: not when it has a digit, and not a common one.
+    /// The word as typed, when it is not finished.
+    fn typed_so_far(&self) -> Option<&String> {
+        self.unfinished.as_ref().and(self.words.first())
+    }
+
+    /// The word as typed, when it may be misspelled: not when it has a digit, and not a common one,
+    /// nor one that is not finished.
     fn misspelled(&self) -> Option<&String> {
+        if self.unfinished.is_some() {
+            return None;
+        }
         self.words.iter().find(|word| {
             let digit = word.contains(char::is_numeric);
             let length = word.chars().count() >= MISSPELLED && word.len() <= MISSPELLED_BYTES;
@@ -372,11 +419,18 @@ pub(crate) struct View {
     fields: Fields,
 }
 
+/// A document to look at once more: its place among all that were found, its group, and the hit.
+pub(crate) type Candidate<F> = (usize, Group, Hit, F);
+
 /// The documents a search found, best first, each with its score and `F`, what else the search says
 /// of it. Each id is read only when it is asked for.
 pub(crate) struct Ranking<F> {
     view: Arc<View>,
     found: std::vec::IntoIter<(f32, DocAddress, F)>,
+    /// How many were read from the index, each once: taken from `found`.
+    pub read: usize,
+    /// Those of them that were not handed out yet, of each group that is not settled.
+    waiting: BTreeMap<Group, VecDeque<Candidate<F>>>,
     /// The groups that have their hit, or are no longer there.
     settled: BTreeSet<Group>,
 }
@@ -717,15 +771,38 @@ impl View {
     /// The documents of `passing` that fit `words`, and whether a limit left out a guess. Common
     /// words count only when there is no other, and then as typed. Otherwise they only move the
     /// full matches: letting them score everywhere puts `What was the name of the song` above the
-    /// plumber when somebody asks for the name of the plumber.
+    /// plumber when somebody asks for the name of the plumber. An unfinished word that waits only
+    /// moves them too.
     fn fits(
         &self,
         words: &[Word],
         passing: &[Vec<bool>],
     ) -> Result<(Vec<Fitting>, bool), SearchError> {
         let mut endings = Endings::new();
-        let telling = Telling::of(words.iter().filter(|word| word.tells()), &mut endings);
-        let common = Telling::as_typed(words.iter().filter(|word| !word.tells()));
+        let (last, finished): (Vec<_>, Vec<_>) = words.iter().partition(|word| word.unfinished);
+        let (told, mut common): (Vec<&Word>, Vec<_>) =
+            finished.into_iter().partition(|word| word.tells());
+        let mut telling = Telling::of(told.into_iter(), &mut endings);
+        for word in last {
+            let (stem, alone) = (endings.cut(&word.text), words.len() == 1);
+            if let Some(same) = telling.iter_mut().find(|other| other.stem == stem) {
+                same.words.insert(word.text.clone());
+            } else if alone || !word.waits() {
+                let others = telling.iter().map(|other| other.stem.clone()).collect();
+                telling.push(Telling {
+                    stem,
+                    words: BTreeSet::from([word.text.clone()]),
+                    close: Vec::new(),
+                    unfinished: Some(Unfinished {
+                        others,
+                        no_common: !alone,
+                    }),
+                });
+            } else if !telling.is_empty() {
+                common.push(word);
+            }
+        }
+        let common = Telling::as_typed(common.into_iter());
         let only_common = telling.is_empty();
         let (mut counted, common) = if only_common {
             (common, telling)
@@ -817,10 +894,17 @@ impl View {
         let mut cut = unknown.len() > GUESSED_WORDS;
         // What a word may not be a mistake for: the other words, and what one of them is taken for.
         let mut taken: Vec<_> = counted.iter().map(|word| word.stem.clone()).collect();
+        // And those that the unfinished word stands for.
+        let so_far = counted.iter().find_map(Telling::typed_so_far).cloned();
         for at in unknown.into_iter().take(GUESSED_WORDS) {
             let more;
-            (counted[at].close, more) =
-                self.close_to(&counted[at], &mut taken, passing, endings)?;
+            (counted[at].close, more) = self.close_to(
+                &counted[at],
+                &mut taken,
+                so_far.as_deref(),
+                passing,
+                endings,
+            )?;
             cut |= more;
         }
         if counted.iter().any(|word| !word.close.is_empty()) {
@@ -834,8 +918,13 @@ impl View {
         }
         for at in known {
             let more;
-            (counted[at].close, more) =
-                self.close_to(&counted[at], &mut taken, passing, endings)?;
+            (counted[at].close, more) = self.close_to(
+                &counted[at],
+                &mut taken,
+                so_far.as_deref(),
+                passing,
+                endings,
+            )?;
             cut |= more;
         }
         let wider = self.tally(counted, counted.len(), passing, endings)?;
@@ -843,9 +932,10 @@ impl View {
     }
 
     /// The stored words that `word` may be a misspelling of, those with one stem as one. None whose
-    /// stem is `taken`, and these are then too: a stored word stands for one word of a query. And
-    /// whether there are more than [`CLOSE_WORDS`]. **Only words that a document of `passing`
-    /// holds**: what was removed, or is outside the filter, must not show, not even in an order.
+    /// stem is `taken`, and these are then too: a stored word stands for one word of a query. So
+    /// none either that begins with `so_far`, the unfinished one. And whether there are more than
+    /// [`CLOSE_WORDS`]. **Only words that a document of `passing` holds**: what was removed, or is
+    /// outside the filter, must not show, not even in an order.
     ///
     /// One letter more, less or other is one mistake, and so are two neighbours that changed
     /// places. The closest words, then those in most documents. Never a common one or a digit.
@@ -853,6 +943,7 @@ impl View {
         &self,
         word: &Telling,
         taken: &mut Vec<String>,
+        so_far: Option<&str>,
         passing: &[Vec<bool>],
         endings: &mut Endings,
     ) -> Result<(Vec<Telling>, bool), SearchError> {
@@ -887,14 +978,19 @@ impl View {
                 break;
             }
         }
-        close.retain(|form, _| !taken.contains(&endings.cut(form)));
+        close.retain(|form, _| {
+            let begins = so_far.is_some_and(|so_far| form.starts_with(so_far));
+            !begins && !taken.contains(&endings.cut(form))
+        });
         let cut = close.len() > CLOSE_WORDS;
         let mut close: Vec<_> = close.into_iter().collect();
         close.sort_by(|(a, in_a), (b, in_b)| in_b.cmp(in_a).then(a.cmp(b)));
         close.truncate(CLOSE_WORDS);
-        let close = close
-            .into_iter()
-            .map(|(text, _)| Word { text, name: false });
+        let close = close.into_iter().map(|(text, _)| Word {
+            text,
+            name: false,
+            unfinished: false,
+        });
         let close: Vec<_> = close.collect();
         let close = Telling::of(close.iter(), endings);
         taken.extend(close.iter().map(|word| word.stem.clone()));
@@ -912,6 +1008,8 @@ impl View {
         Ranking {
             view: self,
             found: found.into_iter(),
+            read: 0,
+            waiting: BTreeMap::new(),
             settled: BTreeSet::new(),
         }
     }
@@ -1175,8 +1273,8 @@ impl View {
     }
 }
 
-/// The words in one segment that are `word` with some ending, or that it may be a misspelling of,
-/// and what each counts.
+/// The words in one segment that are `word` with some ending, or that it may be a misspelling or
+/// the beginning of, and what each counts.
 fn forms_of(
     word: &Telling,
     inverted: &InvertedIndexReader,
@@ -1191,6 +1289,25 @@ fn forms_of(
     // As typed.
     for word in &word.words {
         forms.extend(inverted.terms().get(word)?.map(|form| (form, 1.0)));
+    }
+    if let (Some(unfinished), Some(so_far)) = (&word.unfinished, word.typed_so_far()) {
+        let mut stored = inverted.terms().range().ge(so_far).into_stream()?;
+        while stored.advance() && stored.key().starts_with(so_far.as_bytes()) {
+            let form = std::str::from_utf8(stored.key()).unwrap_or_default();
+            // Typed, or one of its endings below. A word with a digit has none, and a user's ids
+            // can be many.
+            let stem = match form.contains(|c: char| c.is_ascii_digit()) {
+                true => form.to_owned(),
+                false => endings.cut(form),
+            };
+            let met = form == so_far || (word.beginning().is_some() && stem == word.stem);
+            if !met
+                && !unfinished.others.contains(&stem)
+                && !(unfinished.no_common && is_common(form))
+            {
+                forms.push((stored.value().clone(), ONLY_BEGINS));
+            }
+        }
     }
     let Some(beginning) = word.beginning() else {
         return Ok(forms);
@@ -1238,31 +1355,61 @@ fn newness(when: Option<i64>, now: i64) -> f32 {
 }
 
 impl<F> Ranking<F> {
-    /// The next best documents of groups that are not settled, until they are of `groups` groups
-    /// or `most` in number. None: there are no more.
+    /// The best document of each of the next best `groups` groups that are not settled. Then, in
+    /// case these are gone, the next best of the same groups, in turn, `most` in all. So the many
+    /// texts of one conversation do not keep the other groups waiting. None: there are no more.
     pub(crate) fn next(
         &mut self,
         groups: usize,
         most: usize,
-    ) -> Result<Vec<(Group, Hit, F)>, SearchError> {
-        let (mut next, mut met) = (Vec::new(), BTreeSet::new());
-        while met.len() < groups && next.len() < most {
+    ) -> Result<Vec<Candidate<F>>, SearchError> {
+        // One more than `most`: so a group that has more shows it, see `waits`.
+        let mut held: usize = self.waiting.values().map(VecDeque::len).sum();
+        while self.waiting.len() < groups || held <= most {
             let Some((score, address, fit)) = self.found.next() else {
                 break;
             };
             let hit = self.view.hit(score, address)?;
             let group = group_of(&hit.id).expect("only a text of a live group is indexed");
+            self.read += 1;
             if !self.settled.contains(&group) {
-                met.insert(group);
-                next.push((group, hit, fit));
+                let waiting = self.waiting.entry(group).or_default();
+                waiting.push_back((self.read, group, hit, fit));
+                held += 1;
             }
         }
+        let best = self.waiting.values().filter_map(VecDeque::front);
+        let mut best: Vec<_> = best.map(|(place, group, ..)| (*place, *group)).collect();
+        best.sort_unstable();
+        // What is worse than the best of a further group waits for that one.
+        let further = best.get(groups).map_or(usize::MAX, |(place, _)| *place);
+        let mut next = Vec::new();
+        loop {
+            let before = next.len();
+            for (_, group) in &best {
+                let waiting = self.waiting.get_mut(group).expect("it has a best one");
+                let better = waiting.front().is_some_and(|(place, ..)| *place < further);
+                if better && next.len() < most {
+                    next.extend(waiting.pop_front());
+                }
+            }
+            if next.len() == before {
+                break;
+            }
+        }
+        self.waiting.retain(|_, waiting| !waiting.is_empty());
         Ok(next)
     }
 
-    /// No more documents of `group`. False: it was settled before.
-    pub(crate) fn settle(&mut self, group: Group) -> bool {
-        self.settled.insert(group)
+    /// Whether more documents of `group` are known than were handed out.
+    pub(crate) fn waits(&self, group: &Group) -> bool {
+        self.waiting.contains_key(group)
+    }
+
+    /// No more documents of `group`.
+    pub(crate) fn settle(&mut self, group: Group) {
+        self.waiting.remove(&group);
+        self.settled.insert(group);
     }
 }
 

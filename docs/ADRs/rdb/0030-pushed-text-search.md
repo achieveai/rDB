@@ -1,9 +1,9 @@
 # ADR-rdb-0030: Pushed-text search — the app stores text in rDB, a throwaway index beside it answers with ids
 
-**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 5, the faster load and typing
-mistakes are built. An unfinished last word is planned. The saved copy of the index was dropped.
+**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 5, the faster load, typing
+mistakes and the unfinished last word are built. The saved copy of the index was dropped.
 **Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slices 2 and 3 added 2026-12-31, slices 4,
-5, the faster load and typing mistakes 2027-01-01
+5, the faster load, typing mistakes and the unfinished last word 2027-01-01
 **Spec:** `docs/rdb/design-specification.md` §3.1 (only the owner serves), §4.3.3 (object namespace),
 §5.1–§5.3 (transactions, visibility), §8.1 and §8.4 (generations, read-only recovery). It amends none.
 
@@ -32,7 +32,7 @@ mistakes are built. An unfinished last word is planned. The saved copy of the in
 | Slice 5 | a typed search box that forgives a missing word, with the same filters | BUILT |
 | Faster load | a returning user's texts are read in bulk, off the owner's thread | BUILT |
 | Typing mistakes | a typed search guesses a word that is close, and says so | BUILT |
-| After that | a typed search finds a last word that is not finished yet | PLANNED |
+| Unfinished word | a call of its own for somebody who still types finds `bicycle` by `bicy` | BUILT |
 
 ## Context
 
@@ -221,7 +221,7 @@ the marker nor the facts. The hit check drops a text deleted that way.
 - `behind`: something was pushed, moved or removed **during** the call. A text may be missing, and the two numbers
   may be off. **A whole group can be missing**, also one with a text that nobody touched: when the group was moved,
   or when its better text went. Searching again shows it. There is no second try inside the call.
-- Only whole words match: `bicy` does not find `bicycle`. Planned: the last word may be unfinished.
+- Only whole words match: `bicy` does not find `bicycle`. For that there is the call below.
 - **Typing mistakes.** Only when no document that passes the filter holds every word that counts:
   1. Words that none of them holds are taken for misspelled: at most 4, the longest first.
   2. If that does not help, the stored ones too, as a mistake may itself be stored somewhere. Only in a question of at
@@ -238,6 +238,25 @@ the marker nor the facts. The hit check drops a text deleted that way.
   which word was guessed.
 - **A correct word that nobody stored can bring up a similar one:** `goat` finds `boat`. So the app must show
   `Guessed` as a guess, and `Weak` as "nothing fits".
+
+**While somebody types, `Search::query_while_typing` (BUILT):**
+
+- As `query`, but the last word may be only the beginning of a stored one: `red bicy` finds the red bicycle. It is
+  unfinished when the text ends in a letter or digit.
+- **A call of its own, so that agents see no change.** They send `red bicycle` without a last space too.
+- **From 3 letters.** In 10,000 pieces of English manuals a usual beginning of 2 letters is in 51% of them, one of 3 in
+  19%.
+- **It waits while it can still become an everyday word:** `receipt fro` keeps the list of `receipt`. But the only word
+  typed does not wait, so `mon` shows Monday.
+- **No new `fit`.** A text with the catalogue is `All` for `cat`. A beginning counts 0.25 in the score, another ending
+  0.5, the word itself 1.
+- It is never taken for a mistake. Finished words before it are. A stored word still stands for one typed word.
+- No limit that cuts: it would drop right texts silently.
+- **What the app does:**
+  - It asks from the third letter on, about 150 ms after the last key, one call at a time for each search box. A call
+    that is dropped runs to its end.
+  - On Enter it calls `query`. If that finds nothing, or its first hit fits worse than the first one that
+    `query_while_typing` gave for the same text, the list stays.
 
 **Recall, `Search::recall` (BUILT):**
 
@@ -267,7 +286,9 @@ the marker nor the facts. The hit check drops a text deleted that way.
 - One hit a group, its best document. Nothing fits: no hit, no error.
 - **The hit check.** One read, `versions_of`, asks for the versions of the hits' texts and facts. A text that
   changed or went is dropped, and so is a hit whose group is no longer live, or got or lost a tag that the filter
-  names. The next best takes its place. Facts that only moved are read again, since every push moves them.
+  names. The next best takes its place. A look asks for the best text of each group first, not for
+  the next 100 texts: else 100 conversations of 50 texts that fit alike need 50 looks. Facts that only
+  moved are read again, since every push moves them.
 - So a moved group can be missing for a moment, even when its old and its new tags both pass. The answer then says
   `behind`.
 - So a remove acknowledged before that look is never returned. One that lands during it can be.
@@ -641,6 +662,40 @@ their own build, and the whole once more.
   135 MB, before 1.3 GB.
 - **Known limit:** when two typed words are close to the same two stored ones, the first takes both. So `kettle wall fall
   lampp gardn` shows `lamp garden hall`, and `kettle hall tall` only below it, as `Weak`.
+
+**The unfinished word.** The searches, and what a person should see at each letter, were written before the build was run.
+300 random searches, typed letter by letter, in each of three stores of 113 and 413 texts, from the third letter on:
+
+| What | Line | `query` at each letter | Now |
+|---|---|---|---|
+| A right text shows, then is not found any more | 0 | | 0 |
+| The first text changes, times a search | none | 1.6 | 0.5 |
+| The first text changes after the right one was first, share of letters | 5% | | 2.7%, 7.3%, 6.3%: **missed** |
+| 48 chosen searches, the right text first at the end | | | 48 |
+| Enter at any letter keeps the right text | | | 98.1% |
+| `query` and recall against the build before | 0 differ | | 0 of 6,480 |
+
+| p50 / p99 in ms, texts of 2 KB | 10,000 | 99,000 |
+|---|---|---|
+| `con`, which 45% of them hold | 5 / 8 to 12 | 66 / 70 |
+| A sentence with an unfinished last word | 2 / 10 | 16 / 104 |
+| `inv`, each text has an id that begins so | 10 / 13 to 14 | 120 / 139 |
+| `inv`, 50 texts a group | 11 / 29 | |
+
+- The line was 20 ms at p99 with 10,000 texts. **Ids that begin alike miss it in two cases, accepted:** 50 texts a group,
+  and beside another user's recalls without a pause, 33 ms. Another user's small recall is not held up.
+- **The hit check was the slow part** with many texts a group, in `query` and recall too. With 50 a group, p50:
+  `inv` 54 to 11 ms, a word that all of 13,600 texts hold 72 to 12 ms. 0 of 10,332 answers changed.
+- **After a long conversation is deleted or pushed again,** a recall that does not wait met each of its texts, 100 a look.
+  Now it asks once whether the conversation is still there, and reads no id twice. p50 in ms, before and now: deleted,
+  10,000 texts 93 and 10, 50,000 texts 453 and 49. All pushed again: 87 and 71, 391 and 290.
+- The worst question found while typing, with 99,000 texts: p50 243 ms, 17 MB. 32 of them at once, without the limit on
+  work at the same time: up to 2.9 s and 696 MB.
+- Beside writers that edit, remove, move and restore: 23,670 searches, nothing removed shown. 138,432 groups that had to
+  be there, none missing without `behind`. All in one process, no node failed.
+- **Known limits:** a mistake in the unfinished word empties the list until a space or Enter. `runn` does not find `run`,
+  `running` does. `poste` puts the scratching post above the poster, until the last letter. `when is the part` shows
+  other texts until `party`. `cycle` does not find `bicycle`.
 
 **The faster load.** 300 users, 889,000 made-up texts, a real restart before each run. "Old folder": restarted 14 times
 without a flatten. Before: slice 5. "Before" is on the fresh folder. Two people ran it; the worse is shown.

@@ -117,7 +117,8 @@ pub struct Hit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Fit {
-    /// It holds every word that counts, or another English ending of it.
+    /// It holds every word that counts, or another English ending of it. In
+    /// [`Search::query_while_typing`], the last word may be only the beginning of the one it holds.
     All,
     /// As `All`, but at least one of the words may be misspelled, and it holds one that is close:
     /// `recipt` finds `receipt`. Show it as a guess. One or two letters may be wrong, see
@@ -765,7 +766,8 @@ impl Search {
     /// all the words, and everyday words such as `work` and `new` do not count: see [`Fit`]. They
     /// only add to the score of those that hold all the others.
     ///
-    /// Only whole words match: `bicy` does not find `bicycle`. There is no query syntax: quotes,
+    /// Only whole words match: `bicy` does not find `bicycle`, but see
+    /// [`Self::query_while_typing`]. There is no query syntax: quotes,
     /// `AND` and the `-` of `-word` have no meaning.
     ///
     /// **Mistakes.** When no document holds all the words, those that none holds are taken for
@@ -807,6 +809,71 @@ impl Search {
         deadline: Duration,
     ) -> Result<Answer, SearchError> {
         let clock = Clock::start(deadline);
+        self.typed(user, space, (words, index::words_of), filter, limit, clock)
+            .await
+    }
+
+    /// As [`Self::query`], for somebody who still types: the last of `words` may be only the
+    /// beginning of the word they mean. `red bicy` finds the red bicycle.
+    ///
+    /// The last word is unfinished when `words` ends in a letter or a digit. With a space or a sign
+    /// after it, the answer is that of [`Self::query`]. An unfinished word matches every word that
+    /// begins with it, which counts less for the order than the word itself, or than that with
+    /// another English ending. **So a document can be [`Fit::All`] that holds only a longer word:
+    /// `cat` finds the catalogue.** It is never taken for a mistake. Finished words are, as in
+    /// [`Self::query`]. Each word of a document still stands for one word of `words`.
+    ///
+    /// An unfinished word of one or two letters, or one that can still become an everyday word, as
+    /// `fro` can, does not count yet: `receipt fro` finds what `receipt` does. Nor does it ever
+    /// find an everyday word. But when it is the only word, it counts from 3 letters on, and finds
+    /// these too.
+    ///
+    /// **When they press Enter, call [`Self::query`].** It finds whole words only, so it can find
+    /// less. If it finds nothing, or its first hit has a worse `fit` than the first one on the
+    /// screen, leave the list on the screen as it is. Compare with the answer for the text **as it
+    /// stands now**, and an empty one loses to every other. Never with an older list that was kept
+    /// because a later answer was empty: else `contarct` keeps what `cont` found, and that hides
+    /// the contracts that [`Self::query`] finds as [`Fit::Guessed`].
+    ///
+    /// Each call is a whole search. Wait until no key was pressed for about 150 ms, and have one
+    /// call at a time for each search box: one that is dropped still runs to its end. For the first
+    /// word, ask from 3 letters on: one letter finds a document with just that letter as a word,
+    /// such as `Plan B`, and the second letter loses it again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::query`].
+    pub async fn query_while_typing(
+        &self,
+        user: &ScopedDb,
+        space: u64,
+        words: &str,
+        filter: &Filter,
+        limit: usize,
+        deadline: Duration,
+    ) -> Result<Answer, SearchError> {
+        let clock = Clock::start(deadline);
+        self.typed(
+            user,
+            space,
+            (words, index::words_so_far),
+            filter,
+            limit,
+            clock,
+        )
+        .await
+    }
+
+    /// The answer to what somebody typed, and how to read its words.
+    async fn typed(
+        &self,
+        user: &ScopedDb,
+        space: u64,
+        (words, read): (&str, fn(&str) -> Vec<Word>),
+        filter: &Filter,
+        limit: usize,
+        clock: Clock,
+    ) -> Result<Answer, SearchError> {
         if words.len() > MAX_QUERY_BYTES {
             return Err(SearchError::Query("the query is over 1024 bytes"));
         }
@@ -814,7 +881,7 @@ impl Search {
         if !(1..=MAX_HITS).contains(&limit) {
             return Err(SearchError::Query("the limit is not 1 to 100"));
         }
-        let typed = index::words_of(words);
+        let typed = read(words);
         if typed.is_empty() && !(words.trim().is_empty() && *filter != Filter::default()) {
             return Err(SearchError::Query(
                 "the query has no word; a filter alone, with nothing typed, is enough",
@@ -1108,6 +1175,8 @@ impl Search {
         let started = Instant::now();
         let mut hits = Vec::new();
         let mut behind = false;
+        // Whether a group whose facts moved is still to be shown, and the version that says so.
+        let mut moved: BTreeMap<Group, (u64, bool)> = BTreeMap::new();
         for look in 0.. {
             let missing = limit - hits.len();
             let batch;
@@ -1120,8 +1189,8 @@ impl Search {
             if batch.is_empty() && look > 0 {
                 break;
             }
-            let groups: BTreeSet<_> = batch.iter().map(|(group, ..)| *group).collect();
-            let texts = batch.iter().map(|(_, hit, _)| text_key(&hit.id));
+            let groups: BTreeSet<_> = batch.iter().map(|(_, group, ..)| *group).collect();
+            let texts = batch.iter().map(|(_, _, hit, _)| text_key(&hit.id));
             let mut ids: Vec<_> = texts.chain(groups.iter().map(facts_key)).collect();
             ids.push(Bytes::from_static(MARKER_ID));
             let read = || workspace.tenant.versions_of(workspace.space, &ids);
@@ -1130,26 +1199,42 @@ impl Search {
             let (texts, facts) = versions.split_at(batch.len());
             let facts: BTreeMap<_, _> = groups.iter().zip(facts).collect();
             let mut facts_read = 0;
-            for ((group, hit, fit), text) in batch.iter().zip(texts) {
-                if *text != Some(hit.version) || !found.settle(*group) {
+            let mut still = BTreeMap::new();
+            for (candidate, text) in batch.iter().zip(texts) {
+                let (_, group, hit, _) = candidate;
+                if *text == Some(hit.version) {
+                    still.entry(group).or_insert(candidate);
+                }
+            }
+            for group in &groups {
+                let hit = still.get(group);
+                // With no text left here it may be gone, and a look at its others in vain.
+                if hit.is_none() && !found.waits(group) {
                     continue;
                 }
-                let live = match facts[group] {
-                    None => false,
-                    Some(version) if view.has_facts(group, *version) => true,
+                let live = match (facts[group], moved.get(group)) {
+                    (None, _) => false,
+                    (Some(version), _) if view.has_facts(group, *version) => true,
+                    (Some(version), Some((at, live))) if at == version => *live,
                     // Every push to the group moves its facts: read what they say now.
-                    Some(_) => {
+                    (Some(_), _) => {
                         facts_read += 1;
-                        match (workspace.facts(group).await?, view.tags_of(group)) {
+                        let now = workspace.facts(group).await?;
+                        let live = match (&now, view.tags_of(group)) {
                             (Some((_, GroupState::Live(now))), Some(then)) => {
-                                filter.takes_alike(then, &now)
+                                filter.takes_alike(then, now)
                             }
                             _ => false,
-                        }
+                        };
+                        moved.extend(now.map(|(version, _)| (*group, (version, live))));
+                        live
                     }
                 };
-                if live {
-                    hits.push((hit.clone(), *fit));
+                if hit.is_some() || !live {
+                    found.settle(*group);
+                }
+                if let (Some((place, _, hit, fit)), true) = (hit, live) {
+                    hits.push((*place, hit.clone(), *fit));
                 }
             }
             tracing::debug!(
@@ -1157,11 +1242,18 @@ impl Search {
                 texts = batch.len(),
                 groups = groups.len(),
                 facts_read,
+                ids_read = found.read,
                 "hits_checked"
             );
+            if hits.len() == limit {
+                break;
+            }
         }
+        // A later look can find a better one: of a group whose best document was gone.
+        hits.sort_by_key(|(place, ..)| *place);
+        let hits = hits.into_iter().map(|(_, hit, fit)| (hit, fit));
         Ok(Checked {
-            hits,
+            hits: hits.collect(),
             behind,
             check: started.elapsed(),
         })

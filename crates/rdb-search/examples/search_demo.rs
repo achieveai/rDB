@@ -42,6 +42,8 @@
 //! | `open` | how many indexes are loaded, and the memory of this process in MiB |
 //! | `idle` | `Search::unload_idle`, then hand the memory back. An index goes 20 minutes after its last search, or 1 minute after its load when it was only warmed |
 //! | `search [WORDS]` | `Search::query`, what a person types into a search box: of each group the best document, as `ID@VERSION FIT score=`. FIT is `All`, `Guessed` (a word may be misspelled), `Most` or `Weak`. `matched` counts the documents that fit, `groups` their groups. `guesses_cut=true`: more than 4 words are in no text, or more than 20 stored words are close to one, and the rest was not tried. `behind=true`: something was pushed or removed during the search, so a text may be missing or counted wrong; search again. No WORDS, and a `filter`: every document that passes, newest first |
+//! | `typing TEXT` | `Search::query_while_typing` after each letter of TEXT, as if somebody types it, a line each: the first 5 hits. Then what Enter shows: `Search::query`, or the list as it is when that finds nothing or fits worse. End TEXT with a space to finish its last word |
+//! | `while TEXT` | one call of `Search::query_while_typing`, printed as by `search` |
 //! | `limit N` | the most groups a later `search` answers, 1 to 100. 100 at the start |
 //! | `list` | the groups and texts stored, read past `Search`, with their tags, dates and marks. `life=` is which life of the group this is: the version of the facts that its last delete or restore replaced. It shows the first 100 of each, and says so when there are more |
 //! | `put ID VALUE` | one plain put, past the helpers. `\xFFfts1\g{G}R` is a text, `\xFFfts2\g{G}` the facts of `G` |
@@ -89,8 +91,8 @@ use rdb_api::{
     StorageOptions, Timeouts, MAX_PAGE,
 };
 use rdb_search::{
-    delete_group, push, remove_documents, restore_group, set_group_tags, Ask, Deleted, Document,
-    Filter, Fresh, Group, PushError, Record, Search, SearchError, FACTS_PREFIX, MAX_HITS,
+    delete_group, push, remove_documents, restore_group, set_group_tags, Answer, Ask, Deleted,
+    Document, Filter, Fresh, Group, PushError, Record, Search, SearchError, FACTS_PREFIX, MAX_HITS,
     TEXT_PREFIX,
 };
 use tokio::task::JoinHandle;
@@ -125,6 +127,9 @@ not know that a car is an automobile.
   6. Remove one:  forget m22
   7. Look for something, as in a search box:  search receipt kitchen
      A search takes a few words. A recall takes a whole message, and more often says nothing.
+  8. See what shows while you type, letter by letter:  typing red bicycle
+     The last word may be only the beginning of one: red bicy finds the red bicycle. A beginning of
+     one or two letters waits, and one that can become an everyday word, such as fro of from.
 
 What to look for: is the right text first? Does it stay quiet when nothing fits?
 
@@ -135,8 +140,8 @@ What search says of each text
   Weak               it has one or two of them, and nothing has more, or only by a guess. It may be
                      something else.
   About 400 everyday words, such as the, work and new, do not count, unless you type nothing else.
-  It looks for whole words: bicy does not find bicycle. Quotes, AND and the - of -word mean
-  nothing. One wrong letter in a word is forgiven, and two in a word of 8 letters or more, when
+  It looks for whole words: bicy finds bicycle only while you type. Quotes, AND and the - of -word
+  mean nothing. One wrong letter in a word is forgiven, and two in a word of 8 letters or more, when
   nothing has all the words as you typed them. Not in words under 4 letters, nor with a digit.
   Of each group, such as one conversation, it shows only the best text. The last line counts all
   texts that fit (matched), and their groups.
@@ -807,7 +812,15 @@ impl Session {
                 let unloaded = unload_idle(&self.search).await?;
                 Ok(format!("unloaded={unloaded} {}", self.loaded()))
             }
-            "search" => self.search(rest, out).await,
+            "search" => {
+                let answer = self.answer(rest, false).await?;
+                self.answered(&answer, out).await
+            }
+            "while" => {
+                let answer = self.answer(rest, true).await?;
+                self.answered(&answer, out).await
+            }
+            "typing" => self.typing(rest, out).await,
             "limit" => {
                 self.limit = number(first)?;
                 Ok(String::new())
@@ -1006,15 +1019,54 @@ impl Session {
         Ok(lines)
     }
 
-    async fn search(&mut self, words: &str, out: &mut Vec<String>) -> Result<String, String> {
+    async fn answer(&mut self, words: &str, typing: bool) -> Result<Answer, String> {
         let started = Instant::now();
         let (user, ws, filter) = (&self.tenant, self.ws, &self.filter);
-        let query = self
-            .search
-            .query(user, ws, words, filter, self.limit, self.deadline);
-        let answer = query.await;
+        let (search, limit, deadline) = (&self.search, self.limit, self.deadline);
+        let answer = if typing {
+            let query = search.query_while_typing(user, ws, words, filter, limit, deadline);
+            query.await
+        } else {
+            search.query(user, ws, words, filter, limit, deadline).await
+        };
         self.queried = Some(started.elapsed());
-        let answer = answer.map_err(search_error)?;
+        answer.map_err(search_error)
+    }
+
+    /// What shows after each letter of `text`, and then after Enter.
+    async fn typing(&mut self, text: &str, out: &mut Vec<String>) -> Result<String, String> {
+        let first = |answer: &Answer| {
+            let hits = answer.hits.iter().take(5);
+            let hits = hits.map(|hit| format!("{} {:?}", shown_document(&hit.id), hit.fit));
+            let hits: Vec<_> = hits.collect();
+            match answer.matched {
+                0 => "nothing".to_owned(),
+                matched => format!("{} matched={matched}", hits.join(", ")),
+            }
+        };
+        let mut on_screen = None;
+        for (at, letter) in text.char_indices() {
+            let so_far = &text[..at + letter.len_utf8()];
+            let shows = match self.answer(so_far, true).await {
+                Ok(answer) => {
+                    let shows = first(&answer);
+                    on_screen = answer.hits.first().map(|hit| hit.fit);
+                    shows
+                }
+                Err(why) => why,
+            };
+            let took = self.queried.take().unwrap_or_default();
+            out.push(format!("  [{so_far}] {shows} {}", ms(took)));
+        }
+        let entered = self.answer(text, false).await?;
+        let fit = entered.hits.first().map(|hit| hit.fit);
+        // `None`, nothing, is worse than any.
+        let keep = on_screen.is_some_and(|shown| fit.is_none_or(|fit| fit > shown));
+        let shows = if keep { ", so the list stays" } else { "" };
+        Ok(format!("Enter: {}{shows}", first(&entered)))
+    }
+
+    async fn answered(&self, answer: &Answer, out: &mut Vec<String>) -> Result<String, String> {
         if self.texts {
             let hits = answer.hits.iter();
             let hits = hits.map(|hit| (&hit.id, format!("{:?}, score {:.2}", hit.fit, hit.score)));
