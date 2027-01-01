@@ -1,8 +1,9 @@
 # ADR-rdb-0030: Pushed-text search — the app stores text in rDB, a throwaway index beside it answers with ids
 
-**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 3 are built; slices 4 and 5 and the
-saved copy are planned.
-**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slices 2 and 3 added 2026-12-31
+**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 4 are built; slice 5 and the saved copy
+are planned.
+**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slices 2 and 3 added 2026-12-31, slice 4
+2027-01-01
 **Spec:** `docs/rdb/design-specification.md` §3.1 (only the owner serves), §4.3.3 (object namespace),
 §5.1–§5.3 (transactions, visibility), §8.1 and §8.4 (generations, read-only recovery). It amends none.
 
@@ -26,7 +27,7 @@ saved copy are planned.
 | Slice 1 | final stored form, push, delete a group, recall with a hit check | BUILT |
 | Slice 2 | catch-up by marker, recall that does not wait, idle unload, warm-up, 8 writers | BUILT |
 | Slice 3 | recall: filters by tag and date, word endings, common words, pasted text, newer first | BUILT |
-| Slice 4 | remove one document, move a group, restore a group. **Before any real data** | PLANNED |
+| Slice 4 | remove one document, move a group, restore a group | BUILT |
 | Slice 5 | a typed search box that forgives a missing word | PLANNED |
 | After that | the saved copy of the index, typing errors | PLANNED |
 
@@ -67,6 +68,7 @@ saved copy are planned.
 | `tags` | text, facts | list of byte strings, in byte order, each once. At most 32, each 1 to 64 bytes. Always there, may be empty |
 | `when` | text | milliseconds since 1970 UTC. Left out when undated |
 | `deleted` | text, facts | the record is a **mark**: what was there is gone, whatever else the map holds |
+| `life` | facts | a whole number: the version of the facts that the last delete or restore replaced. Every other write keeps it. Left out in a group that was never deleted, and in a mark over nothing |
 
 | Example | Value in hex |
 |---|---|
@@ -75,6 +77,8 @@ saved copy are planned.
 | Mark in place of a text | `FF 01  00 00 00 0A  A1  67 64 65 6C 65 74 65 64  F5` |
 | Facts, tag `ws:home` | `FF 01  A1  64 74 61 67 73  81  47 77 73 3A 68 6F 6D 65` |
 | Facts of a deleted group | `FF 01  A1  67 64 65 6C 65 74 65 64  F5` |
+| Facts, tag `ws:home`, life 500 | `FF 01  A2  64 6C 69 66 65  19 01 F4  64 74 61 67 73  81  47 77 73 3A 68 6F 6D 65` |
+| Facts of a deleted group, life 500 | `FF 01  A2  64 6C 69 66 65  19 01 F4  67 64 65 6C 65 74 65 64  F5` |
 | Marker | `FF 01` |
 
 - **How it may grow.** A program keeps a field it does not know and ignores it. So a change that hides or
@@ -104,29 +108,53 @@ So the writes to one group happen one after the other. Facts that did not change
   group**, and a late push is refused, also for a group that never existed. Then clear: delete the texts,
   254 a transaction, each one rewriting the mark only if it is unchanged.
   - A slow clear that goes on after a restore is so refused at its next batch.
+- **`remove_documents`:** as `push`, but each document becomes a mark. So a later push of it is refused.
+  - It asks no questions: an id that was never pushed is blocked too. **A mistyped id is so blocked for good,** until
+    the group is deleted and restored.
+  - It also creates a group that does not exist, with the tags given. A later push does not change those.
+- **`set_group_tags`:** new tags in place of all old ones. It writes the facts and the marker, never a text. So it
+  takes about as long for 5,000 texts as for one. Tags are compared byte for byte.
+  - Two moves that overlap have no order: the last to end wins. So an app moves a group from one place at a time.
+- **`restore_group`:** clear what is left, marks of single documents too, then write live facts over the mark. Until
+  that last write the group is hidden. It comes back empty: the app pushes its texts again.
+- **Each call is for one life of the group: the one it saw when it first looked.** Each delete and each restore begins
+  another life, and `life` tells them apart. A call that tries again and finds another life writes nothing.
+  - **So a restore that still runs cannot undo a delete that said `Cleared`.** The delete writes the mark again even
+    when it finds one. If the restore lands first, the delete says `Restored`, and the group is alive.
+  - Of two deletes at once, one clears and the other says `Unsure`. An app that calls again waits a random 50 ms or
+    more first, longer each time. Without a pause, two callers took the clearing from each other for 12 s and more.
+  - A call that first looks after the restore is taken, also an old one that the app sends late. **So an app ends its
+    old calls before it restores.**
 - **A lost race** starts again from the facts, 5 to 50 ms apart, until the deadline.
-- **The deadline holds** for both calls. No write starts with less than 100 ms left: a shorter deadline is
+- **The deadline holds** for all five calls. No write starts with less than 100 ms left: a shorter deadline is
   always `Busy`, and hides nothing.
 - **An unknown outcome** is sent again as the same request until the deadline, at most 250 ms apart, or until rDB
   no longer knows the write. It cannot land twice: it names the facts version, and the first landing changed that.
   A clearing batch is not sent again: the clearing reads the mark and lists what is left.
+- **A version counts only in the generation it was read in** (section 9). Each write names that generation. When
+  another one rules, rDB refuses it, and the call writes the marker alone and starts again from the facts. The marker
+  first, because right after a recovery a read may still name the old generation.
 - **No room in rDB** (`OVERLOADED`, nothing written) is asked again after 1 to 10 ms, until the deadline.
 
 The app writes these records only through these functions.
 
 ### 4. What the app gets, and what it does (BUILT)
 
-| `push` or `delete_group` answers | Means | The app |
+| A write answers | Means | The app |
 |---|---|---|
-| `Ok` (push) | stored; the next search sees it | nothing |
+| `Ok` | done; a search that starts now goes by it | nothing |
 | `Cleared` | hidden, no text left | nothing |
 | `Hidden` | hidden, but some texts are still stored | calls `delete_group` again. If it never ends, the log's `group_clear_stopped` says what kind of error is in the way |
-| `Restored` | somebody restored the group meanwhile | **does not call again**: that would delete the restored group |
-| `GroupDeleted`, `DocumentDeleted` | nothing written: it was removed | drops the document |
-| `Changed` | not written: another writer changed this document during the call | looks in its own store, pushes again if its text is the newer one |
-| `Busy` | nothing written: the deadline is up; others were faster, or rDB had no room | calls again later. **After a delete: the group is not hidden yet** |
-| `Unsettled` | perhaps written: rDB did not say | pushes the document **as it is now**, never an old copy. A delete: calls it again |
-| `Unreadable` | nothing written: a newer program wrote a record, or it is broken | updates the program |
+| `Restored` | somebody restored the group meanwhile | calls again **only if** the group is deleted in its own store. Else that deletes the restored group |
+| `Unsure` | it was hidden, and texts may still be stored: rDB did not say whether somebody restored it, or another delete took over | the same |
+| `GroupDeleted` | nothing written: the group was deleted, perhaps also restored since | looks in its own store. Deleted there too: drops the call. Alive there: makes the call that fits now, a remove too |
+| `DocumentDeleted` | nothing written: it names the documents that were removed | drops those, pushes the others again |
+| `NoGroup` (move, restore) | nothing written: nobody ever pushed to it | nothing |
+| `NotDeleted` (restore) | the group is open. After a restore without a clear answer: that one got through | nothing |
+| `Changed` | not written: another writer changed the documents it names during the call | looks in its own store, pushes again if its text is the newer one |
+| `Busy` | nothing written: the deadline is up; others were faster, rDB had no room, or it is recovering and can only read | calls again later. **After a delete: the group is not hidden yet.** After a restore: it is still hidden, and the call goes on where it stopped |
+| `Unsettled` | perhaps written: rDB did not say | looks in its own store and makes the call that fits **now**, never the old one |
+| `Unreadable` | nothing written: a newer program wrote a record, or it is broken | updates the program. The way out is `delete_group` |
 | `Invalid` | the call is wrong: no document, one id twice, a bad tag | fixes the call |
 | `Rdb` | rDB refused, for example `TOO_LARGE` | follows `ApiError::retry` |
 
@@ -147,7 +175,8 @@ push one document from one place at a time.
 
 1. Take the user's index. Made under another `OwnerToken` (generation, owner epoch): start empty.
 2. Read the marker. Same version as at the last catch-up: nothing to do.
-3. List the facts, then the texts of only those groups whose facts moved. Read what is new. Drop what is gone.
+3. List the facts, then the texts of only those groups whose facts moved. Read what is new, and again each text
+   whose group has other tags now. Drop what is gone.
 4. Search. Then `Db::still_owner`; false gives `NotOwner`.
 
 Up to 8 pages or index commits run at once, for all users together. **What a write past the helpers adds or
@@ -194,8 +223,10 @@ second look at the store: a write **during** the search may or may not show.
   pass a date.
 - One hit a group, its best document. Nothing fits: no hit, no error.
 - **The hit check.** One read, `versions_of`, asks for the versions of the hits' texts and facts. A text that
-  changed or went is dropped, and so is a hit whose group is no longer live. The next best takes its place.
-  Facts that only moved are read again, since every push moves them.
+  changed or went is dropped, and so is a hit whose group is no longer live, or got or lost a tag that the filter
+  names. The next best takes its place. Facts that only moved are read again, since every push moves them.
+- So a moved group can be missing for a moment, even when its old and its new tags both pass. The answer then says
+  `behind`.
 - So a remove acknowledged before that look is never returned. One that lands during it can be.
 - **It compares words, not meaning.** `car` does not find `automobile`. "When were we in the US?" finds nothing,
   because `us` in capitals is not taken for a name.
@@ -237,6 +268,9 @@ all words matched or only some (`fit`).
 - A delete of something absent, without a version, counts as done, **and the request then needs it to stay
   absent**. With a version: `CONDITION_FAILED`, nothing sent.
 - Only an object that is one record can be deleted this way. A map, set, list or blob: `INVALID_ARGUMENT`.
+- `ScopedDb::txn_with_deletes` can name the generation its versions were read in, `read_in`. In another one:
+  `GENERATION_CHANGED`, nothing sent. The compile that is sent is the one compared, and the kernel refuses it if yet
+  another generation rules when it arrives.
 - On a busy partition the owner cannot confirm "nothing to delete" at once. Then the call reads each object
   first, inside its deadline.
 - An object that holds only the chunks of a never published upload reads as gone. A delete of it is refused
@@ -284,10 +318,22 @@ all words matched or only some (`fit`).
 
 - **A `seq` can be used again** after a recovery that lost writes (`TxnKernel::at_recovery`, ADR-rdb-0010).
   Same id and version prove the same text only under one `OwnerToken`. So a new token rebuilds the index.
-- **Known gap.** A recovery that loses acknowledged writes can reuse a facts version. A push or delete caught
-  between its read and its write could then match another record. It needs four rare things at once. PLANNED
-  in slice 4, before real data: compare the generation of the read with that of the write.
-- Read-only recovery: both searches work and say `recovery_mode: true`. The copy may lack recent writes.
+- **The same number in two generations.** Such a recovery gives the versions of the lost writes out again. Seen in a
+  forced run: an old push read the facts at version 6, three writes were lost, a delete mark got version 6 again, and
+  the push brought the deleted group back. Since slice 4 each write names the generation of its read (section 3),
+  and the same run ends with `GroupDeleted`.
+- **Known limit.** A call also compares versions between its own tries: the life of the group, and whether a document
+  changed. After such a loss these can be equal. By chance mostly, but one order does it each time: a restore runs,
+  the delete's mark is lost, the user deletes again, and the new mark gets the same life. The restore then opens the
+  group. All this must happen within one call, and every copy that had the writes must be lost. Closing it would
+  end harmless calls at every restart of a node, so it stays.
+- Read-only recovery: both searches work and say `recovery_mode: true`. The copy may lack recent writes. **So the
+  five writing calls conclude nothing from it.** They ask again until the deadline, then answer `Busy`. Else a push
+  could be told that a living group is deleted, and the app would drop the text.
+  - `Cleared` needs more: a list of the mark's own generation, not older than the mark, and the facts read once more
+    after it. An empty list of a copy that missed the texts says nothing.
+  - For some seconds after the links are back rDB refuses writes (`PROTECTION_PAUSED`, `LEASE_EXPIRED`). The calls
+    pass that on at once.
 - **A user leaves:** `delete_prefix(space, "")` destroys texts, facts and marks. The app must first stop every
   push for that user, because no mark is left to refuse a late one.
 
@@ -301,7 +347,7 @@ all words matched or only some (`fit`).
 | **An older generation on disk** | reclaim is open (ADR-rdb-0010 O4). **No time limit** |
 | Disk backups | their own life |
 
-A mark holds no text. It stays for good, or until a restore (slice 4).
+A mark holds no text. It stays for good, or until a restore.
 
 ### 10. The saved copy (PLANNED, after slice 5)
 
@@ -357,10 +403,7 @@ The harsh text misses the recall line in every form, the chosen one by 0.7 ms. T
 - **All pushes of one user meet at the marker**, and those of one group at its facts. Many writers of one user
   slow each other down.
 - **Recall slows down with rDB's generation chain.** The numbers of slice 2 below hold for a short chain only.
-- **Slice 4 owes the filter one thing.** Today nothing can change the tags of a group. When something can, the index
-  must read that group's texts again, and the hit check must compare tags. Else a moved text shows under its old
-  tags.
-- **No real data before slice 4:** until then one document cannot be removed for good, only a whole group.
+- **Marks add up.** Each removed document leaves one, and it counts among the 100,000. They go with their group.
 - Search needs the owner's process. Forwarding, the gateway and C# need their own design.
 
 **Changed since the first version of this ADR:** text had been pushed in the row's transaction with `text_put`
@@ -463,8 +506,28 @@ written by someone who knew nothing of the rules. It was used once, on the final
 - At the rate of 1,000 users, on an earlier build of slice 3: recall p99 23.2 ms, at most 118 ms, 0 refused.
 - By hand: 9,295 checks of filters, 8,700 of filters beside writers, and 102,400 recalls beside deletes: none wrong.
 
-**Not measured:** real conversations, languages other than English, a power cut, owner moves between machines, and
-load on a real rEtcd or with several partitions.
+**Slice 4, remove, move and restore.** By hand and by scripts on the same three nodes. Steps 1 to 3 were each tested on
+their own build, and the whole once more.
+
+| What | Tries | Wrong |
+|---|---|---|
+| Recalls beside removes that never pause, with kills and late pushes | 55,800 | 0 |
+| Recalls under the old tags beside moves, with kills and owner moves | 171,813 | 0 |
+| Late calls of an old life, after a restore | 15,305 | 0 changed the group |
+| Answers checked against the whole history of a group | 316,876 | 0, but see the first point |
+| A later delete undone by a restore that still runs | 1,880 | 0. Before a delete wrote its mark again: 60 in 60. 4 deletes said `Restored`, which was true |
+| Calls that wait while rDB recovers, and the links come and go | 5,040 | 0 untrue. None got through: all said that nothing was written |
+
+- **The last test found a fault that the ones before had missed.** In a read-only recovery 11 of 16 calls answered from
+  a copy that lacked acknowledged writes. Now they answer `Busy`.
+- The crash of section 9 was forced in a run with three nodes, with an old push and an old move: `GroupDeleted` each
+  time. Without the generation in the write: `Ok` each time, and the group was open again.
+- A delete or a restore of 5,000 texts takes 0.25 to 0.35 s. The first recall after a move of 5,000 texts takes about
+  0.6 s, because the index reads them again. With a deadline of 20 ms it took 2.5 to 4.1 s of tries.
+- Load of 300 users as above: recall p99 22.6 to 27.2 ms in six runs, and once 38.0, not explained. Line: 50.
+
+**Not measured:** the crash of section 9 with a remove, a delete or a restore, real conversations, languages other
+than English, a power cut, owner moves between machines, and load on a real rEtcd or with several partitions.
 
 ## Decisions
 

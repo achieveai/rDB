@@ -314,7 +314,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for At {
             let (times, step) = &mut *lock(&self.step);
             if *times > 0 {
                 *times -= 1;
-                std::thread::scope(|scope| scope.spawn(step).join().expect("the step"));
+                // The other calls of the runtime go on meanwhile.
+                tokio::task::block_in_place(|| {
+                    std::thread::scope(|scope| scope.spawn(step).join().expect("the step"));
+                });
             }
         }
     }
@@ -353,7 +356,7 @@ impl Tenant {
         let deletes = vec![unmarked(id)];
         let sent: Option<ScopedOk> = self
             .db
-            .txn_with_deletes(self.workspace, Vec::new(), deletes, LONG)
+            .txn_with_deletes(self.workspace, None, Vec::new(), deletes, LONG)
             .await
             .expect("delete");
         assert!(sent.is_some(), "{id} was there");
@@ -427,6 +430,27 @@ impl Tenant {
     async fn stored(&self, id: Bytes) -> Option<Bytes> {
         let got = self.db.get(self.workspace, id).await.expect("a read");
         got.value.map(|(_, value)| value)
+    }
+
+    /// How many groups `filter` lets a recall of "alpha" find, and whether it is behind.
+    async fn passes(&self, filter: &Filter, fresh: Fresh) -> (usize, bool) {
+        let ask = Ask {
+            said: "alpha",
+            pasted: "",
+            filter,
+            now: 0,
+            limit: 10,
+            fresh,
+        };
+        let recalled = self.search.recall(&self.db, self.workspace, &ask, LONG);
+        let recalled = recalled.await.expect("an answer");
+        (recalled.hits.len(), recalled.behind)
+    }
+
+    /// Remove `rests` from `group`.
+    async fn remove(&self, group: Group, rests: &[&str]) -> Result<(), PushError> {
+        let rests: Vec<_> = rests.iter().map(|r| Bytes::from(r.to_string())).collect();
+        remove_documents(&self.db, self.workspace, group, &[], &rests, LONG).await
     }
 
     async fn delete_group(&self, group: Group) -> Result<Deleted, PushError> {
@@ -623,7 +647,7 @@ fn two_pushes_at_once_never_lose_a_text_that_said_ok() {
             for (text, pushed) in texts.into_iter().zip(both(["one"; 2], texts).await) {
                 match pushed {
                     Ok(()) => said_ok.push(text),
-                    Err(PushError::Changed) => changed += 1,
+                    Err(PushError::Changed(_)) => changed += 1,
                     Err(other) => panic!("round {round}: {other:?}"),
                 }
             }
@@ -685,7 +709,7 @@ fn a_push_between_the_two_reads_of_another_is_not_lost() {
             let slower = [document("a", "slower")];
             let pushed = t.push(G, &slower).with_subscriber(between).await;
             assert!(
-                matches!(pushed, Err(PushError::Changed)),
+                matches!(&pushed, Err(PushError::Changed(rests)) if rests[..] == ["a"]),
                 "{case}: {pushed:?}"
             );
             let stored = Record::of_text(&t.stored(text_key(&id("a"))).await.expect("a text"));
@@ -723,9 +747,29 @@ fn a_write_that_would_end_after_the_deadline_is_not_started() {
         assert_eq!(t.found("alpha").await.0, "a");
         let deleted = delete_group(&t.db, 1, G, soon);
         let deleted = deleted.with_subscriber(late("group_hidden")).await;
-        assert!(matches!(deleted, Ok(Deleted::Hidden)), "{deleted:?}");
+        // `Hidden` when the last look at the group got its answer at the very end.
+        assert!(
+            matches!(deleted, Ok(Deleted::Hidden | Deleted::Unsure)),
+            "{deleted:?}"
+        );
         assert!(t.stored(text_key(&id("a"))).await.is_some(), "not cleared");
         assert_eq!(t.found("alpha").await.0, "");
+
+        // Somebody restores the group meanwhile: the answer never says to call again.
+        let group = [b'r'; 16];
+        t.push(group, &documents).await.expect("a push");
+        let facts = t.stored(facts_key(&group)).await.expect("facts");
+        let (restorer, rt) = (t.clone(), tokio::runtime::Handle::current());
+        let restored = at("group_hidden", 1, move || {
+            rt.block_on(restorer.raw(facts_key(&group), &facts));
+            std::thread::sleep(soon);
+        });
+        let deleted = delete_group(&t.db, 1, group, soon);
+        let deleted = deleted.with_subscriber(restored).await;
+        assert!(
+            matches!(deleted, Ok(Deleted::Restored | Deleted::Unsure)),
+            "{deleted:?}"
+        );
     });
 }
 
@@ -842,6 +886,560 @@ fn a_deleted_group_is_hidden_at_once_and_takes_no_late_push() {
     });
 }
 
+/// A removed document is gone from every answer at once, and its neighbour is not. A late push of
+/// removed ones is refused whole and names all of them, also one that was never stored; the message
+/// names none. What is left can be pushed. A remove that is first makes the group, with its tags.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_removed_document_stays_away_and_a_late_push_names_it() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        let documents = ["a", "b", "c", "d"].map(|rest| document(rest, "alpha"));
+        t.push(G, &documents[..3]).await.expect("a push");
+        assert_eq!(t.found("alpha").await.0, "a b c");
+        for again in 1..=2 {
+            t.remove(G, &["d", "a", "c"]).await.expect("a remove");
+            assert_eq!(t.found("alpha").await.0, "b", "{again}");
+            assert_eq!(t.recalled("alpha").await, "tb", "{again}");
+        }
+        let late = t.push(G, &documents).await.expect_err("removed ones");
+        assert!(
+            matches!(&late, PushError::DocumentDeleted(rests) if rests[..] == ["a", "c", "d"]),
+            "{late:?}"
+        );
+        let said = "3 of the documents were removed; nothing was written";
+        assert_eq!(late.to_string(), said);
+        t.push(G, &documents[1..2]).await.expect("the one left");
+        assert_eq!(t.found("alpha").await.0, "b");
+
+        // A mark does not go over a map, and then none of the call is removed.
+        let entry = ElemOp::Put(Value::Text("k".into()), Value::Text("v".into()));
+        let map = Change::Map(vec![entry]);
+        t.db.write(1, text_key(&id("map")), map, None)
+            .await
+            .expect("a map");
+        let refused = t.remove(G, &["b", "map"]).await;
+        assert!(
+            matches!(&refused, Err(PushError::Rdb(refused))
+                if refused.error.kind == ErrorKind::InvalidArgument),
+            "{refused:?}"
+        );
+        assert_eq!(t.recalled("alpha").await, "tb");
+
+        let (group, home) = ([b'n'; 16], [Bytes::from("ws:home")]);
+        let gone = [Bytes::from("a")];
+        let removed = remove_documents(&t.db, 1, group, &home, &gone, LONG).await;
+        assert!(removed.is_ok(), "{removed:?}");
+        t.push(group, &documents[1..2]).await.expect("a push");
+        let facts = Record::of_facts(&t.stored(facts_key(&group)).await.expect("facts"));
+        assert!(
+            matches!(&facts, Record::Live { tags, .. } if tags[..] == home),
+            "{facts:?}"
+        );
+    });
+}
+
+/// A push and a remove of one document meet, each between the other's look and its write. The
+/// remove holds both times, and a push that was not written says why.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_remove_that_meets_a_push_holds() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        let documents = [document("a", "alpha"), document("b", "alpha")];
+        t.push(G, &documents).await.expect("a push");
+        let (other, rt) = (t.clone(), tokio::runtime::Handle::current());
+        let between = at("group_texts_listed", 1, move || {
+            let removed = rt.block_on(other.remove(G, &["a"]));
+            removed.expect("the faster one");
+        });
+        let pushed = t.push(G, &documents).with_subscriber(between).await;
+        assert!(
+            matches!(&pushed, Err(PushError::DocumentDeleted(rests)) if rests[..] == ["a"]),
+            "{pushed:?}"
+        );
+        assert_eq!(t.found("alpha").await.0, "b");
+
+        let (other, rt) = (t.clone(), tokio::runtime::Handle::current());
+        let between = at("group_live", 1, move || {
+            let pushed = rt.block_on(other.push(G, &[document("b", "alpha beta")]));
+            pushed.expect("the faster one");
+        });
+        let removed = t.remove(G, &["b"]).with_subscriber(between).await;
+        assert!(removed.is_ok(), "{removed:?}");
+        assert_eq!(t.found("alpha").await.0, "");
+    });
+}
+
+/// A group that moved is at once gone from under its old tags, also in an answer that does not
+/// wait, and found under the new ones after a catch-up. A later push with the old tags does not
+/// move it back. A field this program does not know stays. No group, or a deleted one: an error.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_moved_group_goes_by_its_new_tags_only() {
+    let limits = Limits {
+        wait: Duration::ZERO,
+        ..LIMITS
+    };
+    let world = World::open(1, limits);
+    let t = world.tenant("app");
+    let [old, new] = ["ws:old", "ws:new"].map(Bytes::from);
+    let under = |tag: &Bytes| Filter {
+        tags: vec![vec![tag.clone()]],
+        ..Filter::default()
+    };
+    let not_new = Filter {
+        not_tags: vec![new.clone()],
+        ..Filter::default()
+    };
+    let move_to = async |group, tag: &Bytes| {
+        set_group_tags(&t.db, 1, group, std::slice::from_ref(tag), LONG).await
+    };
+    world.on(async {
+        // A map of `n: 1` and the old tag.
+        let facts = [&hex("FF 01 A2 61 6E 01 64 74 61 67 73 81 46")[..], &old].concat();
+        t.raw(facts_key(&G), &facts).await;
+        let alpha = [document("a", "alpha")];
+        t.push(G, &alpha).await.expect("a push");
+        assert_eq!(t.passes(&under(&old), Fresh::Now).await, (1, false));
+
+        move_to(G, &new).await.expect("a move");
+        assert_eq!(t.passes(&under(&old), Fresh::Held).await, (0, true));
+        for filter in [&under(&old), &not_new] {
+            assert_eq!(t.passes(filter, Fresh::Held).await.0, 0);
+            assert_eq!(t.passes(filter, Fresh::Now).await, (0, false));
+        }
+        assert_eq!(t.passes(&under(&new), Fresh::Now).await, (1, false));
+
+        let late = push(&t.db, 1, G, std::slice::from_ref(&old), &alpha, LONG).await;
+        late.expect("a late push");
+        assert_eq!(t.passes(&under(&old), Fresh::Now).await, (0, false));
+        assert_eq!(t.passes(&under(&new), Fresh::Now).await, (1, false));
+        let facts = [&hex("FF 01 A2 61 6E 01 64 74 61 67 73 81 46")[..], &new].concat();
+        assert_eq!(t.stored(facts_key(&G)).await.expect("facts"), facts);
+
+        // The filter does not name the tag that is new, so the hit stays.
+        let both = [new.clone(), Bytes::from("x:y")];
+        let moved = set_group_tags(&t.db, 1, G, &both, LONG).await;
+        moved.expect("a move");
+        assert_eq!(t.passes(&under(&new), Fresh::Held).await.0, 1);
+
+        let none = move_to([b'n'; 16], &new).await;
+        assert!(matches!(none, Err(PushError::NoGroup)), "{none:?}");
+        t.delete_group(G).await.expect("deleted");
+        let deleted = move_to(G, &new).await;
+        assert!(
+            matches!(deleted, Err(PushError::GroupDeleted)),
+            "{deleted:?}"
+        );
+    });
+}
+
+/// After a move every text of the group is read again. Recalls with no time for it say `Behind`
+/// and each leaves less to do: in the end all texts are found under the new tag, none by the old.
+/// Integration (~1 s): one database of three nodes, 300 short texts.
+#[retcd_test]
+fn a_move_is_caught_up_with_however_short_the_deadlines_are() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let [old, new] = ["ws:old", "ws:new"].map(Bytes::from);
+    let recall = async |said: &str, tag: &Bytes, deadline| {
+        let filter = Filter {
+            tags: vec![vec![tag.clone()]],
+            ..Filter::default()
+        };
+        let ask = Ask {
+            said,
+            pasted: "",
+            filter: &filter,
+            now: 0,
+            limit: 10,
+            fresh: Fresh::Now,
+        };
+        t.search.recall(&t.db, 1, &ask, deadline).await
+    };
+    world.on(async {
+        for batch in 0..3 {
+            let documents = (0..100).map(|n| document(&format!("{batch}{n:02}"), "alpha"));
+            let mut documents: Vec<_> = documents.collect();
+            documents[99].text = format!("last{batch}");
+            let pushed = push(&t.db, 1, G, std::slice::from_ref(&old), &documents, LONG).await;
+            pushed.expect("100 texts");
+        }
+        let found = recall("last2", &old, LONG).await.expect("an answer");
+        assert_eq!(found.hits.len(), 1);
+        let moved = set_group_tags(&t.db, 1, G, std::slice::from_ref(&new), LONG).await;
+        moved.expect("a move");
+        let mut behind = 0;
+        let caught_up = async {
+            while let Err(error) = recall("last2", &new, Duration::ZERO).await {
+                assert!(matches!(error, SearchError::Behind { .. }), "{error:?}");
+                behind += 1;
+            }
+        };
+        let caught_up = tokio::time::timeout(LONG, caught_up).await;
+        caught_up.expect("each recall gets further");
+        assert!(behind > 0, "no deadline passed");
+        for last in ["last0", "last1", "last2"] {
+            for (tag, hits) in [(&old, 0), (&new, 1)] {
+                let recalled = recall(last, tag, LONG).await.expect("an answer");
+                assert_eq!(recalled.hits.len(), hits, "{last} under {tag:?}");
+            }
+        }
+    });
+}
+
+/// A group is deleted and restored between the look of a call at it and the write of that call. The
+/// call is for the group as it was: it changes nothing in the restored one, and says so. The same
+/// when there was no group at its first look. And a restore does not open a group that was
+/// restored and deleted again while it ran.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_call_that_runs_across_a_restore_changes_nothing() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let [old, new] = ["ws:old", "ws:new"].map(|tag| [Bytes::from(tag)]);
+    world.on(async {
+        let calls = ["push", "first push", "remove", "move", "delete"];
+        for (call, group) in calls.into_iter().zip(1..) {
+            let group = [group; 16];
+            let text = text_key(&[&group[..], b"a"].concat());
+            if call != "first push" {
+                let pushed = t.push(group, &[document("a", "old")]).await;
+                pushed.expect("a push");
+            }
+            let (other, rt, tags) = (t.clone(), tokio::runtime::Handle::current(), new.clone());
+            let between = at("group_facts_read", 1, move || {
+                rt.block_on(async {
+                    let first = other.push(group, &[document("b", "old")]).await;
+                    first.expect("a push");
+                    other.delete_group(group).await.expect("deleted");
+                    let restored = restore_group(&other.db, 1, group, &tags, LONG).await;
+                    restored.expect("restored");
+                    let again = other.push(group, &[document("a", "new")]).await;
+                    again.expect("a push");
+                });
+            });
+            let late = [document("c", "late")];
+            let said = match call {
+                "remove" => t.remove(group, &["a"]).with_subscriber(between).await,
+                "move" => {
+                    let moved = set_group_tags(&t.db, 1, group, &old, LONG);
+                    moved.with_subscriber(between).await
+                }
+                "delete" => {
+                    let deleted = t.delete_group(group).with_subscriber(between).await;
+                    assert!(matches!(deleted, Ok(Deleted::Restored)), "{deleted:?}");
+                    Err(PushError::GroupDeleted)
+                }
+                _ => t.push(group, &late).with_subscriber(between).await,
+            };
+            assert!(
+                matches!(said, Err(PushError::GroupDeleted)),
+                "{call}: {said:?}"
+            );
+            let facts = Record::of_facts(&t.stored(facts_key(&group)).await.expect("facts"));
+            assert!(
+                matches!(&facts, Record::Live { tags, life: Some(_), .. } if tags[..] == new),
+                "{call}: {facts:?}"
+            );
+            let kept = Record::of_text(&t.stored(text).await.expect("its text"));
+            assert!(
+                matches!(&kept, Record::Live { text, .. } if text == "new"),
+                "{call}: {kept:?}"
+            );
+            let late = text_key(&[&group[..], b"c"].concat());
+            assert_eq!(t.stored(late).await, None, "{call}");
+        }
+
+        t.delete_group(G).await.expect("deleted");
+        for life in 1..=2 {
+            let (other, rt) = (t.clone(), tokio::runtime::Handle::current());
+            let between = at("group_cleared", 1, move || {
+                rt.block_on(async {
+                    let restored = restore_group(&other.db, 1, G, &[], LONG).await;
+                    restored.expect("restored");
+                    other.delete_group(G).await.expect("deleted again");
+                });
+            });
+            let late = restore_group(&t.db, 1, G, &old, LONG);
+            let late = late.with_subscriber(between).await;
+            assert!(
+                matches!(late, Err(PushError::GroupDeleted)),
+                "{life}: {late:?}"
+            );
+            let facts = Record::of_facts(&t.stored(facts_key(&G)).await.expect("a mark"));
+            assert!(
+                matches!(facts, Record::Deleted { life: Some(_) }),
+                "{life}: {facts:?}"
+            );
+        }
+        let restored = restore_group(&t.db, 1, G, &old, LONG).await;
+        assert!(restored.is_ok(), "{restored:?}");
+    });
+}
+
+/// A delete of a group that is hidden already, while a restore runs: after its first look, and
+/// after its clearing. The delete wins: the restore opens nothing, and says so. Of two deletes at
+/// once, of a live group and of a hidden one, both end, and neither says `Restored`.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_delete_wins_over_a_running_restore_and_two_deletes_both_end() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let is_marked = async |group| {
+        let facts = Record::of_facts(&t.stored(facts_key(&group)).await.expect("a mark"));
+        matches!(facts, Record::Deleted { .. })
+    };
+    world.on(async {
+        for after in ["group_facts_read", "group_cleared"] {
+            t.push(G, &[document("a", "alpha")]).await.expect("a push");
+            t.hide(G).await;
+            let (other, rt) = (t.clone(), tokio::runtime::Handle::current());
+            let between = at(after, 1, move || {
+                let deleted = rt.block_on(other.delete_group(G));
+                assert!(matches!(deleted, Ok(Deleted::Cleared)), "{deleted:?}");
+            });
+            let opened = restore_group(&t.db, 1, G, &[], LONG);
+            let opened = opened.with_subscriber(between).await;
+            assert!(
+                matches!(opened, Err(PushError::GroupDeleted)),
+                "{after}: {opened:?}"
+            );
+            assert!(is_marked(G).await, "{after}");
+            let opened = restore_group(&t.db, 1, G, &[], LONG).await;
+            assert!(opened.is_ok(), "{after}: {opened:?}");
+        }
+
+        for (after, hidden) in [
+            ("group_facts_read", false),
+            ("group_facts_read", true),
+            ("group_hidden", false),
+        ] {
+            t.push(G, &[document("a", "alpha")]).await.expect("a push");
+            if hidden {
+                t.hide(G).await;
+            }
+            let (other, rt) = (t.clone(), tokio::runtime::Handle::current());
+            let between = at(after, 1, move || {
+                let deleted = rt.block_on(other.delete_group(G));
+                assert!(matches!(deleted, Ok(Deleted::Cleared)), "{deleted:?}");
+            });
+            let deleted = t.delete_group(G).with_subscriber(between).await;
+            assert!(
+                matches!(deleted, Ok(Deleted::Unsure)),
+                "{after}, {hidden}: {deleted:?}"
+            );
+            assert!(is_marked(G).await, "{after}, {hidden}");
+            assert_eq!(t.stored(text_key(&id("a"))).await, None);
+            let opened = restore_group(&t.db, 1, G, &[], LONG).await;
+            assert!(opened.is_ok(), "{after}, {hidden}: {opened:?}");
+        }
+
+        for _ in 0..20 {
+            t.push(G, &[document("a", "alpha")]).await.expect("a push");
+            let both = tokio::join!(t.delete_group(G), t.delete_group(G));
+            let said = [both.0, both.1].map(|deleted| deleted.expect("hidden"));
+            let fits = |deleted| matches!(deleted, Deleted::Cleared | Deleted::Unsure);
+            assert!(said.into_iter().all(fits), "{said:?}");
+            assert!(said.contains(&Deleted::Cleared), "{said:?}");
+            assert_eq!(t.stored(text_key(&id("a"))).await, None);
+            let opened = restore_group(&t.db, 1, G, &[], LONG).await;
+            assert!(opened.is_ok(), "{opened:?}");
+        }
+    });
+}
+
+/// A restore that is stopped halfway: the group stays hidden and the answer says so, never that
+/// nothing was written. The same call then goes on and opens it, empty, with its own tags, and a
+/// removed document is taken again. Of two restores at once one opens the group.
+/// Integration (~1 s): one database of three nodes, 260 short texts.
+#[retcd_test]
+fn a_restore_that_stopped_leaves_the_group_hidden_and_goes_on() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let [mine, theirs] = ["ws:mine", "ws:theirs"].map(|tag| [Bytes::from(tag)]);
+    let tags_now = async || match Record::of_facts(&t.stored(facts_key(&G)).await.expect("facts")) {
+        Record::Live { tags, .. } => Some(tags),
+        _ => None,
+    };
+    world.on(async {
+        for batch in 0..2 {
+            let documents = (0..130).map(|n| document(&format!("{batch}{n:03}"), "alpha"));
+            let documents: Vec<_> = documents.collect();
+            t.push(G, &documents).await.expect("130 texts");
+        }
+        t.remove(G, &["0000"]).await.expect("a remove");
+        // A map in the second batch: it does not fit one record, so the clearing ends there.
+        let map = text_key(&id("zmap"));
+        let entry = ElemOp::Put(Value::Text("k".into()), Value::Text("v".into()));
+        let put = t.db.write(1, map.clone(), Change::Map(vec![entry]), None);
+        put.await.expect("a map");
+        t.hide(G).await;
+
+        let stopped = restore_group(&t.db, 1, G, &mine, LONG).await;
+        let Err(PushError::Rdb(refused)) = stopped else {
+            panic!("{stopped:?}")
+        };
+        for said in [refused.to_string(), PushError::Busy.to_string()] {
+            assert!(said.contains("it goes on where it stopped"), "{said}");
+        }
+        assert!(refused.to_string().contains("still hidden"), "{refused}");
+        assert!(!refused.to_string().contains("wrote nothing"), "{refused}");
+        assert_eq!(t.stored(text_key(&id("0001"))).await, None, "one batch");
+        assert!(t.stored(text_key(&id("1129"))).await.is_some(), "not all");
+        assert_eq!(tags_now().await, None);
+        assert_eq!(t.recalled("alpha").await, "");
+        let late = t.push(G, &[document("a", "alpha")]).await;
+        assert!(matches!(late, Err(PushError::GroupDeleted)), "{late:?}");
+
+        let gone = t.db.write(1, map, Change::Delete, None).await;
+        gone.expect("delete the map");
+        let again = restore_group(&t.db, 1, G, &mine, LONG).await;
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(tags_now().await.as_deref(), Some(&mine[..]));
+        assert_eq!(t.found("alpha").await.1.documents, 0);
+        t.push(G, &[document("0000", "alpha")])
+            .await
+            .expect("again");
+        assert_eq!(t.found("alpha").await.0, "0000");
+
+        t.delete_group(G).await.expect("deleted");
+        let (other, rt, tags) = (t.clone(), tokio::runtime::Handle::current(), theirs.clone());
+        let between = at("group_cleared", 1, move || {
+            let first = rt.block_on(restore_group(&other.db, 1, G, &tags, LONG));
+            first.expect("the faster one");
+        });
+        let second = restore_group(&t.db, 1, G, &mine, LONG);
+        let second = second.with_subscriber(between).await;
+        assert!(matches!(second, Err(PushError::NotDeleted)), "{second:?}");
+        assert_eq!(tags_now().await.as_deref(), Some(&theirs[..]));
+    });
+}
+
+/// A group is restored and filled again while the delete before that still clears: the delete takes
+/// none of the new texts, and says that the group was restored.
+/// Integration (~1 s): one database of three nodes, 300 short texts.
+#[retcd_test]
+fn a_delete_that_still_clears_takes_no_text_of_the_restored_group() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        for batch in 0..2 {
+            let documents = (0..150).map(|n| document(&format!("{batch}{n:03}"), "old"));
+            let documents: Vec<_> = documents.collect();
+            t.push(G, &documents).await.expect("150 texts");
+        }
+        let (other, rt) = (t.clone(), tokio::runtime::Handle::current());
+        let between = at("group_cleared_batch", 1, move || {
+            rt.block_on(async {
+                let restored = restore_group(&other.db, 1, G, &[], LONG).await;
+                restored.expect("restored");
+                let new = ["0000", "1149"].map(|rest| document(rest, "new"));
+                other.push(G, &new).await.expect("a push");
+            });
+        });
+        let deleted = t.delete_group(G).with_subscriber(between).await;
+        assert!(matches!(deleted, Ok(Deleted::Restored)), "{deleted:?}");
+        assert_eq!(t.found("new").await.0, "0000 1149");
+        assert_eq!(t.found("old").await.0, "");
+
+        // Restored after the clearing found nothing more, and before the delete answers.
+        let (other, rt) = (t.clone(), tokio::runtime::Handle::current());
+        let between = at("group_cleared", 1, move || {
+            let restored = rt.block_on(restore_group(&other.db, 1, G, &[], LONG));
+            restored.expect("restored");
+        });
+        let deleted = t.delete_group(G).with_subscriber(between).await;
+        assert!(matches!(deleted, Ok(Deleted::Restored)), "{deleted:?}");
+    });
+}
+
+/// The generation of the partition changes between the look of a call at its group and its write,
+/// so the version it read may stand for another write by now. Every call notices, starts again in
+/// the new generation, and does what it was asked to.
+/// Integration (~1 s): one database of three nodes, and one restarts.
+#[retcd_test]
+fn a_call_that_runs_across_a_new_generation_starts_again() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let tag = [Bytes::from("ws:new")];
+    // The call, and its last event before the write.
+    let calls = [
+        ("push", "group_facts_read"),
+        ("remove", "group_facts_read"),
+        ("move", "group_facts_read"),
+        ("delete", "group_facts_read"),
+        ("clear", "group_batch_listed"),
+        ("restore", "group_cleared"),
+    ];
+    world.on(async {
+        for (call, group) in calls.iter().zip(1..) {
+            let pushed = t.push([group; 16], &[document("a", "alpha")]).await;
+            pushed.expect("a push");
+            if call.0 == "restore" {
+                t.delete_group([group; 16]).await.expect("deleted");
+            }
+        }
+        // Once when every call has looked, and once when they may go on.
+        let meet = Arc::new(std::sync::Barrier::new(calls.len() + 1));
+        let mut running = tokio::task::JoinSet::new();
+        for ((call, last), group) in calls.into_iter().zip(1..) {
+            let (t, group, tag, meet) = (t.clone(), [group; 16], tag.clone(), Arc::clone(&meet));
+            let events = Events::default();
+            let waiting = at(last, 1, move || {
+                meet.wait();
+                meet.wait();
+            });
+            let waiting = waiting.with(events.clone());
+            running.spawn(async move {
+                let run = async {
+                    match call {
+                        "push" => t.push(group, &[document("b", "alpha")]).await,
+                        "remove" => t.remove(group, &["a"]).await,
+                        "move" => set_group_tags(&t.db, 1, group, &tag, LONG).await,
+                        "restore" => restore_group(&t.db, 1, group, &tag, LONG).await,
+                        _ => t.delete_group(group).await.map(|deleted| {
+                            assert!(matches!(deleted, Deleted::Cleared), "{call}: {deleted:?}");
+                        }),
+                    }
+                };
+                let said = run.with_subscriber(waiting).await;
+                assert!(said.is_ok(), "{call}: {said:?}");
+                let noticed = events.take("generation_changed").len();
+                assert!(noticed > 0, "{call} wrote under a version of before");
+            });
+        }
+        let db = t.search.db.clone();
+        let restarted = tokio::task::spawn_blocking(move || {
+            meet.wait();
+            let write = || db.db().put(b"row", b"x", None).map(|ok| ok.generation.0);
+            let before = write().expect("a write");
+            db.db().restart_node(NodeId(3)).expect("restarted");
+            let started = Instant::now();
+            // One without node 3, and one with it again.
+            while !write().is_ok_and(|now| now >= before + 2) {
+                assert!(started.elapsed() < LONG, "no new generation");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            meet.wait();
+        });
+        restarted.await.expect("the restart");
+        while let Some(call) = running.join_next().await {
+            call.expect("every call");
+        }
+        let found = t.query("alpha", LONG).await.expect("an answer");
+        let found: BTreeSet<_> = found
+            .hits
+            .iter()
+            .map(|hit| (hit.id[0], hit.id[16]))
+            .collect();
+        assert_eq!(found, BTreeSet::from([(1, b'a'), (1, b'b'), (3, b'a')]));
+    });
+}
+
 /// Somebody restores the group between two batches of its clearing: the clearing stops, says so,
 /// and the texts it had not reached are found again.
 /// Integration (~1 s): one database of three nodes, 300 short texts.
@@ -926,7 +1524,7 @@ fn records_of_other_programs_are_never_answered_wrongly_nor_written_over() {
         }
         let removed = t.push(G, &[document("mark", "beta")]).await;
         assert!(
-            matches!(removed, Err(PushError::DocumentDeleted)),
+            matches!(removed, Err(PushError::DocumentDeleted(_))),
             "{removed:?}"
         );
         for rest in ["plain", "extra"] {
@@ -939,7 +1537,14 @@ fn records_of_other_programs_are_never_answered_wrongly_nor_written_over() {
         assert_eq!(t.recalled("alpha").await, "ot");
         let unreadable = t.found("nothing").await.1.unreadable;
         assert_eq!(unreadable, 3, "the broken and the newer ones");
-        // A group whose facts nobody can read can still be deleted.
+        // Nor does a restore open a group whose facts nobody can read, or delete its text.
+        let before = t.stored(facts_key(&newer)).await;
+        let refused = restore_group(&t.db, 1, newer, &[], LONG).await;
+        assert!(matches!(refused, Err(PushError::Unreadable)), "{refused:?}");
+        assert_eq!(t.stored(facts_key(&newer)).await, before);
+        let text = text_key(&[&newer[..], b"t"].concat());
+        assert!(t.stored(text).await.is_some(), "its text");
+        // It can still be deleted.
         let deleted = t.delete_group(newer).await;
         assert!(matches!(deleted, Ok(Deleted::Cleared)), "{deleted:?}");
         assert_eq!(t.found("nothing").await.1.unreadable, 2);
@@ -1082,6 +1687,16 @@ fn a_push_with_no_answer_is_sent_again_and_lands_once_or_says_unsettled() {
             assert!(matches!(unknown, Err(PushError::Unsettled)), "{unknown:?}");
         }
         assert!(took < deadline * 5 / 4, "{took:?}");
+
+        // A read after a write with no answer is refused as that write is, `UNKNOWN_OUTCOME`. But
+        // the push whose read it is wrote nothing, and says so.
+        for _ in 0..20 {
+            let Err(PushError::Rdb(refused)) = push(&t.db, 1, G, &[], &second, LONG).await else {
+                panic!("the links are cut")
+            };
+            assert!(refused.error.no_mutation, "{refused}");
+            assert_eq!(refused.error.kind, ErrorKind::Unavailable, "{refused}");
+        }
         heal(&world.db);
     });
 }
@@ -1137,7 +1752,7 @@ fn a_search_finds_exactly_what_is_stored() {
         t.db.put(1, text_key(&id("a")), bytes, None)
             .await
             .expect("bytes that are not UTF-8");
-        t.db.txn_with_deletes(1, Vec::new(), vec![unmarked("b")], LONG)
+        t.db.txn_with_deletes(1, None, Vec::new(), vec![unmarked("b")], LONG)
             .await
             .expect("make room for the map");
         t.db.write(1, text_key(&id("b")), Change::Map(Vec::new()), None)
@@ -2040,6 +2655,16 @@ fn a_search_of_a_read_only_recovery_copy_says_so() {
         assert_eq!((ids.as_str(), answer.recovery_mode), ("a", false));
         let recalled = t.recall("red").await.expect("an answer");
         assert_eq!((recalled.hits.len(), recalled.recovery_mode), (1, false));
+
+        // A recovery that ends in place changes neither the owner nor the marker. The next recall
+        // that catches up says so, with nothing to read.
+        let (_, shared) = lock(&t.search.open).open(&t.db.scope().prefix(1), KEPT);
+        let view = lock(&shared.view).take().expect("loaded");
+        let mut view = Arc::into_inner(view).expect("nobody else has it");
+        view.recovery_mode = true;
+        *lock(&shared.view) = Some(Arc::new(view));
+        let recalled = t.recall("red").await.expect("an answer");
+        assert_eq!((recalled.fetched, recalled.recovery_mode), (0, false));
         for node in [2, 3] {
             let db = t.search.db.clone();
             let promoted = tokio::task::spawn_blocking(move || {
@@ -2063,6 +2688,166 @@ fn a_search_of_a_read_only_recovery_copy_says_so() {
         assert_eq!(answer.matched, 1);
         let recalled = t.recall("red").await.expect("an answer");
         assert_eq!((recalled.hits.len(), recalled.recovery_mode), (1, true));
+    });
+}
+
+/// What a read from a read-only recovery saw lately, of the whole partition.
+async fn recovering(t: &Tenant) -> bool {
+    let marker = t.db.read(1, Bytes::from_static(MARKER_ID), Look::Doc).await;
+    marker.is_ok_and(|read| read.recovery_mode)
+}
+
+/// Node 3 misses what was done last, and then is the owner that can only read. Its copy says of
+/// every group something else than what was acknowledged. Each of the five calls answers `Busy`
+/// there, whatever its group, and says nothing of the group. Once the links are back, everything
+/// acknowledged is still there.
+/// Integration (~8 s): three nodes, and the promote waits for the old owner's grant to end.
+#[retcd_test]
+fn no_call_goes_by_what_a_read_only_recovery_copy_says() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let [restored, deleted, new, mended] = (*b"rdnm").map(|name| [name; 16]);
+    let old = [document("a", "beta"), document("b", "beta")];
+    world.on(async {
+        for group in [restored, deleted] {
+            t.push(group, &old).await.expect("a push");
+        }
+        t.remove(restored, &["a"]).await.expect("a remove");
+        t.delete_group(restored).await.expect("deleted");
+        t.raw(facts_key(&mended), hex("FF 02 A0")).await;
+
+        for node in [1, 2] {
+            t.search.db.db().links().hold(NodeId(node), NodeId(3));
+        }
+        t.delete_group(mended).await.expect("deleted");
+        for group in [restored, mended] {
+            let opened = restore_group(&t.db, 1, group, &[], LONG).await;
+            opened.expect("restored");
+        }
+        for group in [restored, mended, new] {
+            t.push(group, &[document("a", "alpha")])
+                .await
+                .expect("a push");
+        }
+        t.delete_group(deleted).await.expect("deleted");
+
+        let db = t.search.db.clone();
+        let promoted = tokio::task::spawn_blocking(move || {
+            db.db().promote_partition(PartitionId(1), NodeId(3), None)
+        });
+        promoted.await.expect("no panic").expect("promoted");
+        let started = Instant::now();
+        while !recovering(&t).await {
+            assert!(started.elapsed() < LONG, "node 3 does not serve");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut calls = tokio::task::JoinSet::new();
+        for group in [restored, deleted, new, mended] {
+            for call in ["push", "remove", "move", "delete", "restore"] {
+                let (t, wait) = (t.clone(), Duration::from_millis(500));
+                calls.spawn(async move {
+                    let a = [Bytes::from("a")];
+                    let said = match call {
+                        "push" => push(&t.db, 1, group, &[], &[document("a", "late")], wait).await,
+                        "remove" => remove_documents(&t.db, 1, group, &[], &a, wait).await,
+                        "move" => set_group_tags(&t.db, 1, group, &[], wait).await,
+                        "restore" => restore_group(&t.db, 1, group, &[], wait).await,
+                        _ => match delete_group(&t.db, 1, group, wait).await {
+                            Ok(deleted) => panic!("{}: {deleted:?}", char::from(group[0])),
+                            Err(refused) => Err(refused),
+                        },
+                    };
+                    (char::from(group[0]), call, said)
+                });
+            }
+        }
+        let mut wrong = Vec::new();
+        while let Some(said) = calls.join_next().await {
+            let (group, call, said) = said.expect("no panic");
+            if !matches!(said, Err(PushError::Busy)) {
+                wrong.push(format!("{call} {group}: {said:?}"));
+            }
+        }
+        assert!(recovering(&t).await, "it could write meanwhile");
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let said = PushError::Busy.to_string();
+        assert!(!said.contains("still hidden"), "{said}");
+
+        for node in [1, 2] {
+            t.search.db.db().links().heal(NodeId(node), NodeId(3));
+        }
+        // It takes writes again a little later.
+        while let Err(refused) = t.push([b'z'; 16], &[document("z", "alpha")]).await {
+            assert!(started.elapsed() < LONG, "{refused:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let recalled = t.recalled("alpha").await;
+        let found: BTreeSet<_> = recalled.split(' ').collect();
+        assert_eq!(found, BTreeSet::from(["ma", "na", "ra", "zz"]));
+        assert_eq!(t.recalled("beta").await, "");
+    });
+}
+
+/// The mark of a delete lands, and then a copy that misses it, and the texts, answers the list.
+/// Nothing is there, but the texts are on the other nodes. The delete does not say `Cleared` while
+/// one is stored.
+/// Integration (~8 s): three nodes, and the promote waits for the old owner's grant to end.
+#[retcd_test]
+fn a_delete_does_not_go_by_a_list_without_its_mark() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        t.push([b'o'; 16], &[document("o", "beta")])
+            .await
+            .expect("a push");
+        for node in [1, 2] {
+            t.search.db.db().links().hold(NodeId(node), NodeId(3));
+        }
+        t.push(G, &[document("a", "beta")]).await.expect("a push");
+        let (other, rt) = (t.clone(), tokio::runtime::Handle::current());
+        let events = Events::default();
+        let lost = at("group_hidden", 1, move || {
+            let db = other.search.db.db();
+            let promoted = db.promote_partition(PartitionId(1), NodeId(3), None);
+            promoted.expect("promoted");
+            while !rt.block_on(recovering(&other)) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Long enough for the list.
+            let healer = other.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                for node in [1, 2] {
+                    healer.search.db.db().links().heal(NodeId(node), NodeId(3));
+                }
+            });
+        });
+        let lost = lost.with(events.clone());
+        let deleted = t.delete_group(G).with_subscriber(lost).await;
+        let old = lock(&events.0)
+            .iter()
+            .filter(|e| e.contains("list_without_the_mark"))
+            .count();
+        // Reads are refused for a moment while node 3 takes the others in again.
+        let started = Instant::now();
+        let left = loop {
+            match t.db.get(1, text_key(&id("a"))).await {
+                Ok(read) => break read.value,
+                Err(refused) => assert!(started.elapsed() < LONG, "{refused}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // It may say `Unsure`: the partition takes writes again a little after the links are back.
+        let deleted = deleted.expect("hidden");
+        assert!(
+            deleted != Deleted::Cleared || left.is_none(),
+            "`Cleared`, and its text is stored"
+        );
+        assert!(
+            old > 0,
+            "the list came from a copy with the mark: {deleted:?} {left:?} {:#?}",
+            lock(&events.0)
+        );
     });
 }
 

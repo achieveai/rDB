@@ -21,9 +21,15 @@
 //! | `push G R [@DATE] [TAG ..] TEXT` | `rdb_search::push` of document `R` of group `G`. ` ++ R ..` adds another to the same call |
 //! | `newtags [TAG ..]` | the tags a later push gives a group that does not exist yet |
 //! | `forget G` | `delete G`, and an error when there is no `G` |
+//! | `forget G R [++ R ..]` | `rdb_search::remove_documents`: a mark takes the place of each document, also of one that is not there |
+//! | `forget G R [++ R ..] stop` | the same, stopped once the group is there and before a mark is written |
+//! | `move G [TAG ..]` | `rdb_search::set_group_tags`: the tags `G` has from now on, in place of all it had |
+//! | `move G [TAG ..] stop` | the same, stopped once the facts of `G` are read and before they are written |
 //! | `delete G` | `rdb_search::delete_group`: hides the group, then deletes its texts |
 //! | `delete G stop` | the same, stopped after it is hidden and before a text is deleted. The log has no lines of it |
-//! | `write-ms N` | how long each later push and delete may take. 10,000 at the start |
+//! | `restore G [TAG ..]` | `rdb_search::restore_group`: deletes what is left of the deleted `G`, then opens it, empty and with these tags |
+//! | `restore G [TAG ..] stop` | the same, stopped after the deleting and before it is open |
+//! | `write-ms N` | how long each later write of these functions may take. 10,000 at the start |
 //! | `help` | how to try it, in plain words |
 //! | `docs` | push 21 small made-up texts, `D1` to `D21` |
 //! | `remember [@DATE] [TAG ..] TEXT` | push it as a group of its own, with the date of now when none is given |
@@ -36,14 +42,14 @@
 //! | `open` | how many indexes are loaded, and the memory of this process in MiB |
 //! | `idle` | `Search::unload_idle`, then hand the memory back. An index goes 20 minutes after its last search, or 1 minute after its load when it was only warmed |
 //! | `search WORDS` | the documents that hold every word |
-//! | `list` | the groups and texts stored, read past `Search`, with their tags, dates and marks |
+//! | `list` | the groups and texts stored, read past `Search`, with their tags, dates and marks. `life=` is which life of the group this is: the version of the facts that its last delete or restore replaced. It shows the first 100 of each, and says so when there are more |
 //! | `put ID VALUE` | one plain put, past the helpers. `\xFFfts1\g{G}R` is a text, `\xFFfts2\g{G}` the facts of `G` |
 //! | `wipe [PREFIX]` | `ScopedDb::delete_prefix` |
 //! | `ws N`, `tenant APP [SUB]` | go to another workspace or tenant; the same `Search` serves all |
 //! | `par A; B \|\| C; D` | the branches at the same time, each one's commands in order |
 //! | `bg A; B \|\| C; D` | as `par`, but it answers at once, and the lines of the branches come between those of later commands. `reopen` lets the running command of each branch end, and starts none after it |
 //! | `load USERS SECONDS [RATE [RECALLS]]` | made-up users at once, and one table: another user's writes, the owner thread, recalls. RATE: messages a minute of each user, 1 when not given. RECALLS: for each message, 1 to 5, or 3 to 5 when not given. The first run in a folder stores 6 MiB a user. Recalls of a loaded index and of a dropped one are counted apart. It ends with 20 minutes of quiet, until every index is idle, and then users who come back, every second one warmed |
-//! | `reopen` | shut the database down and open the folder again |
+//! | `reopen` | shut the database down and open the folder again. The `filter` stays; `newtags`, `fresh`, `now`, `texts` and `write-ms` are as at the start |
 //! | `promote N` | make node N the owner of partition 1, and wait until it serves |
 //! | `hold A-B`, `heal A-B` | cut and restore the link between two nodes |
 //!
@@ -53,9 +59,10 @@
 //! none.
 //! The log is `<dir>/logs/search_demo.jsonl`; `RUST_LOG` sets its level. It holds no text and no
 //! query. `search_page` and `search_batch` lines show each catch-up, `search_evicted` an index
-//! dropped for space, `recall_checked` each read of a recall's last look, `texts_pushed` and
-//! `group_cleared_batch` each transaction of a push and of a delete, `group_clear_stopped` a delete
-//! that could not go on, and `text_write_resent` a write whose outcome was not known.
+//! dropped for space, `recall_checked` each read of a recall's last look, `texts_pushed`,
+//! `documents_removed`, `group_moved`, `group_cleared_batch` and `group_restored` each transaction
+//! of a push, a removal, a move, a clearing and a restore, `group_clear_stopped` a delete that
+//! could not go on, and `text_write_resent` a write whose outcome was not known.
 
 #[path = "search_demo/load.rs"]
 mod load;
@@ -77,10 +84,10 @@ use rdb_api::{
     StorageOptions, Timeouts, MAX_PAGE,
 };
 use rdb_search::{
-    delete_group, push, Ask, Deleted, Document, Filter, Fresh, Group, Hit, PushError, Record,
-    Search, SearchError, FACTS_PREFIX, MAX_HITS, TEXT_PREFIX,
+    delete_group, push, remove_documents, restore_group, set_group_tags, Ask, Deleted, Document,
+    Filter, Fresh, Group, Hit, PushError, Record, Search, SearchError, FACTS_PREFIX, MAX_HITS,
+    TEXT_PREFIX,
 };
-use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::field::Field;
 use tracing::instrument::WithSubscriber as _;
@@ -122,7 +129,21 @@ More, when you want it
   filter home:garden only texts with this tag.      filter not=home:garden   none of them.
   filter from=2026-03-01 before=2026-04-01          only texts of March.
   filter             everything again. A filter stays on until then.
-  list               what is stored.
+  list               what is stored, each text under the name of its group.
+
+Groups: a group is some texts that belong together, such as one conversation
+  push chat1 t1 home:garden The fence is painted
+                     adds the text t1 to the group chat1. A group starts with its first text.
+  forget chat1 t1    takes one text out of its group, for good. The others stay.
+  move chat1 work:office
+                     gives the whole group these tags in place of its old ones. Without a tag, it
+                     has none after that.
+  delete chat1       hides the whole group at once and deletes its texts. It takes no new ones.
+  restore chat1 home:garden
+                     opens a deleted group again, with these tags. It is empty: push its texts
+                     again. If it did not finish, type the same again.
+
+And
   now 2027-06-01     act as if it were that day: newer texts count a little more than old ones.
   tenant ben         be another person, with an empty memory. tenant demo is where you began.
 
@@ -400,6 +421,20 @@ fn tag(text: &str) -> Option<Bytes> {
     (!kind.is_empty() && !name.is_empty()).then(|| Bytes::copy_from_slice(text.as_bytes()))
 }
 
+/// What stands in `text` before a last word `stop`, and whether there is one.
+fn before_stop(text: &str) -> (&str, bool) {
+    match text.strip_suffix("stop") {
+        Some(before) if before.is_empty() || before.ends_with(' ') => (before.trim_end(), true),
+        _ => (text, false),
+    }
+}
+
+/// The tags of `text`, which has nothing else.
+fn tags(text: &str) -> Result<Vec<Bytes>, String> {
+    let tags = text.split_whitespace().map(tag).collect::<Option<_>>();
+    tags.ok_or("a tag is A:B".to_owned())
+}
+
 /// `text` with each `\xNN` as that byte.
 fn unescape_bytes(text: &str) -> Result<Bytes, String> {
     let mut out = Vec::with_capacity(text.len());
@@ -450,54 +485,75 @@ fn api_error(error: &ApiError) -> String {
 }
 
 fn push_error(error: PushError) -> String {
+    let named = |name, rests: &[Bytes]| {
+        let rests: Vec<_> = rests.iter().map(|rest| shown(rest)).collect();
+        format!("{name} [{}]", rests.join(" "))
+    };
     let name = match error {
         PushError::Rdb(refused) => return api_error(&refused.error),
         PushError::GroupDeleted => "GroupDeleted",
-        PushError::DocumentDeleted => "DocumentDeleted",
+        PushError::NotDeleted => "NotDeleted",
+        PushError::NoGroup => "NoGroup",
+        PushError::DocumentDeleted(rests) => return named("DocumentDeleted", &rests),
         PushError::Unreadable => "Unreadable",
         PushError::Busy => "Busy",
-        PushError::Changed => "Changed",
+        PushError::Changed(rests) => return named("Changed", &rests),
         PushError::Unsettled => "Unsettled",
         PushError::Invalid(why) => return format!("Invalid {why}"),
     };
     name.to_owned()
 }
 
-/// Tells when the call under it logs `group_hidden`.
-struct Hidden(Arc<Notify>);
+/// Ends the call under it when it logs this message, by unwinding, so before its next step.
+struct StopAt(&'static str);
 
-impl<S: tracing::Subscriber> Layer<S> for Hidden {
+/// What [`StopAt`] unwinds with.
+struct Stopped;
+
+impl<S: tracing::Subscriber> Layer<S> for StopAt {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        let mut hidden = false;
+        let mut here = false;
         event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
-            hidden |= field.name() == "message" && format!("{value:?}") == "group_hidden";
+            here |= field.name() == "message" && format!("{value:?}") == self.0;
         });
-        if hidden {
-            self.0.notify_one();
+        if here {
+            std::panic::resume_unwind(Box::new(Stopped));
         }
     }
 }
 
-/// `delete`, dropped once the group is hidden, as if the app had stopped there.
-async fn stopped(
-    delete: impl Future<Output = Result<Deleted, PushError>>,
-) -> Result<Deleted, PushError> {
-    let hidden = Arc::new(Notify::new());
-    let telling = tracing_subscriber::registry().with(Hidden(Arc::clone(&hidden)));
-    tokio::select! {
-        biased;
-        () = hidden.notified() => Ok(Deleted::Hidden),
-        deleted = delete.with_subscriber(telling) => deleted,
+/// `call`, ended when it logs `message`, as if the app had stopped there. `None`: it was. Without a
+/// `message`, all of it.
+async fn stopped<T: Send + 'static>(
+    message: Option<&'static str>,
+    call: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let Some(message) = message else {
+        return Some(call.await);
+    };
+    let stopping = tracing_subscriber::registry().with(StopAt(message));
+    match tokio::spawn(call.with_subscriber(stopping)).await {
+        Ok(answer) => Some(answer),
+        Err(ended) => match ended.into_panic().downcast::<Stopped>() {
+            Ok(_) => None,
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
     }
 }
 
 /// What `list` prints of a stored record, a text or a group's facts.
 fn record(record: Record, texts: bool) -> String {
+    let since = |life: Option<u64>| life.map_or(String::new(), |life| format!(" life={life}"));
     match record {
-        Record::Deleted => "DELETED".to_owned(),
+        Record::Deleted { life } => format!("DELETED{}", since(life)),
         Record::Plain => "PLAIN".to_owned(),
         Record::Unreadable => "UNREADABLE".to_owned(),
-        Record::Live { when, tags, text } => {
+        Record::Live {
+            when,
+            tags,
+            text,
+            life,
+        } => {
             let tags: Vec<_> = tags.iter().map(|tag| shown(tag)).collect();
             let mut line = format!("tags=[{}]", tags.join(" "));
             if texts {
@@ -505,7 +561,7 @@ fn record(record: Record, texts: bool) -> String {
                 let when = when.map_or("none".to_owned(), date);
                 line += &format!(" when={when} text={start:?}");
             }
-            line
+            line + &since(life)
         }
     }
 }
@@ -598,8 +654,7 @@ impl Session {
                 Ok(String::new())
             }
             "newtags" => {
-                let tags = rest.split_whitespace().map(tag).collect::<Option<_>>();
-                self.new_tags = tags.ok_or("a tag is A:B")?;
+                self.new_tags = tags(rest)?;
                 Ok(String::new())
             }
             "help" => {
@@ -646,28 +701,54 @@ impl Session {
                 self.now = (!rest.is_empty()).then(|| instant(rest)).transpose()?;
                 Ok(date(self.now()))
             }
+            "forget" if !second.is_empty() => self.remove(group(first)?, second).await,
             // As `delete`, for one who types: a name that is not there is an error.
             "forget" => {
                 let facts = Bytes::from([FACTS_PREFIX, &group(first)?].concat());
                 let got = self.tenant.get(self.ws, facts).await;
                 match got.map_err(|e| api_error(&e))?.value {
-                    Some((_, facts)) if Record::of_facts(&facts) != Record::Deleted => {}
-                    _ => return Err(format!("nothing is stored as {first:?}")),
+                    None => return Err(format!("nothing is stored as {first:?}")),
+                    Some((_, facts)) => {
+                        if let Record::Deleted { .. } = Record::of_facts(&facts) {
+                            return Err(format!("nothing is stored as {first:?}"));
+                        }
+                    }
                 }
                 let deleted = delete_group(&self.tenant, self.ws, group(first)?, self.write);
                 deleted.await.map_err(push_error)?;
                 Ok("forgotten".to_owned())
             }
             "delete" => {
-                let delete = delete_group(&self.tenant, self.ws, group(first)?, self.write);
-                let deleted = match second {
-                    "" => delete.await,
-                    "stop" => stopped(delete).await,
-                    other => return Err(format!("{other:?} is not `stop`")),
-                };
+                let (rest, stop) = before_stop(second);
+                if !rest.is_empty() {
+                    return Err(format!("{rest:?} is not `stop`"));
+                }
+                let (tenant, ws, group) = (self.tenant.clone(), self.ws, group(first)?);
+                let write = self.write;
+                let delete = async move { delete_group(&tenant, ws, group, write).await };
+                let deleted = stopped(stop.then_some("group_hidden"), delete).await;
                 deleted
+                    .unwrap_or(Ok(Deleted::Hidden))
                     .map(|deleted| format!("{deleted:?}"))
                     .map_err(push_error)
+            }
+            "move" | "restore" => {
+                let (to, stop) = before_stop(second);
+                let (tenant, ws, group) = (self.tenant.clone(), self.ws, group(first)?);
+                let (tags, write) = (tags(to)?, self.write);
+                let (done, not_done) = if name == "move" {
+                    let set = async move { set_group_tags(&tenant, ws, group, &tags, write).await };
+                    let set = stopped(stop.then_some("group_facts_read"), set).await;
+                    (set.map(|set| set.map(|()| "moved")), "not moved")
+                } else {
+                    let open = async move { restore_group(&tenant, ws, group, &tags, write).await };
+                    let open = stopped(stop.then_some("group_cleared"), open).await;
+                    (open.map(|open| open.map(|()| "restored")), "still hidden")
+                };
+                match done {
+                    Some(done) => done.map(str::to_owned).map_err(push_error),
+                    None => Ok(format!("stopped, {not_done}")),
+                }
             }
             "write-ms" => {
                 self.write = Duration::from_millis(number(first)?);
@@ -756,6 +837,27 @@ impl Session {
         push(&self.tenant, self.ws, group, tags, documents, self.write)
             .await
             .map_err(push_error)
+    }
+
+    /// `forget G R [++ R ..] [stop]`, from the first `R` on.
+    async fn remove(&self, group: Group, documents: &str) -> Result<String, String> {
+        let (documents, stop) = before_stop(documents);
+        if documents.is_empty() {
+            return Err("name a document before `stop`, or use `delete G stop`".to_owned());
+        }
+        let rests = documents.split(" ++ ").map(unescape);
+        let rests = rests.collect::<Result<Vec<_>, _>>()?;
+        if rests.iter().any(|rest| rest.contains(&b' ')) {
+            return Err("write ` ++ ` between two documents".to_owned());
+        }
+        let (tenant, ws, tags) = (self.tenant.clone(), self.ws, self.new_tags.clone());
+        let write = self.write;
+        let remove =
+            async move { remove_documents(&tenant, ws, group, &tags, &rests, write).await };
+        match stopped(stop.then_some("group_live"), remove).await {
+            Some(removed) => removed.map(|()| "forgotten".to_owned()).map_err(push_error),
+            None => Ok("stopped, nothing is forgotten yet".to_owned()),
+        }
     }
 
     fn loaded(&self) -> String {
@@ -903,6 +1005,9 @@ impl Session {
             }
             after = page.next;
             if after.is_none() {
+                if stored > LISTED {
+                    out.push(format!("only the first {LISTED} of {stored} are shown"));
+                }
                 return Ok(stored);
             }
         }
@@ -1076,8 +1181,10 @@ async fn serve(args: &Args, dir: &Path) -> Result<(), String> {
             ("reopen", _) => {
                 let started = Instant::now();
                 let (scope, ws) = (session.tenant.scope().clone(), session.ws);
+                let filter = session.filter.clone();
                 close(session).await?;
                 session = Session::new(open(args, dir, &store).await?, scope, ws, args.deadline);
+                session.filter = filter;
                 say(&format!("ok reopened {}", ms(started.elapsed())));
             }
             _ => session.run(command, "").await,

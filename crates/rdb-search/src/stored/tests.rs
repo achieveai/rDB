@@ -26,13 +26,14 @@ fn live(document: Document) -> Record {
         when: document.when,
         tags: document.tags,
         text: document.text,
+        life: None,
     }
 }
 
 /// Every record a build writes, byte for byte, and read back. A build that writes one byte
 /// differently leaves texts that no later build may find.
 #[retcd_test]
-fn the_six_records_are_the_designs_bytes_both_ways() {
+fn the_eight_records_are_the_designs_bytes_both_ways() {
     let dated = hex(
         "FF 01  00 00 00 1F  A2  64 74 61 67 73  81  49 6B 69 6E 64 3A 74 75 72 6E \
          64 77 68 65 6E  1B 00 00 01 A2 2E E6 B0 00  48 69",
@@ -49,21 +50,55 @@ fn the_six_records_are_the_designs_bytes_both_ways() {
 
     // Written from slice 4 on. Read, and refused to a push, from the first.
     let removed = hex("FF 01  00 00 00 0A  A1  67 64 65 6C 65 74 65 64  F5");
-    assert_eq!(Record::of_text(&removed), Record::Deleted);
+    let mark = Record::Deleted { life: None };
+    assert_eq!(Record::of_text(&removed), mark);
 
     let facts = hex("FF 01  A1  64 74 61 67 73  81  47 77 73 3A 68 6F 6D 65");
     let home = vec![Bytes::from("ws:home")];
     assert_eq!(facts_value(&home).expect("facts")[..], facts);
     let read = Record::Live {
         when: None,
-        tags: home,
+        tags: home.clone(),
         text: String::new(),
+        life: None,
     };
     assert_eq!(Record::of_facts(&facts), read);
 
+    // The same group, restored in place of a mark at version 500. A move keeps the field.
+    let life = "64 6C 69 66 65";
+    let facts = hex(&format!(
+        "FF 01  A2  {life}  19 01 F4  64 74 61 67 73  81  47 77 73 3A 68 6F 6D 65"
+    ));
+    let tags = tags_value(&home).expect("tags");
+    assert_eq!(restored_facts(tags.clone(), 500)[..], facts);
+    let read = Record::Live {
+        when: None,
+        tags: home,
+        text: String::new(),
+        life: Some(500),
+    };
+    assert_eq!(Record::of_facts(&facts), read);
+    assert_eq!(retagged(&facts, tags).expect("facts")[..], facts);
+    for other in ["20", "F5", "61 35"] {
+        let facts = hex(&format!("FF 01  A2  {life}  {other}  64 74 61 67 73  80"));
+        assert_eq!(Record::of_facts(&facts), Record::Unreadable, "{other}");
+    }
+
     let deleted = hex("FF 01  A1  67 64 65 6C 65 74 65 64  F5");
-    assert_eq!(deleted_facts()[..], deleted);
-    assert_eq!(Record::of_facts(&deleted), Record::Deleted);
+    assert_eq!(deleted_facts(None)[..], deleted);
+    assert_eq!(Record::of_facts(&deleted), mark);
+
+    // A mark in place of facts at version 500. Whatever stands beside `deleted`, the group is
+    // deleted.
+    let again = |version| {
+        let deleted = "67 64 65 6C 65 74 65 64  F5";
+        hex(&format!("FF 01  A2  {life}  {version}  {deleted}"))
+    };
+    assert_eq!(deleted_facts(Some(500))[..], again("19 01 F4"));
+    for (stored, life) in [("19 01 F4", Some(500)), ("61 35", None)] {
+        let read = Record::of_facts(&again(stored));
+        assert_eq!(read, Record::Deleted { life }, "{stored}");
+    }
 
     let marker = marker();
     assert_eq!(marker.id[..], hex("FF 66 74 73 30"));

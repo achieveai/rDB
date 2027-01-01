@@ -184,11 +184,13 @@ impl From<tantivy::TantivyError> for SearchError {
 }
 
 /// One stored text the index has read.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Known {
     version: u64,
     /// With the text's length in bytes.
     found: Found<usize>,
+    /// The tags of its group that it was indexed with. `None`: its group was not live.
+    group_tags: Option<Arc<[Bytes]>>,
 }
 
 /// A text, and what a filter asks of it.
@@ -426,12 +428,15 @@ impl WorkspaceIndex {
         self.charge
     }
 
-    /// Whether it holds `id` at `version`, read or left unread as its group's facts now say.
+    /// Whether it holds `id` at `version`, read or left unread as its group's facts now say, and a
+    /// text with the tags its group has now.
     pub(crate) fn holds(&self, id: &[u8], version: u64) -> bool {
         let known = self.known.get(id).filter(|known| known.version == version);
-        known.is_some_and(|known| match self.unread(id) {
-            Some(found) => known.found == found,
-            None => !matches!(known.found, Found::NoFacts),
+        known.is_some_and(|known| match (self.tags_of(id), known.found) {
+            (None, found) => found == Found::NoFacts,
+            (Some(_), Found::NoFacts) => false,
+            (tags, Found::Text(_)) => known.group_tags.as_ref() == tags,
+            (Some(_), Found::Mark | Found::Unreadable) => true,
         })
     }
 
@@ -472,7 +477,13 @@ impl WorkspaceIndex {
 
     /// Take what the stored facts of `group` say at `version`.
     pub(crate) fn set_facts(&mut self, group: Group, version: u64, state: GroupState) {
-        self.groups.insert(group, (version, state));
+        match self.groups.get_mut(&group) {
+            // As after every push: its texts go on sharing one list of tags.
+            Some((at, same)) if *same == state => *at = version,
+            _ => {
+                self.groups.insert(group, (version, state));
+            }
+        }
         self.moved.insert(group);
     }
 
@@ -547,6 +558,7 @@ impl WorkspaceIndex {
             let known = Known {
                 version: each.version,
                 found: each.found.measured(),
+                group_tags: self.tags_of(&each.id).cloned(),
             };
             self.texts += usize::from(known.found.is_text());
             self.unreadable += usize::from(known.found.unreadable());
@@ -574,6 +586,14 @@ impl View {
     /// Whether it holds the facts of `group` at `version`.
     pub(crate) fn has_facts(&self, group: &Group, version: u64) -> bool {
         self.groups.get(group).is_some_and(|(at, _)| *at == version)
+    }
+
+    /// The tags its texts of `group` were indexed with. `None`: it is not live here.
+    pub(crate) fn tags_of(&self, group: &Group) -> Option<&[Bytes]> {
+        match self.groups.get(group)? {
+            (_, GroupState::Live(tags)) => Some(tags),
+            _ => None,
+        }
     }
 
     /// The best `limit` documents that hold every one of `words`, best first, and how many hold

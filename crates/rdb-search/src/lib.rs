@@ -1,21 +1,22 @@
 //! Word search over text an app stores in rDB (ADR-rdb-0030).
 //!
 //! One user's texts are one workspace of the user's scope, a **space**. In it documents belong to
-//! groups, such as conversations. The app stores them with [`push`] and removes a group with
-//! [`delete_group`]. [`Search::query`] finds the documents that hold every word of a typed
-//! question. [`Search::recall`] finds what fits a whole message. Both answer with document ids: the
-//! group, then the rest the app chose.
+//! groups, such as conversations. The app stores them with [`push`], removes one with
+//! [`remove_documents`], gives a group other tags with [`set_group_tags`], deletes it with
+//! [`delete_group`] and opens it again with [`restore_group`]. [`Search::query`] finds the
+//! documents that hold every word of a typed question. [`Search::recall`] finds what fits a whole
+//! message. Both answer with document ids: the group, then the rest the app chose.
 //!
-//! The word index is a copy, in memory, on the node that owns the workspace. A write never
-//! touches it. **A search first catches the index up with the stored text**, so a crash, a
-//! write with an unknown outcome and a rebuild are all the same step, and every push and delete
-//! acknowledged before the search started is in its answer (unless [`Answer::recovery_mode`]).
-//! Only a recall with [`Fresh::Held`] does not wait for that.
+//! The word index is a copy, in memory, on the node that owns the workspace. A write never touches
+//! it. **A search first catches the index up with the stored text**, so a crash, a write with an
+//! unknown outcome and a rebuild are all the same step, and every write acknowledged before the
+//! search started is in its answer (unless [`Answer::recovery_mode`]). Only a recall with
+//! [`Fresh::Held`] does not wait for that.
 //!
-//! A push and a delete move the space's marker and the facts of their group, and a catch-up
-//! looks only where those moved. **So what a write past these functions adds or changes is seen only
-//! after the next push to its group, or when the index is next loaded.** A text it deletes is no
-//! longer recalled, but still found by a typed search until then.
+//! Each of those functions writes the space's marker and the facts of its group, and a catch-up
+//! looks only where those changed. **So what a write past these functions adds or changes is seen
+//! only after the next push to its group, or when the index is next loaded.** A text it deletes is
+//! no longer recalled, but still found by a typed search until then.
 //!
 //! An index stays loaded until [`Search::unload_idle`] finds it unused. The app calls that about
 //! every 30 seconds: nothing here runs by itself.
@@ -47,8 +48,8 @@ use index::{Changed, Found, GroupState, Text, View, WorkspaceIndex};
 use stored::{facts_key, text_key, MARKER_ID};
 
 pub use stored::{
-    delete_group, push, Deleted, Document, Group, PushError, Record, FACTS_PREFIX, MAX_PUSHED,
-    MAX_TAGS, MAX_TAG_BYTES, TEXT_PREFIX,
+    delete_group, push, remove_documents, restore_group, set_group_tags, Deleted, Document, Group,
+    PushError, Record, FACTS_PREFIX, MAX_PUSHED, MAX_TAGS, MAX_TAG_BYTES, TEXT_PREFIX,
 };
 
 /// The most stored texts one workspace may have. Those of a deleted group do not count.
@@ -157,6 +158,14 @@ impl Filter {
             return Err(SearchError::Query("`from` is not before `before`"));
         }
         Ok(())
+    }
+
+    /// Whether each document of a group passes with the tags `now` as it did with `then`: they do
+    /// not differ in a tag this filter names. When they do, only the document's own tags could
+    /// tell.
+    fn takes_alike(&self, then: &[Bytes], now: &[Bytes]) -> bool {
+        let mut named = self.tags.iter().flatten().chain(&self.not_tags);
+        named.all(|tag| then.contains(tag) == now.contains(tag))
     }
 }
 
@@ -603,8 +612,10 @@ impl Workspace<'_> {
                 id,
                 version,
                 found: match Record::of_text(&bytes) {
-                    Record::Live { when, tags, text } => Found::Text(Text { text, when, tags }),
-                    Record::Deleted => Found::Mark,
+                    Record::Live {
+                        when, tags, text, ..
+                    } => Found::Text(Text { text, when, tags }),
+                    Record::Deleted { .. } => Found::Mark,
                     Record::Plain | Record::Unreadable => Found::Unreadable,
                 },
             })),
@@ -628,7 +639,7 @@ impl Workspace<'_> {
                     match &facts.value {
                         Value::Bytes(bytes) => match Record::of_facts(bytes) {
                             Record::Live { tags, .. } => GroupState::Live(tags.into()),
-                            Record::Deleted => GroupState::Deleted,
+                            Record::Deleted { .. } => GroupState::Deleted,
                             Record::Plain | Record::Unreadable => GroupState::Unreadable,
                         },
                         _ => GroupState::Unreadable,
@@ -742,7 +753,9 @@ impl Search {
     /// [`Fresh`] says whether it catches the index up first, as [`Self::query`]. With
     /// [`Fresh::Held`] it only does when nothing is loaded. Then it looks at the store again: a hit
     /// whose text changed or was removed, or whose group was deleted, is dropped, and the next best
-    /// takes its place. **So nothing removed before that look is answered.**
+    /// takes its place. So is one whose group got or lost a tag that the filter names: a group that
+    /// was moved may be missing until the index has caught up. **So nothing removed or moved away
+    /// before that look is answered.**
     ///
     /// When `deadline` passes before the index is loaded for the first time, the load goes on as if
     /// [`Self::warm`] had started it. So ask again a little later: each call then says
@@ -977,8 +990,12 @@ impl Search {
                     // Every push to the group moves its facts: read what they say now.
                     Some(_) => {
                         facts_read += 1;
-                        let facts = workspace.facts(group).await?;
-                        matches!(facts, Some((_, GroupState::Live(_))))
+                        match (workspace.facts(group).await?, view.tags_of(group)) {
+                            (Some((_, GroupState::Live(now))), Some(then)) => {
+                                ask.filter.takes_alike(then, &now)
+                            }
+                            _ => false,
+                        }
                     }
                 };
                 if live {
@@ -1140,9 +1157,12 @@ impl Search {
             ..CatchUp::default()
         };
         let view = match current {
-            Some(view) => view,
-            None => {
-                held = self.catch_up(workspace, held, &mut done).await?;
+            Some(view) if view.recovery_mode == probe.recovery_mode => view,
+            current => {
+                // Otherwise only a recovery began or ended, with nothing written since.
+                if current.is_none() {
+                    held = self.catch_up(workspace, held, &mut done).await?;
+                }
                 let view = Arc::new(held.index().view(marker, probe.recovery_mode));
                 *lock(&held.shared.view) = Some(Arc::clone(&view));
                 view
@@ -1157,11 +1177,11 @@ impl Search {
         })
     }
 
-    /// Make the index hold what is stored: read the facts of each group whose facts moved, walk the
-    /// texts of those groups by id and version, read each one the index does not hold at that
-    /// version, and drop each one that is gone. The first time it walks all texts at once. A text of
-    /// a group that is not live is not read. One damaged after it was indexed is not noticed here;
-    /// reading it is what notices.
+    /// Make the index hold what is stored: read the facts of each group whose facts moved, walk
+    /// the texts of those groups by id and version, read each one the index does not hold at that
+    /// version and with the tags its group has now, and drop each one that is gone. The first time
+    /// it walks all texts at once. A text of a group that is not live is not read. One damaged
+    /// after it was indexed is not noticed here; reading it is what notices.
     ///
     /// It reads no text while an id that the index holds is still to be met: that one may be gone. So
     /// a workspace is refused for what is stored, not for what the index still held. A first load
