@@ -385,12 +385,21 @@ impl ScopedDb {
     /// One transaction of `puts` and `deletes` in workspace `group`; as
     /// [`Db::txn_with_deletes`]. `Ok(None)`: no puts, and nothing was there to delete.
     ///
+    /// `read_in` is the generation its versions were read in, as the read or the write that gave
+    /// them names it. A recovery that loses acknowledged writes gives their versions out again, so
+    /// in a later generation the same number may stand for another write. `None`: it does not
+    /// matter.
+    ///
     /// # Errors
     ///
     /// As [`Db::txn_with_deletes`], and `TOO_LARGE` for an id over [`MAX_SCOPED_ID`].
+    /// `GENERATION_CHANGED` with `no_mutation` when another generation than `read_in` rules: read
+    /// again. Right after a recovery a read can still name the one before it, until something is
+    /// written ([`ReadOk::generation`]): so write something without `read_in` first.
     pub async fn txn_with_deletes(
         &self,
         group: u64,
+        read_in: Option<Generation>,
         puts: Vec<ScopedWrite>,
         deletes: Vec<ScopedDelete>,
         deadline: Duration,
@@ -412,7 +421,8 @@ impl ScopedDb {
                     if_version: delete.if_version,
                 })
                 .collect();
-            db.txn_with_deletes(&txn_puts(affinity, &put_objects, &puts), &deletes, deadline)
+            let puts = txn_puts(affinity, &put_objects, &puts);
+            db.txn_with_deletes_in(read_in, &puts, &deletes, deadline)
         })
         .await;
         self.sealed_change(group, put_answer(answer))

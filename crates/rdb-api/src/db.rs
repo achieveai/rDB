@@ -493,8 +493,9 @@ pub struct GetOk {
     pub value: Option<(u64, Bytes)>,
     /// The storage generation of the view it was read from. Right after a cutoff, at seq 0,
     /// it can still be the predecessor generation: the new generation has written nothing
-    /// yet, so both views hold identical contents. Never fence on it; a write fences with the
-    /// generation the node adopted, not with this one.
+    /// yet, so both views hold identical contents. Never fence on it, except as `read_in` of
+    /// [`ScopedDb::txn_with_deletes`], where an old name only causes a refusal; a write fences
+    /// with the generation the node adopted, not with this one.
     pub generation: Generation,
     /// The position of that view.
     pub at: Seq,
@@ -5049,6 +5050,18 @@ impl Db {
         deletes: &[TxnDelete<'_>],
         deadline: Duration,
     ) -> Result<Option<PutOk>, PutError> {
+        self.txn_with_deletes_in(None, puts, deletes, deadline)
+    }
+
+    /// [`Self::txn_with_deletes`], only in the generation `read_in` when it is given: see
+    /// [`ScopedDb::txn_with_deletes`].
+    fn txn_with_deletes_in(
+        &self,
+        read_in: Option<Generation>,
+        puts: &[TxnPut<'_>],
+        deletes: &[TxnDelete<'_>],
+        deadline: Duration,
+    ) -> Result<Option<PutOk>, PutError> {
         if let Some(error) =
             deadline_refusal(deadline).or_else(|| txn_objects_refusal(puts, deletes))
         {
@@ -5058,13 +5071,14 @@ impl Db {
             });
         }
         let identity = self.write_identity()?;
-        let answer = self.txn_with_deletes_identified(identity, puts, deletes, deadline);
+        let answer = self.txn_with_deletes_identified(identity, read_in, puts, deletes, deadline);
         self.finished(identity.request, answer)
     }
 
     fn txn_with_deletes_identified(
         &self,
         identity: RequestIdentity,
+        read_in: Option<Generation>,
         puts: &[TxnPut<'_>],
         deletes: &[TxnDelete<'_>],
         deadline: Duration,
@@ -5100,6 +5114,10 @@ impl Db {
         let compiled = self.compile_confirmed(identity, puts, deletes, deadline)?;
         match checked_deletes(compiled, deletes).map_err(unsent)? {
             Some(request) => {
+                // The last compile counts: the kernel refuses the request once another one rules.
+                if let Some(error) = generation_refusal(read_in, request.expected_generation) {
+                    return Err(unsent(error));
+                }
                 #[cfg(test)]
                 for delete in deletes {
                     let root = rdb_value::keys::root_key(TENANT, delete.group, delete.object);
@@ -10591,6 +10609,21 @@ fn txn_objects_refusal(puts: &[TxnPut<'_>], deletes: &[TxnDelete<'_>]) -> Option
                 "op {index}: its object is named twice in one transaction; nothing was sent"
             ))
         })
+    })
+}
+
+/// The refusal of a request compiled in the generation `compiled`, when its versions were read in
+/// another one, `read_in`.
+fn generation_refusal(
+    read_in: Option<Generation>,
+    compiled: Option<Generation>,
+) -> Option<ApiError> {
+    let expected = read_in?;
+    (compiled != Some(expected)).then(|| {
+        let current = compiled.unwrap_or(Generation(0));
+        let mut refused = ApiError::from_kernel(&RdbError::GenerationChanged { expected, current });
+        refused.detail = format!("{}; nothing was sent", refused.detail);
+        refused
     })
 }
 

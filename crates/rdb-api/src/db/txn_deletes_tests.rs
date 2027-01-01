@@ -549,3 +549,75 @@ fn a_node_removed_during_the_call_ends_it() {
     drop(db);
     owner.join().expect("only compiles reached the owner");
 }
+
+/// A transaction that names the generation its versions were read in lands only there. In a later
+/// one it is refused with nothing sent, though the version still fits, until the caller has read
+/// again. With nothing to send there is nothing to refuse, and without a generation nothing is
+/// asked.
+/// Integration (~1 s): three nodes, and one restarts.
+#[config_log::retcd_test]
+fn a_transaction_lands_only_in_the_generation_it_was_read_in() {
+    let (rt, dir) = (runtime(), config_testkit::fs::temp_dir());
+    let db = Arc::new(opened(&rt, dir.path()));
+    let scoped = AsyncDb::new(Arc::clone(&db));
+    let scoped = scoped.scoped(rdb_value::keys::Scope::new(b"app", None).expect("a scope"));
+    let id = |id: &'static str| Bytes::from_static(id.as_bytes());
+    let put = |at: &'static str, if_version| ScopedWrite {
+        id: id(at),
+        value: id(at),
+        if_version,
+    };
+    let gone = |at| ScopedDelete {
+        id: id(at),
+        if_version: None,
+    };
+    rt.block_on(async {
+        let txn = async |read_in, puts, deletes| {
+            scoped
+                .txn_with_deletes(1, read_in, puts, deletes, WAIT)
+                .await
+        };
+        let read = async || {
+            let read = scoped.read(1, id("row"), Look::Doc).await.expect("a read");
+            let Seen::Doc(row) = read.seen else {
+                panic!("not stored")
+            };
+            (read.generation, Some(row.version))
+        };
+        let first = txn(None, vec![put("row", None), put("text", None)], vec![]).await;
+        first.expect("a first write");
+        let (old, version) = read().await;
+        let same = txn(Some(old), vec![put("row", version)], vec![]).await;
+        same.expect("the generation it was read in");
+        let (_, version) = read().await;
+
+        let restarted = Arc::clone(&db);
+        let restarted = tokio::task::spawn_blocking(move || restarted.restart_node(NodeId(3)));
+        restarted.await.expect("no panic").expect("restarted");
+        let started = Instant::now();
+        let new = loop {
+            if let Ok(Some(sent)) = txn(None, vec![put("other", None)], vec![]).await {
+                // One without node 3, and one with it again.
+                if sent.ok.generation.0 >= old.0 + 2 {
+                    break sent.ok.generation;
+                }
+            }
+            assert!(started.elapsed() < 4 * WAIT, "no new generation");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let before = at(&db);
+        for deletes in [vec![], vec![gone("text")], vec![gone("never")]] {
+            let refused = txn(Some(old), vec![put("row", version)], deletes).await;
+            let refused = refused.expect_err("another generation");
+            assert_eq!(refused.error.kind, ErrorKind::GenerationChanged);
+            let unsent = refused.sent.is_none() && refused.error.no_mutation;
+            assert!(unsent, "{refused:?}");
+        }
+        let nothing = txn(Some(old), vec![], vec![gone("never")]).await;
+        assert_eq!(nothing.expect("nothing to send"), None);
+        assert_eq!(at(&db), before, "nothing was sent");
+        assert_eq!(read().await, (new, version));
+        let landed = txn(Some(new), vec![put("row", version)], vec![gone("text")]).await;
+        assert!(matches!(landed, Ok(Some(_))), "{landed:?}");
+    });
+}
