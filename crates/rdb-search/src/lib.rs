@@ -3,9 +3,9 @@
 //! One user's texts are one workspace of the user's scope, a **space**. In it documents belong to
 //! groups, such as conversations. The app stores them with [`push`], removes one with
 //! [`remove_documents`], gives a group other tags with [`set_group_tags`], deletes it with
-//! [`delete_group`] and opens it again with [`restore_group`]. [`Search::query`] finds the
-//! documents that hold every word of a typed question. [`Search::recall`] finds what fits a whole
-//! message. Both answer with document ids: the group, then the rest the app chose.
+//! [`delete_group`] and opens it again with [`restore_group`]. [`Search::query`] finds what a
+//! person types into a search box. [`Search::recall`] finds what fits a whole message. Both answer
+//! with document ids: the group, then the rest the app chose.
 //!
 //! The word index is a copy, in memory, on the node that owns the workspace. A write never touches
 //! it. **A search first catches the index up with the stored text**, so a crash, a write with an
@@ -16,7 +16,7 @@
 //! Each of those functions writes the space's marker and the facts of its group, and a catch-up
 //! looks only where those changed. **So what a write past these functions adds or changes is seen
 //! only after the next push to its group, or when the index is next loaded.** A text it deletes is
-//! no longer recalled, but still found by a typed search until then.
+//! no longer answered, but [`Answer::matched`] and [`Answer::groups`] may count it until then.
 //!
 //! An index stays loaded until [`Search::unload_idle`] finds it unused. The app calls that about
 //! every 30 seconds: nothing here runs by itself.
@@ -44,7 +44,7 @@ use rdb_api::{
 };
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
-use index::{Changed, Found, GroupState, Text, View, WorkspaceIndex};
+use index::{Changed, Found, GroupState, Ranking, Text, View, Word, WorkspaceIndex};
 use stored::{facts_key, text_key, MARKER_ID};
 
 pub use stored::{
@@ -70,7 +70,7 @@ pub const MAX_OPEN_BYTES: usize = 8 * 1024 * 1024 * 1024;
 pub const MAX_QUERY_BYTES: usize = 1_024;
 /// The longest message [`Search::recall`] takes, in bytes, and the longest text pasted into it.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-/// The most hits one query answers.
+/// The most groups one query or recall answers.
 pub const MAX_HITS: usize = 100;
 
 /// The most text one batch reads before it is indexed.
@@ -80,7 +80,7 @@ const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MIN_FETCHED: usize = 100;
 /// What an open index counts for in [`MAX_OPEN_BYTES`] before its first document.
 const MIN_CHARGE: usize = 64 * 1024;
-/// The most documents one read of a recall's last look asks for, beside the facts of their groups.
+/// The most documents one read of the last look asks for, beside the facts of their groups.
 const CHECKED_AT_ONCE: usize = 100;
 /// How long an index stays loaded after the last search that used it.
 const KEPT: Duration = Duration::from_secs(20 * 60);
@@ -108,13 +108,59 @@ pub struct Hit {
     pub score: f32,
 }
 
+/// How well a document fits a typed question, the best first.
+///
+/// **About 400 everyday words do not count**, such as `the`, `work`, `new` and `help`, unless one
+/// is written as a name inside a sentence, such as `Will`. So `work report` finds every text with
+/// `report` as [`Self::All`]; one that also has `work` comes first. A question of only such words
+/// finds them as typed, without other endings, and has no weak hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Fit {
+    /// It holds every word that counts, or another English ending of it.
+    All,
+    /// It holds at least 60% of them, rounded up: 2 of 3, 3 of 4, 3 of 5.
+    Most,
+    /// It holds at least one of them. Only when no document that passes the filter is `All` or
+    /// `Most`: so when one hit is weak, all are. Show it as such: `nothing fits, this comes near`.
+    Weak,
+}
+
+/// One document that [`Search::query`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Match {
+    /// As [`Hit::id`].
+    pub id: Bytes,
+    /// As [`Hit::version`].
+    pub version: u64,
+    /// How well it fits.
+    pub fit: Fit,
+    /// How well it matches among those of one `fit`. 0 when nothing was typed. Comparable inside
+    /// one answer only.
+    pub score: f32,
+}
+
 /// What [`Search::query`] found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
-    /// The matches, best score first, at most the call's `limit`.
-    pub hits: Vec<Hit>,
-    /// Every document that matches. More than `hits` means the limit cut them.
+    /// The best document of each group that fits, at most the call's `limit`. By `fit`, then by
+    /// `score`, then the newest first; those without a date last.
+    pub hits: Vec<Match>,
+    /// The documents that fit, those of `hits` with them: weak ones only when `hits` are weak.
+    ///
+    /// This and [`Self::groups`] are counted once, in the index as it was when it had caught up.
+    /// Then the store is asked about each hit. So with [`Self::behind`] both may be off.
     pub matched: usize,
+    /// The groups of these documents. More than `hits` means that the limit cut them, unless
+    /// [`Self::behind`].
+    pub groups: usize,
+    /// Something was pushed, moved or removed **during the call**. So a text may be missing from
+    /// `hits`, one that was pushed again too, and what was removed may still be counted.
+    ///
+    /// **A whole group can be missing**, also one with a text that fits and that nobody touched:
+    /// when the group was moved, even from one tag that passes to another, and when its better text
+    /// was removed or pushed again. Search again to see it. `false`: no change hid anything.
+    pub behind: bool,
     /// The documents in the index now.
     pub documents: usize,
     /// The stored texts this call read. 0: none had changed.
@@ -131,7 +177,7 @@ pub struct Answer {
     pub recovery_mode: bool,
 }
 
-/// Which documents a recall looks through. The default is all of them. A document has its own tags
+/// Which documents a search looks through. The default is all of them. A document has its own tags
 /// and those of its group.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
@@ -208,8 +254,8 @@ pub struct Recalled {
     pub fetched: usize,
     /// As [`Answer::unreadable`].
     pub unreadable: usize,
-    /// Something was pushed or deleted that this recall did not look through. With [`Fresh::Now`]:
-    /// during the call.
+    /// Something was pushed, moved or removed that this recall did not look through. With
+    /// [`Fresh::Now`]: during the call. A whole group can be missing, as in [`Answer::behind`].
     pub behind: bool,
     /// How long the last look at the store took, that each hit is still there.
     pub check: Duration,
@@ -592,6 +638,16 @@ struct Ready {
     recovery_mode: bool,
 }
 
+/// What the last look at the store left of what a search found.
+struct Checked<F> {
+    /// With what else the search said of each.
+    hits: Vec<(Hit, F)>,
+    /// The marker is not where the index has it.
+    behind: bool,
+    /// How long the look took.
+    check: Duration,
+}
+
 /// One workspace, as one query reads it.
 struct Workspace<'a> {
     tenant: &'a ScopedDb,
@@ -679,23 +735,41 @@ impl Search {
         }
     }
 
-    /// The documents of `workspace` that hold every word of `words`, best `limit` first. A word
-    /// is a run of letters and digits, in any case. There is no query syntax and no stemming.
+    /// What a person looks for who typed `words`, among the documents of `space` that pass
+    /// `filter`: for each group its best document, best `limit` groups first, each with its
+    /// [`Fit`].
     ///
-    /// It catches the workspace's index up first: the first query after a restart, an owner
-    /// change or an unload reads every text of the workspace. `deadline` bounds the wait for a
-    /// turn, and then the reading of texts. A call past it still lists the ids it must check and
-    /// reads up to 100 texts, so calling again always gets further, however short it is.
-    /// Dropping the future is safe.
+    /// A word is a run of letters and digits, in any case, with or without accents. One with
+    /// another English ending matches too, but counts less for the order. A document need not hold
+    /// all the words, and everyday words such as `work` and `new` do not count: see [`Fit`]. They
+    /// only add to the score of those that hold all the others.
+    ///
+    /// Only whole words match: `bicy` does not find `bicycle`. There is no query syntax: quotes,
+    /// `AND` and the `-` of `-word` have no meaning. A spelling mistake is not forgiven.
+    ///
+    /// **Nothing typed** (`words` is empty or blank) and a filter: every document that passes, the
+    /// newest first. Words without a letter or digit, such as `?!`, are refused, with a filter too:
+    /// no document holds them, and all of them would look like an answer.
+    ///
+    /// It catches the space's index up first: the first query after a restart, an owner change or
+    /// an unload reads every text of the space. So it looks through every push acknowledged before
+    /// the call. Then it looks at the store again, as [`Self::recall`], so that nothing removed or
+    /// moved away before that look is answered. What changes during the call may be missing or
+    /// counted wrong, and [`Answer::behind`] says so.
+    ///
+    /// `deadline` bounds the wait for a turn, and then the reading of texts. A call past it still
+    /// lists the ids it must check and reads up to 100 texts, so calling again always gets further,
+    /// however short it is. Dropping the future is safe.
     ///
     /// # Errors
     ///
-    /// [`SearchError`]. `Rdb` with `INVALID_ARGUMENT` for a `tenant` made by another [`AsyncDb`].
+    /// [`SearchError`]. `Rdb` with `INVALID_ARGUMENT` for a `user` made by another [`AsyncDb`].
     pub async fn query(
         &self,
-        tenant: &ScopedDb,
-        workspace: u64,
+        user: &ScopedDb,
+        space: u64,
         words: &str,
+        filter: &Filter,
         limit: usize,
         deadline: Duration,
     ) -> Result<Answer, SearchError> {
@@ -703,16 +777,19 @@ impl Search {
         if words.len() > MAX_QUERY_BYTES {
             return Err(SearchError::Query("the query is over 1024 bytes"));
         }
+        filter.check()?;
         if !(1..=MAX_HITS).contains(&limit) {
             return Err(SearchError::Query("the limit is not 1 to 100"));
         }
-        let words = index::words(words);
-        if words.is_empty() {
-            return Err(SearchError::Query("the query has no word"));
+        let typed = index::words_of(words);
+        if typed.is_empty() && !(words.trim().is_empty() && *filter != Filter::default()) {
+            return Err(SearchError::Query(
+                "the query has no word; a filter alone, with nothing typed, is enough",
+            ));
         }
-        let workspace = self.workspace(tenant, workspace, clock)?;
-        let key = tenant.scope().prefix(workspace.space);
-        let answer = self.answer(&key, &workspace, words, limit).await;
+        let workspace = self.workspace(user, space, clock)?;
+        let key = user.scope().prefix(space);
+        let answer = self.answer(&key, &workspace, typed, filter, limit).await;
         self.close_unused(&key);
         match &answer {
             Ok(answer) => tracing::debug!(
@@ -723,6 +800,9 @@ impl Search {
                 documents = answer.documents,
                 unreadable = answer.unreadable,
                 matched = answer.matched,
+                groups = answer.groups,
+                hits = answer.hits.len(),
+                behind = answer.behind,
                 "search_answered"
             ),
             Err(error) => tracing::debug!(
@@ -738,11 +818,11 @@ impl Search {
     /// fits: no hit, and no error. That is the usual answer to small talk.
     ///
     /// Any of the message's words may match, with or without accents, and the rare ones count most.
-    /// One with another English ending matches too, but counts less for the order. Common words,
-    /// such as `the`, `please` and `thanks`, do not count, unless one is written as a name inside a
-    /// sentence, such as `Will`. When no document holds a word that counts, and the message has a
-    /// word for the speaker, such as `my`, or a question word, a few common words count after all,
-    /// such as `work` in `so where do i work`; this is not done for a pasted text.
+    /// One with another English ending matches too, but counts less for the order. About 400 common
+    /// words, such as `the`, `thanks`, `work` and `new`, do not count, unless one is written as a
+    /// name inside a sentence, such as `Will`. When no document holds a word that counts, and the
+    /// message has a word for the speaker, such as `my`, or a question word, a few common words
+    /// count after all, such as `work` in `so where do i work`; this is not done for a pasted text.
     ///
     /// A document needs 30% of what the message's 12 rarest known words weigh, and two of them; one
     /// is enough when the message has at most three words. A word is known when a document that
@@ -948,39 +1028,75 @@ impl Search {
                 (ready.view, ready.fetched)
             }
         };
-        let (limit, now, from) = (ask.limit, ask.now, Arc::clone(&view));
+        let (now, from) = (ask.now, Arc::clone(&view));
         let (said, pasted) = (ask.said.to_owned(), ask.pasted.to_owned());
         let filter = ask.filter.clone();
-        let (mut found, mut batch) = blocking(move || {
-            let mut found = from.recall(&said, &pasted, &filter, now)?;
-            let batch = found.next(limit, CHECKED_AT_ONCE)?;
-            Ok((found, batch))
+        let found = blocking(move || from.recall(&said, &pasted, &filter, now)).await?;
+        let checked = self.checked(workspace, &view, ask.filter, ask.limit, found);
+        let checked = checked.await;
+        // First: a node that stopped leading refuses the look too.
+        self.still_leads(key, workspace, view.token)?;
+        let Checked {
+            hits,
+            behind,
+            check,
+        } = checked?;
+        if behind {
+            let wait = tokio::time::sleep(self.limits.wait);
+            let (user, space) = (workspace.tenant, workspace.space);
+            self.catch_up_after(user, space, wait, |shared| &shared.catching_up);
+        }
+        Ok(Recalled {
+            hits: hits.into_iter().map(|(hit, ())| hit).collect(),
+            documents: view.documents,
+            fetched,
+            unreadable: view.unreadable,
+            behind,
+            check,
+            recovery_mode: view.recovery_mode,
         })
-        .await?;
+    }
+
+    /// The first of `found` that are still as `view` has them, one of each group, `limit` at most.
+    /// So nothing that was removed or moved away is answered.
+    async fn checked<F: Copy + Send + 'static>(
+        &self,
+        workspace: &Workspace<'_>,
+        view: &View,
+        filter: &Filter,
+        limit: usize,
+        mut found: Ranking<F>,
+    ) -> Result<Checked<F>, SearchError> {
         #[cfg(test)]
         if let Some(step) = lock(&self.before_answer).take() {
             step();
         }
         let started = Instant::now();
         let mut hits = Vec::new();
-        // The first look also asks for the marker.
-        let mut behind = None;
-        while behind.is_none() || !batch.is_empty() {
-            let groups: BTreeSet<_> = batch.iter().map(|(group, _)| *group).collect();
-            let texts = batch.iter().map(|(_, hit)| text_key(&hit.id));
-            let mut ids: Vec<_> = texts.chain(groups.iter().map(facts_key)).collect();
-            if behind.is_none() {
-                ids.push(Bytes::from_static(MARKER_ID));
+        let mut behind = false;
+        for look in 0.. {
+            let missing = limit - hits.len();
+            let batch;
+            (found, batch) = blocking(move || {
+                let batch = found.next(missing, CHECKED_AT_ONCE)?;
+                Ok((found, batch))
+            })
+            .await?;
+            // One look at least: it also tells whether something was pushed.
+            if batch.is_empty() && look > 0 {
+                break;
             }
+            let groups: BTreeSet<_> = batch.iter().map(|(group, ..)| *group).collect();
+            let texts = batch.iter().map(|(_, hit, _)| text_key(&hit.id));
+            let mut ids: Vec<_> = texts.chain(groups.iter().map(facts_key)).collect();
+            ids.push(Bytes::from_static(MARKER_ID));
             let read = || workspace.tenant.versions_of(workspace.space, &ids);
             let mut versions = self.led(workspace, view.token, read).await?;
-            if behind.is_none() {
-                behind = Some(versions.pop() != Some(view.marker));
-            }
+            behind |= versions.pop() != Some(view.marker);
             let (texts, facts) = versions.split_at(batch.len());
             let facts: BTreeMap<_, _> = groups.iter().zip(facts).collect();
             let mut facts_read = 0;
-            for ((group, hit), text) in batch.iter().zip(texts) {
+            for ((group, hit, fit), text) in batch.iter().zip(texts) {
                 if *text != Some(hit.version) || !found.settle(*group) {
                     continue;
                 }
@@ -992,14 +1108,14 @@ impl Search {
                         facts_read += 1;
                         match (workspace.facts(group).await?, view.tags_of(group)) {
                             (Some((_, GroupState::Live(now))), Some(then)) => {
-                                ask.filter.takes_alike(then, &now)
+                                filter.takes_alike(then, &now)
                             }
                             _ => false,
                         }
                     }
                 };
                 if live {
-                    hits.push(hit.clone());
+                    hits.push((hit.clone(), *fit));
                 }
             }
             tracing::debug!(
@@ -1007,31 +1123,13 @@ impl Search {
                 texts = batch.len(),
                 groups = groups.len(),
                 facts_read,
-                "recall_checked"
+                "hits_checked"
             );
-            let missing = limit - hits.len();
-            (found, batch) = blocking(move || {
-                let batch = found.next(missing, CHECKED_AT_ONCE)?;
-                Ok((found, batch))
-            })
-            .await?;
         }
-        let check = started.elapsed();
-        self.still_leads(key, workspace, view.token)?;
-        let behind = behind.unwrap_or_default();
-        if behind {
-            let wait = tokio::time::sleep(self.limits.wait);
-            let (user, space) = (workspace.tenant, workspace.space);
-            self.catch_up_after(user, space, wait, |shared| &shared.catching_up);
-        }
-        Ok(Recalled {
+        Ok(Checked {
             hits,
-            documents: view.documents,
-            fetched,
-            unreadable: view.unreadable,
             behind,
-            check,
-            recovery_mode: view.recovery_mode,
+            check: started.elapsed(),
         })
     }
 
@@ -1076,21 +1174,29 @@ impl Search {
         &self,
         key: &[u8],
         workspace: &Workspace<'_>,
-        words: Vec<String>,
+        words: Vec<Word>,
+        filter: &Filter,
         limit: usize,
     ) -> Result<Answer, SearchError> {
         let open = lock(&self.open).open(key, KEPT);
         let ready = self.caught_up(workspace, open).await?;
-        let view = Arc::clone(&ready.view);
-        let (hits, matched) = blocking(move || view.search(&words, limit)).await?;
-        #[cfg(test)]
-        if let Some(step) = lock(&self.before_answer).take() {
-            step();
-        }
+        let (from, through) = (Arc::clone(&ready.view), filter.clone());
+        let found = blocking(move || from.search(&words, &through)).await?;
+        let checked = self.checked(workspace, &ready.view, filter, limit, found.ranking);
+        let checked = checked.await;
         self.still_leads(key, workspace, ready.view.token)?;
+        let checked = checked?;
+        let hits = checked.hits.into_iter().map(|(hit, fit)| Match {
+            id: hit.id,
+            version: hit.version,
+            fit,
+            score: hit.score,
+        });
         Ok(Answer {
-            hits,
-            matched,
+            hits: hits.collect(),
+            matched: found.matched,
+            groups: found.groups,
+            behind: checked.behind,
             documents: ready.view.documents,
             fetched: ready.fetched,
             removed: ready.removed,

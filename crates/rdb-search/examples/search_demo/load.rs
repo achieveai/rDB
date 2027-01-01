@@ -3,8 +3,8 @@
 //! Each user is a sub-tenant of the app `load`, with the conversations of one person: 85 turns,
 //! 3 MiB; one in ten is heavy, 850 turns, 30 MiB; user 1 is the mean of all, 5.7 MiB. A turn is a
 //! text of about 7 KB and 15 tool calls of about 2 KB. They are stored once a folder. A message is
-//! 3 to 5 recalls at once, then a push of one more turn. As an app does, it unloads idle indexes
-//! every 30 seconds and hands the memory back.
+//! 3 to 5 recalls and a typed search at once, then a push of one more turn. As an app does, it
+//! unloads idle indexes every 30 seconds and hands the memory back.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use rdb_api::{Scope, ScopedDb};
-use rdb_search::{push, Ask, Document, Filter, Fresh, Group, Search};
+use rdb_search::{push, Answer, Ask, Document, Filter, Fresh, Group, Search};
 use tokio::task::JoinSet;
 use tracing::field::Field;
 use tracing::instrument::WithSubscriber as _;
@@ -225,6 +225,17 @@ impl User {
         };
         words.text(rng, self.seed, topic, bytes, false)
     }
+
+    /// What the person types into the search box: two to four words, and now and then a sentence.
+    fn typed(&self, words: &Words, rng: &mut Rng) -> String {
+        let said = self.message(words, rng);
+        let count = match rng.below(4) {
+            0 => 8 + rng.below(5),
+            _ => 2 + rng.below(3),
+        };
+        let typed: Vec<_> = said.split(' ').take(count as usize).collect();
+        typed.join(" ")
+    }
 }
 
 /// How long each of some calls took, in ms, and the errors of the others.
@@ -279,6 +290,9 @@ impl std::fmt::Display for Times {
 struct Phase {
     other: Times,
     recall: Times,
+    /// Typed searches: each catches the index up first.
+    typed: Times,
+    found: AtomicU32,
     /// Those of `recall` whose index was loaded, and those of a user whose index had been dropped.
     loaded: Times,
     came_back: Times,
@@ -465,8 +479,7 @@ impl Load {
         let split = Arc::new(Mutex::default());
         let adding = tracing_subscriber::registry().with(Split(Arc::clone(&split)));
         let started = Instant::now();
-        let words = "zzzz";
-        let loading = self.search.query(&user.db, SPACE, words, 1, WRITE * 6);
+        let loading = self.nothing(user);
         let line = match loading.with_subscriber(adding).await {
             Ok(answer) => {
                 let (read, commit) = *split.lock().expect("no panic");
@@ -476,9 +489,35 @@ impl Load {
                     started.elapsed().as_secs_f64() * 1_000.0,
                 )
             }
-            Err(e) => search_error(e),
+            Err(e) => e,
         };
         say(&format!("load: a {what} user's index, alone: {line}"));
+    }
+
+    /// A typed search that loads the index and finds nothing.
+    async fn nothing(&self, user: &User) -> Result<Answer, String> {
+        let all = Filter::default();
+        let query = self
+            .search
+            .query(&user.db, SPACE, "zzzz", &all, 1, WRITE * 6);
+        query.await.map_err(search_error)
+    }
+
+    /// One typed search, half of them only in what the person saw.
+    async fn typed(&self, user: &User, phase: &Phase, mut rng: Rng) {
+        let words = user.typed(&self.words, &mut rng);
+        let mut filter = Filter::default();
+        if rng.below(2) == 0 {
+            filter.tags = vec![vec![Bytes::from("kind:turn")]];
+        }
+        let query = self
+            .search
+            .query(&user.db, SPACE, &words, &filter, RECALLED, RECALL);
+        let query = async { query.await.map_err(search_error) };
+        if let Some(answer) = phase.typed.of(query).await {
+            let hits = answer.hits.len() as u32;
+            phase.found.fetch_add(hits, Ordering::Relaxed);
+        }
     }
 
     /// One recall, unless `skip`.
@@ -520,10 +559,12 @@ impl Load {
     async fn turn(&self, user: &User, phase: &Phase, recalls: bool, mut rng: Rng) {
         if recalls {
             user.searches();
+            // Its own numbers: the recalls are the same as before there were typed searches.
+            let typed = self.typed(user, phase, Rng(mix(rng.0 ^ 0x7479_7065)));
             let count = 3 + rng.below(3);
             let count = self.recalls.unwrap_or(count);
             let mut one = |n| self.recall(user, phase, Rng(rng.next()), n > count);
-            tokio::join!(one(1), one(2), one(3), one(4), one(5));
+            tokio::join!(one(1), one(2), one(3), one(4), one(5), typed);
             // Not before: another message of this user waits for the same load.
             user.dropped.store(false, Ordering::Relaxed);
         }
@@ -609,6 +650,11 @@ impl Load {
             say(&format!("load:     index loaded       {}", phase.loaded));
             say(&format!("load:     index was dropped  {}", phase.came_back));
             say(&format!("load:   its hit check        {}", phase.check));
+            let found = phase.found.load(Ordering::Relaxed);
+            let typed = &phase.typed;
+            say(&format!(
+                "load:   typed search         {typed} hits={found}"
+            ));
         }
         if unloaded > 0 {
             say(&format!(
@@ -635,12 +681,9 @@ impl Load {
         self.each(|load, n| {
             let refused = Arc::clone(&refused);
             async move {
-                let (search, user) = (&load.search, &load.users[n]);
+                let user = &load.users[n];
                 user.searches();
-                let query = search.query(&user.db, SPACE, "zzzz", 1, WRITE * 6);
-                refused
-                    .of(async { query.await.map_err(search_error) })
-                    .await;
+                refused.of(load.nothing(user)).await;
                 Ok(())
             }
         })

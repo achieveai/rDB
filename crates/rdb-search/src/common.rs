@@ -1,4 +1,5 @@
-//! The English words that say little about what a message is about. A recall looks for none of them.
+//! The English words that say little about what a message is about. Neither a recall nor a typed
+//! search looks for them, unless a question has no other.
 
 /// The common words, in byte order. With the pieces that a cut at an apostrophe leaves, such as `don` and `t`.
 #[rustfmt::skip]

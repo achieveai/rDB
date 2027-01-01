@@ -1,9 +1,9 @@
 # ADR-rdb-0030: Pushed-text search — the app stores text in rDB, a throwaway index beside it answers with ids
 
-**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 4 are built; slice 5 and the saved copy
-are planned.
-**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slices 2 and 3 added 2026-12-31, slice 4
-2027-01-01
+**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 5 are built; the saved copy and
+typing errors are planned.
+**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slices 2 and 3 added 2026-12-31, slices 4
+and 5 2027-01-01
 **Spec:** `docs/rdb/design-specification.md` §3.1 (only the owner serves), §4.3.3 (object namespace),
 §5.1–§5.3 (transactions, visibility), §8.1 and §8.4 (generations, read-only recovery). It amends none.
 
@@ -12,11 +12,12 @@ are planned.
 ## Summary
 
 - The app pushes text into rDB, in groups such as conversations. Search answers with document ids.
-- Two questions. **Recall:** a whole message, any word may match. **Typed:** a few words, all must match.
+- Two questions. **Recall:** a whole message, any word may match. **Typed:** a few words or a question, and most
+  of them must match.
 - The stored text is the truth. The word index (Tantivy, a Rust search library) is a copy in the owner's
   **memory**, one per user. It can be thrown away and rebuilt.
 - One rule keeps group writes in order: read the group's facts, then write only if they have not changed.
-- Recall looks at the store again before it answers. So nothing removed before that look is returned.
+- Every search looks at the store again before it answers. So nothing removed before that look is returned.
 - Sized for about 1,000 active users on one machine.
 - **The weak spot today:** a user with much text who comes back after a quiet time waits 2 to 4 seconds for the
   first recall, unless the app warmed the index first. The saved copy (section 10) is meant to change that.
@@ -28,7 +29,7 @@ are planned.
 | Slice 2 | catch-up by marker, recall that does not wait, idle unload, warm-up, 8 writers | BUILT |
 | Slice 3 | recall: filters by tag and date, word endings, common words, pasted text, newer first | BUILT |
 | Slice 4 | remove one document, move a group, restore a group | BUILT |
-| Slice 5 | a typed search box that forgives a missing word | PLANNED |
+| Slice 5 | a typed search box that forgives a missing word, with the same filters | BUILT |
 | After that | the saved copy of the index, typing errors | PLANNED |
 
 ## Context
@@ -166,7 +167,7 @@ push one document from one place at a time.
 | `NotOwner` | no node in this process leads the partition | asks `AsyncDb::route`, sends the search there |
 | `Behind` | the deadline passed while the index was catching up | calls again; finished work is kept, and a recall's first load goes on by itself. It can come late, because a started batch is finished first: about 0.13 s after a deadline of 0.3 s, 0.4 s after one of 1 s |
 | `WorkspaceTooLarge` | over a cap of section 8 | nothing helps yet but fewer texts |
-| `Query` | no word (typed only), text too long, a wrong limit, an empty list of tags, or dates the wrong way round | fixes the call |
+| `Query` | nothing to look for (typed only: no word and no filter, or only signs such as `?!`), text too long, a wrong limit, an empty list of tags, or dates the wrong way round | fixes the call |
 | `Rdb`, `Index` | a read was refused; the index failed | follows `ApiError::retry`; calls again |
 
 ### 5. Search
@@ -181,7 +182,7 @@ push one document from one place at a time.
 
 Up to 8 pages or index commits run at once, for all users together. **What a write past the helpers adds or
 changes is seen only after the next push to its group, or when the index is next loaded,** because it moves neither
-the marker nor the facts. The hit check of a recall drops a text deleted that way; a typed search still finds it.
+the marker nor the facts. The hit check drops a text deleted that way.
 
 **Who waits for it (BUILT):**
 
@@ -194,8 +195,28 @@ the marker nor the facts. The hit check of a recall drops a text deleted that wa
 - A text pushed again under the same id is found by neither its old nor its new words until the catch-up.
 - The 10 s start at a recall, not at the push. Someone who asks for the first time later still misses once.
 
-**Typed, `Search::query` (BUILT).** Every word must match. No query syntax, no word endings. There is no
-second look at the store: a write **during** the search may or may not show.
+**Typed, `Search::query` (BUILT):**
+
+- Words are cut as in recall: the same endings, accents and common words. No query syntax.
+- **So `All` does not mean every word that was typed.** About 400 everyday words do not count, `work`, `new` and `help`
+  among them: `work report` answers every text with `report` as `All`.
+- Each hit has a `fit`, and hits come in this order, then by score, then the newest first:
+
+| `fit` | The document holds |
+|---|---|
+| `All` | every word that counts, or another ending of it |
+| `Most` | at least 60% of them, rounded up: 2 of 3, 3 of 4, 3 of 5 |
+| `Weak` | at least one. Only when nothing better passes the filter: so when one hit is weak, all are |
+
+- A question of only common words: every word counts, as typed, and there are no weak answers.
+- **The filter comes first.** `fit`, `Weak` and the counts see only living documents that pass it.
+- No words but a filter: what passes, the newest first, undated last. All are `All`.
+- `limit` counts groups, one hit each, its best document. `matched` counts documents, `groups` all groups.
+- It has the same hit check as recall (below). `matched` and `groups` are counted before it, once.
+- `behind`: something was pushed, moved or removed **during** the call. A text may be missing, and the two numbers
+  may be off. **A whole group can be missing**, also one with a text that nobody touched: when the group was moved,
+  or when its better text went. Searching again shows it. There is no second try inside the call.
+- Only whole words match: `bicy` does not find `bicycle`.
 
 **Recall, `Search::recall` (BUILT):**
 
@@ -243,9 +264,6 @@ past the memory limit of section 8 the least recently used go by themselves.
   whole queue of warm-ups runs first.
 
 - A recall whose deadline passes during the first load starts such a warm-up by itself. So asking again is enough.
-
-**PLANNED, slice 5.** The filter for typed searches too. The typed box says for each hit whether
-all words matched or only some (`fit`).
 
 ### 6. The faster list and the check read (BUILT, owner's process only)
 
@@ -349,15 +367,17 @@ all words matched or only some (`fit`).
 
 A mark holds no text. It stays for good, or until a restore.
 
-### 10. The saved copy (PLANNED, after slice 5)
+### 10. The saved copy (PLANNED)
 
 - Today a restart rebuilds each index from the texts, at about 8.9 MiB/s: 0.6 s for 5.7 MiB of text, 3.4 s for
-  30 MiB. With 1,000 active users the queue after a restart is about 80 s. All arithmetic, not measured.
+  30 MiB, when nothing else loads.
 - **Measured in slice 2:** loading 300 users took 62 s on a fresh folder and 221 s on one that had been restarted
   about 15 times. Each restart adds a generation that every read must try (ADR-rdb-0010), until rDB flattens them.
   Once it took 87 s on a folder started for the third time; the cause is not known.
 - So the index will be saved as rows in the user's own space, when it is unloaded. Every copy of the partition
-  then has it. **It is needed before about 700 active users on one machine** (arithmetic).
+  then has it. That, or a faster way to load, **is needed before about 290 active users on one machine**, and 80 on
+  a folder restarted often: 300 users in 62 s is 4.8 loads a second, and each active user comes back within a minute
+  (arithmetic). An earlier text of this section said 700.
 - Two fences belong to it. A save lands only under the owner token the index was built with. And the copy
   names its partition, so a split makes it invalid.
 
@@ -525,6 +545,32 @@ their own build, and the whole once more.
 - A delete or a restore of 5,000 texts takes 0.25 to 0.35 s. The first recall after a move of 5,000 texts takes about
   0.6 s, because the index reads them again. With a deadline of 20 ms it took 2.5 to 4.1 s of tries.
 - Load of 300 users as above: recall p99 22.6 to 27.2 ms in six runs, and once 38.0, not explained. Line: 50.
+
+**Slice 5, the search box.** On the first build, before `behind` was in:
+
+| What | Tries | Seen |
+|---|---|---|
+| Blind set: 61 made-up texts, answers written before the build existed | 40 searches | 40 right, `fit` too |
+| Removed or outside the filter, and shown | 107,196 searches beside 118,192 writes | 0 |
+| `matched` and `groups` against an own count, at rest | 24,355 searches | 0 wrong |
+| The rules against an own model, with edits, moves and deletions that are not merged | 150,000 searches | 0 differ |
+| Recall, old rule against new code | 25,200 recalls | 0 differ |
+
+- **A change during the search can hide a group for that one answer.** In a test made of such changes, 589
+  searches and 368 recalls missed it. All of them said `behind`, and the next one found it each time. 14,114
+  answers with nothing going on beside them never said it.
+
+| p99 in ms | Line | Seen |
+|---|---|---|
+| Typed, 300 users as above | 100 | 39.4 to 46.2 in three runs |
+| Recall in the same runs | 50 | 22.7 to 28.3 |
+| A sentence of 8 to 12 words, 10,000 texts of 2 KB | 10 | 8.1 |
+| The same, all texts in one group | 10 | **13.5** |
+| Right after an edit, 99,000 texts of 2 KB | 100 | **144** (100 samples) |
+
+- **The last two are over the line, and accepted:** they are the far end of what one user can hold.
+- The costliest question of 1,024 bytes took 336 ms on 99,000 texts in one group. The deadline does not stop that
+  part. Beside 128 large searches at once a small recall still took 3.3 ms.
 
 **Not measured:** the crash of section 9 with a remove, a delete or a restore, real conversations, languages other
 than English, a power cut, owner moves between machines, and load on a real rEtcd or with several partitions.

@@ -687,8 +687,12 @@ impl<'a> Space<'a> {
         } else {
             format!("{call} wrote nothing{why}")
         };
-        // That is the outcome of the write before the read, which has an answer of its own.
-        if error.kind == ErrorKind::UnknownOutcome {
+        // The first is the outcome of the write before the read, which has an answer of its own.
+        // The second tells how a write stands, and only a read is answered with it here. Both pass.
+        if matches!(
+            error.kind,
+            ErrorKind::UnknownOutcome | ErrorKind::GenerationChanged
+        ) {
             error = ApiError::new(ErrorKind::Unavailable, error.detail);
         }
         error.no_mutation = true;
@@ -1096,7 +1100,8 @@ pub async fn remove_documents(
 }
 
 /// Give `group` of the user's `space` these `tags` in place of the ones it has, as when a
-/// conversation moves to another workspace. The tags of its documents stay.
+/// conversation moves to another workspace. A document that was pushed with tags of its own keeps
+/// them, and is still found under them.
 ///
 /// Its texts are not written again. Once it answers `Ok`, a [`crate::Search::recall`] that starts
 /// later goes by the new tags, and one that has not yet looked at the store again returns nothing

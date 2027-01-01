@@ -41,14 +41,34 @@ fn with_facts() -> WorkspaceIndex {
     index
 }
 
+impl View {
+    /// What somebody who types `query` finds, in order.
+    fn typed(self: Arc<Self>, query: &str) -> Vec<(Hit, Fit)> {
+        let typed = Arc::clone(&self).search(&words_of(query), &Filter::default());
+        let found = typed.expect("a search").ranking.found;
+        let hits = found.map(|(score, at, fit)| (self.hit(score, at).expect("a hit"), fit));
+        hits.collect()
+    }
+
+    /// The ids of these documents.
+    pub(crate) fn ids(self: Arc<Self>, query: &str) -> Vec<Bytes> {
+        self.typed(query)
+            .into_iter()
+            .map(|(hit, _)| hit.id)
+            .collect()
+    }
+}
+
+fn typed(index: &WorkspaceIndex, query: &str) -> Vec<(Hit, Fit)> {
+    Arc::new(index.view(None, false)).typed(query)
+}
+
 /// The ids and versions of every document that holds the words of `query`, in id order.
 fn found(index: &WorkspaceIndex, query: &str) -> Vec<(String, u64)> {
-    let view = index.view(None, false);
-    let (hits, matched) = view.search(&words(query), 100).expect("search");
-    assert_eq!(hits.len(), matched, "every match fits the limit here");
-    let mut found: Vec<_> = hits
-        .into_iter()
-        .map(|hit| {
+    let all = typed(index, query).into_iter();
+    let all = all.filter(|(_, fit)| *fit == Fit::All);
+    let mut found: Vec<_> = all
+        .map(|(hit, _)| {
             let id = String::from_utf8(hit.id.to_vec()).expect("a text id");
             (id, hit.version)
         })
@@ -207,9 +227,9 @@ fn a_page_answers_for_the_ids_after_the_last_page_through_its_own_last() {
     assert_eq!(between(Some("bb"), Some("cc")), "c");
 }
 
-/// Best first, at most `limit`, every match counted, and every word needed.
+/// Best first.
 #[retcd_test]
-fn a_search_needs_every_word_and_counts_past_the_limit() {
+fn a_search_answers_the_best_score_first() {
     let mut index = new_index();
     let mut batch: Vec<_> = (0..9)
         .map(|n| text(&format!("d{n}"), 1, "red and a good many other words"))
@@ -217,13 +237,129 @@ fn a_search_needs_every_word_and_counts_past_the_limit() {
     batch.push(text("best", 1, "red red"));
     batch.push(text("blue", 1, "blue-red"));
     index.apply(&[], batch).expect("a batch");
-    let view = index.view(None, false);
-    let (hits, matched) = view.search(&words("red"), 3).expect("search");
-    assert_eq!((hits.len(), matched), (3, 11));
-    assert_eq!(&hits[0].id[..], b"best");
-    assert!(hits.windows(2).all(|pair| pair[0].score >= pair[1].score));
+    let hits = typed(&index, "red");
+    assert_eq!(hits.len(), 11);
+    assert_eq!(&hits[0].0.id[..], b"best");
+    let scores: Vec<_> = hits.iter().map(|(hit, _)| hit.score).collect();
+    assert!(scores.is_sorted_by(|a, b| a >= b), "{scores:?}");
     assert_eq!(found(&index, "Red BLUE"), [("blue".to_owned(), 1)]);
     assert_eq!(found(&index, "blue green"), []);
+}
+
+/// What a typed search says of each text, best first. 60% of the words that count is `Most`, less
+/// is `Weak`, and only when nothing that passes the filter has more: a better text that does not
+/// pass, or was removed, hides none, and one in another segment does. A question of common words
+/// only finds them as typed, and nothing weak; beside others they only move the full matches.
+#[retcd_test]
+fn a_typed_search_says_how_well_each_text_fits() {
+    let tag = Bytes::from_static;
+    let mut index = new_index();
+    // Each line is a segment of its own.
+    for batch in [
+        &[
+            ("3", "copper zinc nickel"),
+            ("2", "copper zinc"),
+            ("1", "copper"),
+        ][..],
+        &[
+            ("about", "what was it about"),
+            ("it", "what was it"),
+            ("was", "what was"),
+            ("works", "works news"),
+            ("gone", "best lamp kettle garden"),
+        ],
+        &[
+            ("long", "who was the plumber of this town, and so on"),
+            ("plumber", "plumber"),
+            ("near", "harbour and the boat of it"),
+            ("far", "harbour sun sea boat sand rain"),
+        ],
+        &[("shelf", "old lamp on a shelf")],
+        &[("lamp", "best lamp kettle garden")],
+    ] {
+        let batch = batch.iter().map(|(id, said)| {
+            let mut changed = text(id, 1, said);
+            if let Found::Text(text) = &mut changed.found {
+                text.tags = vec![tag(if *id == "lamp" { b"ws:b" } else { b"ws:a" })];
+            }
+            changed
+        });
+        index.apply(&[], batch.collect()).expect("a batch");
+    }
+    assert_eq!(segments(&index).len(), 5);
+    let gone = [Bytes::from("gone")];
+    assert_eq!(index.apply(&gone, Vec::new()).expect("a remove"), 1);
+    assert_eq!(held(&index, "kettle"), 2, "still in its segment");
+    let fits = |query: &str, filter: &Filter| {
+        let view = Arc::new(index.view(None, false));
+        let typed = Arc::clone(&view).search(&words_of(query), filter);
+        let typed = typed.expect("a search");
+        let hits = typed.ranking.found.map(|(score, at, fit)| {
+            let hit = view.hit(score, at).expect("a hit");
+            let id = String::from_utf8(hit.id.to_vec()).expect("a text id");
+            (format!("{id} {fit:?}"), score)
+        });
+        let (hits, scores): (Vec<_>, Vec<_>) = hits.unzip();
+        assert_eq!(typed.matched, hits.len());
+        (hits.join(", "), scores)
+    };
+    let all = Filter::default();
+    let of_a = Filter {
+        tags: vec![vec![tag(b"ws:a")]],
+        ..Filter::default()
+    };
+    for (query, filter, want) in [
+        ("copper zinc nickel", &all, "3 All, 2 Most"),
+        ("copper zinc nickel iron", &all, "3 Most"),
+        ("copper zinc nickel iron silver", &all, "3 Most"),
+        ("copper zinc iron silver", &all, "2 Weak, 3 Weak, 1 Weak"),
+        ("zinc iron", &all, "2 Weak, 3 Weak"),
+        ("iron", &all, ""),
+        ("lamp kettle garden", &all, "lamp All"),
+        ("lamp kettle garden", &of_a, "shelf Weak"),
+        ("what was it about", &all, "about All, it Most"),
+        ("what was my new help", &all, ""),
+        ("work", &all, ""),
+        ("who was the plumber", &all, "long All, plumber All"),
+        ("plumber", &all, "plumber All, long All"),
+    ] {
+        assert_eq!(fits(query, filter).0, want, "{query:?}");
+    }
+    // Two of three. Both have six words, and only one has the common words.
+    let (hits, scores) = fits("the harbour of the boat repair", &all);
+    assert_eq!(hits, "far Most, near Most");
+    assert_eq!(scores[0], scores[1]);
+}
+
+/// Nothing typed: the newest first, and those without a date last. Equal ones keep their order,
+/// wherever an edit or a merge puts them.
+#[retcd_test]
+fn without_words_the_newest_comes_first_in_an_order_that_stays() {
+    let dated = |id: &str, version| {
+        let mut changed = text(id, version, "egg");
+        if let Found::Text(text) = &mut changed.found {
+            text.when = match &id[..1] {
+                "n" => Some(3),
+                "e" => Some(-2),
+                _ => None,
+            };
+        }
+        changed
+    };
+    let want = ["n1", "e1", "e2", "e3", "u1", "u2"];
+    let mut index = new_index();
+    let batch = ["u2", "e3", "e1", "n1", "u1", "e2"].map(|id| dated(id, 1));
+    index.apply(&[], batch.into()).expect("a batch");
+    let (mut before, mut merges) = (segments(&index), 0);
+    for (version, id) in (2..32).zip(want.iter().cycle()) {
+        let ids = Arc::new(index.view(None, false)).ids("");
+        assert_eq!(ids, want, "before edit {version}");
+        index.apply(&[], vec![dated(id, version)]).expect("an edit");
+        let now = segments(&index);
+        merges += usize::from(now.len() < before.len());
+        before = now;
+    }
+    assert!(merges > 0);
 }
 
 /// The documents `message` recalls, best first.
@@ -241,7 +377,7 @@ fn recalled_with(
     let view = Arc::new(index.view(None, false));
     let found = Arc::clone(&view).recall(said, pasted, filter, now);
     let found = found.expect("a recall");
-    let hits = found.found.map(|(score, at)| view.hit(score, at));
+    let hits = found.found.map(|(score, at, ())| view.hit(score, at));
     hits.map(|hit| String::from_utf8(hit.expect("a hit").id.to_vec()).expect("a text id"))
         .collect()
 }

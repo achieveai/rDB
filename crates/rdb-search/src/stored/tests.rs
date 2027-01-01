@@ -12,6 +12,11 @@ pub(crate) fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// What a push of `user` answers when one of its reads is refused with `error`.
+pub(crate) fn refused_read(user: &ScopedDb, error: ApiError) -> PushError {
+    Space::new("push", user, 1, Duration::ZERO).wrote_nothing(error)
+}
+
 fn document(tags: &[&'static str], when: Option<i64>) -> Document {
     Document {
         rest: Bytes::new(),

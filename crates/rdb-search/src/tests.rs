@@ -14,7 +14,7 @@ use rdb_api::{
 use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::stored::tests::hex;
+use super::stored::tests::{hex, refused_read};
 use super::*;
 
 const TOKEN: OwnerToken = OwnerToken {
@@ -373,7 +373,14 @@ impl Tenant {
 
     async fn query(&self, words: &str, deadline: Duration) -> Result<Answer, SearchError> {
         self.search
-            .query(&self.db, self.workspace, words, 100, deadline)
+            .query(
+                &self.db,
+                self.workspace,
+                words,
+                &Filter::default(),
+                100,
+                deadline,
+            )
             .await
     }
 
@@ -471,19 +478,28 @@ impl Tenant {
         }
     }
 
-    /// The answer to `words`, and its ids in order.
+    /// The ids of all documents that fit `words`. An answer names only the best of each group, so
+    /// they are read from the index as the last search left it.
+    fn fitting(&self, words: &str) -> Vec<Bytes> {
+        let key = self.db.scope().prefix(self.workspace);
+        let open = lock(&self.search.open);
+        let view = open.indexes.get(&key[..]).and_then(|index| {
+            let view = lock(&index.shared.view);
+            view.clone()
+        });
+        view.map(|view| view.ids(words)).unwrap_or_default()
+    }
+
+    /// The answer to `words`, and the ids of all documents it counts, in order.
     async fn found(&self, words: &str) -> (String, Answer) {
         let answer = self.query(words, LONG).await.expect("an answer");
-        let mut ids: Vec<_> = answer
-            .hits
-            .iter()
-            .map(|hit| {
-                let rest = hit.id.strip_prefix(&G).expect("of the one group");
-                String::from_utf8(rest.to_vec()).expect("a text id")
-            })
-            .collect();
+        let ids = self.fitting(words).into_iter().map(|id| {
+            let rest = id.strip_prefix(&G).expect("of the one group");
+            String::from_utf8(rest.to_vec()).expect("a text id")
+        });
+        let mut ids: Vec<_> = ids.collect();
         ids.sort();
-        assert_eq!(answer.hits.len(), answer.matched);
+        assert_eq!(answer.hits.len(), answer.groups);
         (ids.join(" "), answer)
     }
 }
@@ -1430,12 +1446,9 @@ fn a_call_that_runs_across_a_new_generation_starts_again() {
         while let Some(call) = running.join_next().await {
             call.expect("every call");
         }
-        let found = t.query("alpha", LONG).await.expect("an answer");
-        let found: BTreeSet<_> = found
-            .hits
-            .iter()
-            .map(|hit| (hit.id[0], hit.id[16]))
-            .collect();
+        t.query("alpha", LONG).await.expect("an answer");
+        let found = t.fitting("alpha").into_iter().map(|id| (id[0], id[16]));
+        let found: BTreeSet<_> = found.collect();
         assert_eq!(found, BTreeSet::from([(1, b'a'), (1, b'b'), (3, b'a')]));
     });
 }
@@ -1571,7 +1584,7 @@ fn a_recall_answers_nothing_that_went_before_its_last_look() {
         assert_eq!(t.recalled("alpha").await.len(), "da ea ga ha sa xa".len());
         events.take("");
         t.recalled("alpha").await;
-        let checks = events.take("recall_checked");
+        let checks = events.take("hits_checked");
         assert_eq!(checks.len(), 1, "{checks:?}");
         assert!(
             checks[0].contains("texts=12 groups=6 facts_read=0 "),
@@ -1620,7 +1633,191 @@ fn a_recall_answers_nothing_that_went_before_its_last_look() {
         assert!(one.behind);
         assert_eq!(one.hits.len(), 1);
         assert_eq!(&one.hits[0].id[..], b"ssssssssssssssssa");
-        assert!(events.take("recall_checked").len() > 1);
+        assert!(events.take("hits_checked").len() > 1);
+    });
+}
+
+/// The same for a typed search, with a filter: what was edited, hidden, deleted, moved or removed
+/// between the search and its last look is not shown, the next best text of its group is, and the
+/// answer says `behind`. `matched` and `groups` still count them; the next search counts right.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_typed_search_answers_nothing_that_went_before_its_last_look() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let tag = [Bytes::from("ws:a")];
+    let filter = Filter {
+        tags: vec![tag.to_vec()],
+        ..Filter::default()
+    };
+    // The hits, `matched`, `groups` and `behind`.
+    let search = || async {
+        let answer = t.search.query(&t.db, 1, "alpha beta", &filter, 100, LONG);
+        let answer = answer.await.expect("an answer");
+        let hits = answer.hits.iter().map(|hit| {
+            assert_eq!(hit.fit, Fit::All);
+            format!("{}{}", char::from(hit.id[0]), char::from(hit.id[16]))
+        });
+        let hits: BTreeSet<_> = hits.collect();
+        let hits = Vec::from_iter(hits).join(" ");
+        (hits, answer.matched, answer.groups, answer.behind)
+    };
+    world.on(async {
+        for group in *b"eghkmrs" {
+            // `a` is the better one of each group.
+            let documents = [
+                document("a", "alpha beta"),
+                document("b", "alpha beta more"),
+            ];
+            let pushed = push(&t.db, 1, [group; 16], &tag, &documents, LONG).await;
+            pushed.expect("a push");
+        }
+        let before = search().await;
+        assert_eq!(before, ("ea ga ha ka ma ra sa".to_owned(), 14, 7, false));
+
+        let (changer, rt) = (t.clone(), tokio::runtime::Handle::current());
+        *lock(&t.search.before_answer) = Some(Box::new(move || {
+            let change = async {
+                let edited = [document("a", "gamma")];
+                changer.push([b'e'; 16], &edited).await.expect("an edit");
+                let more = [document("c", "gamma")];
+                changer.push([b's'; 16], &more).await.expect("another");
+                changer.hide([b'g'; 16]).await;
+                changer.delete_group([b'h'; 16]).await.expect("cleared");
+                let away = [Bytes::from("ws:b")];
+                let moved = set_group_tags(&changer.db, 1, [b'm'; 16], &away, LONG).await;
+                moved.expect("a move");
+                for (group, gone) in [(b'r', &["a", "b"][..]), (b'k', &["a"])] {
+                    let removed = changer.remove([group; 16], gone).await;
+                    removed.expect("a removal");
+                }
+            };
+            tokio::task::block_in_place(|| rt.block_on(change));
+        }));
+        assert_eq!(search().await, ("eb kb sa".to_owned(), 14, 7, true));
+        assert_eq!(search().await, ("eb kb sa".to_owned(), 4, 3, false));
+    });
+}
+
+/// A whole group can be missing from a search beside a change, also when it has a text that fits
+/// and that nobody touched: it moves from one tag that passes to another, or its better text goes.
+/// The answer says `behind`, and the next one has the group. So it is with a typed search and a
+/// recall. Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_group_missed_beside_a_change_is_told_and_found_next() {
+    let world = World::open(1, LIMITS);
+    let app = world.tenant("app");
+    let [a, b] = ["ws:a", "ws:b"].map(Bytes::from);
+    let filter = Filter {
+        tags: vec![vec![a.clone(), b.clone()]],
+        ..Filter::default()
+    };
+    let words = "lamp kettle garden";
+    // The text found, and `behind`.
+    let search = async |t: &Tenant, typed: bool| {
+        let (ids, behind) = if typed {
+            let answer = t.search.query(&t.db, t.workspace, words, &filter, 10, LONG);
+            let answer = answer.await.expect("an answer");
+            let ids = answer.hits.into_iter().map(|hit| hit.id);
+            (ids.collect::<Vec<_>>(), answer.behind)
+        } else {
+            let ask = Ask {
+                said: words,
+                pasted: "",
+                filter: &filter,
+                now: 0,
+                limit: 10,
+                fresh: Fresh::Now,
+            };
+            let recalled = t.search.recall(&t.db, t.workspace, &ask, LONG).await;
+            let recalled = recalled.expect("an answer");
+            let ids = recalled.hits.into_iter().map(|hit| hit.id);
+            (ids.collect(), recalled.behind)
+        };
+        let rests = ids.iter().map(|id| char::from(id[16]));
+        (rests.collect::<String>(), behind)
+    };
+    world.on(async {
+        let mut workspace = 0;
+        for (change, next) in [("move", "a"), ("remove", "b"), ("push again", "b")] {
+            for typed in [true, false] {
+                workspace += 1;
+                let t = Tenant {
+                    workspace,
+                    ..app.clone()
+                };
+                let documents = [
+                    document("a", "best lamp kettle garden"),
+                    document("b", "old lamp on a shelf"),
+                ];
+                let from = std::slice::from_ref(&a);
+                let pushed = push(&t.db, workspace, G, from, &documents, LONG).await;
+                pushed.expect("a push");
+                assert_eq!(search(&t, typed).await, ("a".to_owned(), false));
+
+                let (changer, to) = (t.clone(), [b.clone()]);
+                let rt = tokio::runtime::Handle::current();
+                *lock(&t.search.before_answer) = Some(Box::new(move || {
+                    let changing = async {
+                        match change {
+                            "move" => set_group_tags(&changer.db, workspace, G, &to, LONG).await,
+                            "remove" => changer.remove(G, &["a"]).await,
+                            _ => changer.push(G, &[document("a", "gone")]).await,
+                        }
+                    };
+                    tokio::task::block_in_place(|| rt.block_on(changing)).expect("a change");
+                }));
+                let case = format!("{change}, typed: {typed}");
+                assert_eq!(search(&t, typed).await, (String::new(), true), "{case}");
+                assert_eq!(search(&t, typed).await, (next.to_owned(), false), "{case}");
+            }
+        }
+    });
+}
+
+/// A group of more texts than one look asks for does not hide the next group. And a push between
+/// two looks drops a hit that the first did not reach: the answer says `behind`.
+/// Integration (~1 s): one database of three nodes, 121 short texts.
+#[retcd_test]
+fn a_push_between_two_looks_is_told_too() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    world.on(async {
+        let many: Vec<_> = (0..120)
+            .map(|n| document(&format!("{n}"), "alpha"))
+            .collect();
+        t.push([b'm'; 16], &many).await.expect("a push");
+        let one = [document("a", "alpha and more")];
+        t.push([b'o'; 16], &one).await.expect("a push");
+        // The groups found, and `behind`.
+        let typed = || async {
+            let answer = t.query("alpha", LONG).await.expect("an answer");
+            assert_eq!((answer.matched, answer.groups), (121, 2));
+            (answer.hits.len(), answer.behind)
+        };
+        let recall = || async {
+            let recalled = t.recall("alpha").await.expect("an answer");
+            (recalled.hits.len(), recalled.behind)
+        };
+        let between = || {
+            let (pusher, one, rt) = (t.clone(), one.clone(), tokio::runtime::Handle::current());
+            at("hits_checked", 1, move || {
+                let pushed = rt.block_on(pusher.push([b'o'; 16], &one));
+                pushed.expect("the same text again");
+            })
+        };
+        assert_eq!(typed().await, (2, false));
+        assert_eq!(typed().with_subscriber(between()).await, (1, true));
+        assert_eq!(typed().await, (2, false));
+        assert_eq!(recall().with_subscriber(between()).await, (1, true));
+        assert_eq!(recall().await, (2, false));
+
+        // Nothing fits what is loaded, and it is still told.
+        let new = [document("a", "omega")];
+        t.push([b'n'; 16], &new).await.expect("a push");
+        let held = t.recall_with("omega", Fresh::Held, LONG).await;
+        let held = held.map(|held| (held.hits.len(), held.behind));
+        assert_eq!(held, Ok((0, true)));
     });
 }
 
@@ -1697,6 +1894,13 @@ fn a_push_with_no_answer_is_sent_again_and_lands_once_or_says_unsettled() {
             assert!(refused.error.no_mutation, "{refused}");
             assert_eq!(refused.error.kind, ErrorKind::Unavailable, "{refused}");
         }
+        // No live case is known for the other kind that tells only of a write.
+        let other = ApiError::new(ErrorKind::GenerationChanged, "the read was refused");
+        let PushError::Rdb(refused) = refused_read(&t.db, other) else {
+            panic!("another error")
+        };
+        assert!(refused.error.no_mutation, "{refused}");
+        assert_eq!(refused.error.kind, ErrorKind::Unavailable, "{refused}");
         heal(&world.db);
     });
 }
@@ -1711,13 +1915,26 @@ fn a_search_finds_exactly_what_is_stored() {
     let world = World::open(1, limits);
     let t = world.tenant("app");
     world.on(async {
-        for (words, limit, says) in [
-            ("a".repeat(1_025), 1, "over 1024 bytes"),
-            ("a".to_owned(), 0, "limit is not 1 to 100"),
-            ("a".to_owned(), 101, "limit is not 1 to 100"),
-            ("!? -".to_owned(), 1, "has no word"),
+        let all = Filter::default();
+        let filter = Filter {
+            not_tags: vec![Bytes::from("ws:none")],
+            ..Filter::default()
+        };
+        let backwards = Filter {
+            from: Some(2),
+            before: Some(2),
+            ..Filter::default()
+        };
+        for (words, filter, limit, says) in [
+            ("a".repeat(1_025), &all, 1, "over 1024 bytes"),
+            ("a".to_owned(), &all, 0, "limit is not 1 to 100"),
+            ("a".to_owned(), &all, 101, "limit is not 1 to 100"),
+            ("!? -".to_owned(), &all, 1, "has no word"),
+            ("!? -".to_owned(), &filter, 1, "has no word"),
+            (" ".to_owned(), &all, 1, "a filter alone"),
+            ("a".to_owned(), &backwards, 1, "is not before"),
         ] {
-            let refused = t.search.query(&t.db, 1, &words, limit, LONG).await;
+            let refused = t.search.query(&t.db, 1, &words, filter, limit, LONG).await;
             assert!(
                 matches!(refused, Err(SearchError::Query(why)) if why.contains(says)),
                 "{says}: {refused:?}"
@@ -1730,6 +1947,9 @@ fn a_search_finds_exactly_what_is_stored() {
         t.put("a", "red one").await;
         t.put("b", "red").await;
         assert_eq!(did(&t.found("red").await.1), (2, 0, 2, true));
+        // Nothing typed, and a filter: all that pass.
+        let every = t.search.query(&t.db, 1, " ", &filter, 1, LONG).await;
+        assert_eq!(every.map(|every| every.matched), Ok(2));
         let mut last = 0;
         for round in 0..3 {
             last = t.put("a", &format!("green round{round}")).await;
@@ -1842,7 +2062,7 @@ fn a_call_that_runs_out_of_time_keeps_its_progress() {
         }
         // Nothing is left to read after these, so the call is done, not late.
         let answer = t.query("x", Duration::ZERO).await.expect("the last 100");
-        assert_eq!((answer.matched, answer.hits.len()), (300, 100));
+        assert_eq!((answer.matched, answer.hits.len()), (300, 1));
         assert_eq!(did(&answer), (100, 0, 300, false));
 
         // While another call has the work, or the workspace, a passed deadline says so at once.
@@ -1873,7 +2093,8 @@ fn a_call_that_runs_out_of_time_keeps_its_progress() {
         // Over the text limit, calling again does not help, and a short deadline does not hide it.
         let mut small = Search::new(world.db.clone());
         small.limits.text_bytes = 99;
-        let refused = small.query(&t.db, 1, "x", 100, Duration::ZERO).await;
+        let all = Filter::default();
+        let refused = small.query(&t.db, 1, "x", &all, 100, Duration::ZERO).await;
         assert!(
             matches!(
                 refused,
@@ -2209,7 +2430,8 @@ fn a_user_who_deletes_enough_is_answered_again_whatever_the_order() {
             "{refused:?}"
         );
         t.hide([b'a'; 16]).await;
-        let _between = t.recall(small).await;
+        let between = t.recall(small).await.expect("the hidden ones do not count");
+        assert_eq!((between.documents, between.unreadable), (3, 0));
         let cleared = t.delete_group([b'a'; 16]).await;
         assert!(matches!(cleared, Ok(Deleted::Cleared)), "{cleared:?}");
         let found = t.recalled(small).await;
@@ -2225,6 +2447,28 @@ fn a_user_who_deletes_enough_is_answered_again_whatever_the_order() {
             ),
             "{refused:?}"
         );
+
+        // The same for texts that the index holds already.
+        let t = world.tenant("held");
+        let two = ["1", "2"].map(|id| document(id, small));
+        for group in *b"ab" {
+            t.push([group; 16], &two).await.expect("a push");
+        }
+        assert_eq!(t.recall(small).await.expect("an answer").documents, 4);
+        let one = [document("1", "x")];
+        t.push([b'c'; 16], &one).await.expect("a push");
+        let refused = t.query(small, LONG).await;
+        assert!(
+            matches!(
+                refused,
+                Err(SearchError::WorkspaceTooLarge { documents: 5, .. })
+            ),
+            "{refused:?}"
+        );
+        t.hide([b'a'; 16]).await;
+        let found = t.query(small, LONG).await;
+        let found = found.expect("the hidden ones do not count");
+        assert_eq!((found.matched, found.documents), (2, 3));
     });
 }
 
@@ -2571,7 +2815,8 @@ fn a_tenant_finds_only_its_own_text() {
         }
 
         let foreign = other.tenant("app");
-        let refused = world.search.query(&foreign.db, 1, "red", 1, LONG).await;
+        let all = Filter::default();
+        let refused = world.search.query(&foreign.db, 1, "red", &all, 1, LONG).await;
         assert!(
             matches!(&refused, Err(SearchError::Rdb(error))
                 if error.kind == ErrorKind::InvalidArgument && error.detail.contains("another AsyncDb")),

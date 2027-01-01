@@ -33,23 +33,24 @@
 //! | `help` | how to try it, in plain words |
 //! | `docs` | push 21 small made-up texts, `D1` to `D21` |
 //! | `remember [@DATE] [TAG ..] TEXT` | push it as a group of its own, with the date of now when none is given |
-//! | `texts on`, `texts off` | whether `recall` also prints the start of each text it found. On when someone types |
-//! | `filter [from=DATE] [before=DATE] [TAG\|TAG ..] [not=TAG] [notgroup=G]` | what later recalls look through; TAGs with `\|` between: one of them. `filter` alone: everything again |
+//! | `texts on`, `texts off` | whether `recall` and `search` also print the start of each text it found. On when someone types |
+//! | `filter [from=DATE] [before=DATE] [TAG\|TAG ..] [not=TAG] [notgroup=G]` | what later recalls and searches look through; TAGs with `\|` between: one of them. `filter` alone: everything again |
 //! | `now DATE` | the time later recalls and `remember` take for now. `now` alone: the clock |
 //! | `recall MESSAGE [++ PASTED]` | what the message, and the text pasted into it, reminds of; `check_ms` is the last look at the store. `behind=true`: something was pushed or deleted since the index last caught up. `recovery=true`: from a read-only recovery copy |
 //! | `fresh now`, `fresh held` | whether a later recall waits for the newest texts, `now` at the start, or answers from what is loaded |
 //! | `warm` | load the index of the workspace, without a wait |
 //! | `open` | how many indexes are loaded, and the memory of this process in MiB |
 //! | `idle` | `Search::unload_idle`, then hand the memory back. An index goes 20 minutes after its last search, or 1 minute after its load when it was only warmed |
-//! | `search WORDS` | the documents that hold every word |
+//! | `search [WORDS]` | `Search::query`, what a person types into a search box: of each group the best document, as `ID@VERSION FIT score=`. FIT is `All`, `Most` or `Weak`. `matched` counts the documents that fit, `groups` their groups. `behind=true`: something was pushed or removed during the search, so a text may be missing or counted wrong; search again. No WORDS, and a `filter`: every document that passes, newest first |
+//! | `limit N` | the most groups a later `search` answers, 1 to 100. 100 at the start |
 //! | `list` | the groups and texts stored, read past `Search`, with their tags, dates and marks. `life=` is which life of the group this is: the version of the facts that its last delete or restore replaced. It shows the first 100 of each, and says so when there are more |
 //! | `put ID VALUE` | one plain put, past the helpers. `\xFFfts1\g{G}R` is a text, `\xFFfts2\g{G}` the facts of `G` |
 //! | `wipe [PREFIX]` | `ScopedDb::delete_prefix` |
 //! | `ws N`, `tenant APP [SUB]` | go to another workspace or tenant; the same `Search` serves all |
 //! | `par A; B \|\| C; D` | the branches at the same time, each one's commands in order |
 //! | `bg A; B \|\| C; D` | as `par`, but it answers at once, and the lines of the branches come between those of later commands. `reopen` lets the running command of each branch end, and starts none after it |
-//! | `load USERS SECONDS [RATE [RECALLS]]` | made-up users at once, and one table: another user's writes, the owner thread, recalls. RATE: messages a minute of each user, 1 when not given. RECALLS: for each message, 1 to 5, or 3 to 5 when not given. The first run in a folder stores 6 MiB a user. Recalls of a loaded index and of a dropped one are counted apart. It ends with 20 minutes of quiet, until every index is idle, and then users who come back, every second one warmed |
-//! | `reopen` | shut the database down and open the folder again. The `filter` stays; `newtags`, `fresh`, `now`, `texts` and `write-ms` are as at the start |
+//! | `load USERS SECONDS [RATE [RECALLS]]` | made-up users at once, and one table: another user's writes, the owner thread, recalls, typed searches: one for each message. RATE: messages a minute of each user, 1 when not given. RECALLS: for each message, 1 to 5, or 3 to 5 when not given. The first run in a folder stores 6 MiB a user. Recalls of a loaded index and of a dropped one are counted apart. It ends with 20 minutes of quiet, until every index is idle, and then users who come back, every second one warmed |
+//! | `reopen` | shut the database down and open the folder again. The `filter` stays; `newtags`, `fresh`, `limit`, `now`, `texts` and `write-ms` are as at the start |
 //! | `promote N` | make node N the owner of partition 1, and wait until it serves |
 //! | `hold A-B`, `heal A-B` | cut and restore the link between two nodes |
 //!
@@ -59,7 +60,7 @@
 //! none.
 //! The log is `<dir>/logs/search_demo.jsonl`; `RUST_LOG` sets its level. It holds no text and no
 //! query. `search_page` and `search_batch` lines show each catch-up, `search_evicted` an index
-//! dropped for space, `recall_checked` each read of a recall's last look, `texts_pushed`,
+//! dropped for space, `hits_checked` each read of the last look, `texts_pushed`,
 //! `documents_removed`, `group_moved`, `group_cleared_batch` and `group_restored` each transaction
 //! of a push, a removal, a move, a clearing and a restore, `group_clear_stopped` a delete that
 //! could not go on, and `text_write_resent` a write whose outcome was not known.
@@ -85,7 +86,7 @@ use rdb_api::{
 };
 use rdb_search::{
     delete_group, push, remove_documents, restore_group, set_group_tags, Ask, Deleted, Document,
-    Filter, Fresh, Group, Hit, PushError, Record, Search, SearchError, FACTS_PREFIX, MAX_HITS,
+    Filter, Fresh, Group, PushError, Record, Search, SearchError, FACTS_PREFIX, MAX_HITS,
     TEXT_PREFIX,
 };
 use tokio::task::JoinHandle;
@@ -118,8 +119,20 @@ not know that a car is an automobile.
      It answers with a name, such as m22.
   5. Ask in your own words:  recall When is Anna's birthday?
   6. Remove one:  forget m22
+  7. Look for something, as in a search box:  search receipt kitchen
+     A search takes a few words. A recall takes a whole message, and more often says nothing.
 
 What to look for: is the right text first? Does it stay quiet when nothing fits?
+
+What search says of each text
+  All                it has every word that counts, or another ending of it: sinks finds sink.
+  Most               it has more than half of them: 2 of 3, 3 of 4, 3 of 5.
+  Weak               it has one or two of them, and nothing has more. It may be something else.
+  About 400 everyday words, such as the, work and new, do not count, unless you type nothing else.
+  It looks for whole words: bicy does not find bicycle. Quotes, AND and the - of -word mean
+  nothing. A typing mistake is not forgiven yet.
+  Of each group, such as one conversation, it shows only the best text. The last line counts all
+  texts that fit (matched), and their groups.
 
 More, when you want it
   remember @2026-03-05 home:garden The fence needs paint
@@ -128,7 +141,8 @@ More, when you want it
                      a pasted text, such as an error message, is judged by itself.
   filter home:garden only texts with this tag.      filter not=home:garden   none of them.
   filter from=2026-03-01 before=2026-04-01          only texts of March.
-  filter             everything again. A filter stays on until then.
+  filter             everything again. A filter stays on until then, for recall and for search.
+  search             with a filter on, and no words: all texts that pass it, the newest first.
   list               what is stored, each text under the name of its group.
 
 Groups: a group is some texts that belong together, such as one conversation
@@ -137,7 +151,8 @@ Groups: a group is some texts that belong together, such as one conversation
   forget chat1 t1    takes one text out of its group, for good. The others stay.
   move chat1 work:office
                      gives the whole group these tags in place of its old ones. Without a tag, it
-                     has none after that.
+                     has none after that. But a text that was pushed with a tag of its own keeps
+                     it, and is still found under it.
   delete chat1       hides the whole group at once and deletes its texts. It takes no new ones.
   restore chat1 home:garden
                      opens a deleted group again, with these tags. It is empty: push its texts
@@ -367,7 +382,7 @@ fn date(when: i64) -> String {
 fn filter(text: &str) -> Result<Filter, String> {
     let mut filter = Filter::default();
     for part in text.split_whitespace() {
-        let one = |text| tag(text).ok_or(format!("{text:?} is not a tag, A:B"));
+        let one = |text| tag(text)?.ok_or(format!("{text:?} is not a tag, A:B"));
         if let Some(date) = part.strip_prefix("from=") {
             filter.from = Some(instant(date)?);
         } else if let Some(date) = part.strip_prefix("before=") {
@@ -403,7 +418,7 @@ fn dated(rest: Bytes, mut text: &str) -> Result<Document, String> {
         text = after;
     }
     let mut tags = Vec::new();
-    while let (Some(tag), after) = (tag(word(text).0), word(text).1) {
+    while let (Some(tag), after) = (tag(word(text).0)?, word(text).1) {
         tags.push(tag);
         text = after;
     }
@@ -416,9 +431,18 @@ fn dated(rest: Bytes, mut text: &str) -> Result<Document, String> {
 }
 
 /// `text` as a tag, when it is one: `A:B`.
-fn tag(text: &str) -> Option<Bytes> {
-    let (kind, name) = text.split_once(':')?;
-    (!kind.is_empty() && !name.is_empty()).then(|| Bytes::copy_from_slice(text.as_bytes()))
+fn tag(text: &str) -> Result<Option<Bytes>, String> {
+    let parts = text.split_once(':');
+    if parts.is_none_or(|(kind, name)| kind.is_empty() || name.is_empty()) {
+        return Ok(None);
+    }
+    if text.ends_with(',') {
+        return Err(format!(
+            "{text:?} is a tag with a comma at its end; write two as ws:home ws:work, and in a \
+             filter ws:home|ws:work for one of them"
+        ));
+    }
+    Ok(Some(Bytes::copy_from_slice(text.as_bytes())))
 }
 
 /// What stands in `text` before a last word `stop`, and whether there is one.
@@ -431,7 +455,8 @@ fn before_stop(text: &str) -> (&str, bool) {
 
 /// The tags of `text`, which has nothing else.
 fn tags(text: &str) -> Result<Vec<Bytes>, String> {
-    let tags = text.split_whitespace().map(tag).collect::<Option<_>>();
+    let tags = text.split_whitespace().map(tag);
+    let tags = tags.collect::<Result<Option<_>, _>>()?;
     tags.ok_or("a tag is A:B".to_owned())
 }
 
@@ -592,11 +617,13 @@ struct Session {
     new_tags: Vec<Bytes>,
     deadline: Duration,
     fresh: Fresh,
-    /// What a recall looks through.
+    /// The most groups `search` answers.
+    limit: usize,
+    /// What a recall and a search look through.
     filter: Filter,
     /// The time a recall takes for now. `None`: the clock.
     now: Option<i64>,
-    /// Whether `recall` prints texts.
+    /// Whether `recall` and `search` print texts.
     texts: bool,
     /// How long a push or a delete may take.
     write: Duration,
@@ -616,6 +643,7 @@ impl Session {
             new_tags: Vec::new(),
             deadline,
             fresh: Fresh::Now,
+            limit: MAX_HITS,
             filter: Filter::default(),
             now: None,
             texts: std::io::stdin().is_terminal(),
@@ -772,7 +800,11 @@ impl Session {
                 let unloaded = unload_idle(&self.search).await?;
                 Ok(format!("unloaded={unloaded} {}", self.loaded()))
             }
-            "search" => self.search(rest).await,
+            "search" => self.search(rest, out).await,
+            "limit" => {
+                self.limit = number(first)?;
+                Ok(String::new())
+            }
             "list" => self.list(out).await,
             "put" => {
                 let (id, value) = (unescape(first)?, unescape(second)?);
@@ -882,7 +914,9 @@ impl Session {
         self.queried = Some(started.elapsed());
         let recalled = recalled.map_err(search_error)?;
         if self.texts {
-            out.extend(self.shown(&recalled.hits).await?);
+            let hits = recalled.hits.iter();
+            let hits = hits.map(|hit| (&hit.id, format!("score {:.2}", hit.score)));
+            out.extend(self.shown(hits.collect(), "Nothing comes to mind.").await?);
         }
         let hits: Vec<_> = recalled
             .hits
@@ -908,12 +942,12 @@ impl Session {
         ))
     }
 
-    /// `hits` with the start of their texts.
-    async fn shown(&self, hits: &[Hit]) -> Result<Vec<String>, String> {
+    /// Documents, and what to say of each, with the start of their texts. `none`: there are none.
+    async fn shown(&self, hits: Vec<(&Bytes, String)>, none: &str) -> Result<Vec<String>, String> {
         let mut lines = Vec::new();
-        for (n, hit) in (1..).zip(hits) {
-            let id = [TEXT_PREFIX, &hit.id].concat();
-            let got = self.tenant.get(self.ws, Bytes::from(id)).await;
+        for (n, (id, fit)) in (1..).zip(hits) {
+            let key = Bytes::from([TEXT_PREFIX, id].concat());
+            let got = self.tenant.get(self.ws, key).await;
             let got = got.map_err(|e| api_error(&e))?.value;
             let Some(Record::Live { when, text, .. }) = got.map(|(_, v)| Record::of_text(&v))
             else {
@@ -921,14 +955,11 @@ impl Session {
             };
             let when = when.map_or("no date".to_owned(), date);
             let start: String = text.chars().take(100).collect();
-            let id = shown_document(&hit.id);
-            lines.push(format!(
-                "  {n}. {id} ({when}, score {:.2}) {start}",
-                hit.score
-            ));
+            let id = shown_document(id);
+            lines.push(format!("  {n}. {id} ({when}, {fit}) {start}"));
         }
         if lines.is_empty() {
-            lines.push("  Nothing comes to mind.".to_owned());
+            lines.push(format!("  {none}"));
         }
         if self.filter != Filter::default() {
             lines.push("  (A filter is on. Type filter to see everything again.)".to_owned());
@@ -936,24 +967,36 @@ impl Session {
         Ok(lines)
     }
 
-    async fn search(&mut self, words: &str) -> Result<String, String> {
+    async fn search(&mut self, words: &str, out: &mut Vec<String>) -> Result<String, String> {
         let started = Instant::now();
-        let answer = self
+        let (user, ws, filter) = (&self.tenant, self.ws, &self.filter);
+        let query = self
             .search
-            .query(&self.tenant, self.ws, words, MAX_HITS, self.deadline)
-            .await;
+            .query(user, ws, words, filter, self.limit, self.deadline);
+        let answer = query.await;
         self.queried = Some(started.elapsed());
         let answer = answer.map_err(search_error)?;
+        if self.texts {
+            let hits = answer.hits.iter();
+            let hits = hits.map(|hit| (&hit.id, format!("{:?}, score {:.2}", hit.fit, hit.score)));
+            out.extend(self.shown(hits.collect(), "Nothing fits.").await?);
+        }
         let hits: Vec<_> = answer
             .hits
             .iter()
-            .map(|hit| format!("{}@{}", shown_document(&hit.id), hit.version))
+            .map(|hit| {
+                let id = shown_document(&hit.id);
+                let (version, fit, score) = (hit.version, hit.fit, hit.score);
+                format!("{id}@{version} {fit:?} score={score:.2}")
+            })
             .collect();
         Ok(format!(
-            "hits=[{}] matched={} documents={} fetched={} removed={} rebuilt={} unreadable={} \
-             recovery={}",
+            "hits=[{}] matched={} groups={}{} documents={} fetched={} removed={} rebuilt={} \
+             unreadable={} recovery={}",
             hits.join(", "),
             answer.matched,
+            answer.groups,
+            if answer.behind { " behind=true" } else { "" },
             answer.documents,
             answer.fetched,
             answer.removed,

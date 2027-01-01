@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use rdb_api::OwnerToken;
-use tantivy::collector::{Count, TopDocs};
+use tantivy::columnar::Column;
 use tantivy::indexer::LogMergePolicy;
 use tantivy::postings::{Postings as _, SegmentPostings, TermInfo};
-use tantivy::query::{BooleanQuery, Query, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value as _, FAST, INDEXED,
     STORED,
@@ -24,7 +23,7 @@ use tantivy::{
 
 use crate::common::{is_common, is_in, ASKING, SUBJECTS};
 use crate::stored::{group_of, Group};
-use crate::{Filter, Hit, SearchError};
+use crate::{Filter, Fit, Hit, SearchError};
 
 /// The name [`analyzer`] is registered under.
 const ANALYZER: &str = "words";
@@ -91,8 +90,8 @@ impl Endings {
     }
 }
 
-/// A word of a message.
-struct Word {
+/// A word of a message or of a typed question.
+pub(crate) struct Word {
     /// As the index holds it, in lower case and without accents.
     text: String,
     /// It is written as a name inside a sentence: a capital, then a small letter. So `Will` and `Go`
@@ -111,7 +110,7 @@ impl Word {
 const FIRST_AFTER: [char; 11] = ['.', '!', '?', ':', '\n', '…', '"', '“', '„', '(', '['];
 
 /// The words of `message`, in order.
-fn words_of(message: &str) -> Vec<Word> {
+pub(crate) fn words_of(message: &str) -> Vec<Word> {
     let mut words = Vec::new();
     let mut end = 0;
     analyzer().token_stream(message).process(&mut |token| {
@@ -129,7 +128,7 @@ fn words_of(message: &str) -> Vec<Word> {
     words
 }
 
-/// The words of a message that have one stem.
+/// The words of a message that have one stem. An empty stem: one word that counts only as typed.
 struct Telling {
     stem: String,
     words: BTreeSet<String>,
@@ -145,6 +144,16 @@ impl Telling {
         }
         let telling = telling.into_iter();
         telling.map(|(stem, words)| Self { stem, words }).collect()
+    }
+
+    /// `words`, each only once, and only as typed.
+    fn as_typed<'a>(words: impl Iterator<Item = &'a Word>) -> Vec<Self> {
+        let words: BTreeSet<_> = words.map(|word| word.text.clone()).collect();
+        let typed = words.into_iter().map(|word| Self {
+            stem: String::new(),
+            words: BTreeSet::from([word]),
+        });
+        typed.collect()
     }
 
     /// What every other form of the word begins with: the stem. Its last letter can differ when it
@@ -166,15 +175,6 @@ fn merge_policy() -> Box<LogMergePolicy> {
     policy.set_min_layer_size(SMALL_SEGMENT);
     policy.set_del_docs_ratio_before_merge(MAX_DELETED);
     Box::new(policy)
-}
-
-/// The words of `query`, as the index holds them.
-pub(crate) fn words(query: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    analyzer()
-        .token_stream(query)
-        .process(&mut |token| words.push(token.text.clone()));
-    words
 }
 
 impl From<tantivy::TantivyError> for SearchError {
@@ -336,12 +336,44 @@ pub(crate) struct View {
     fields: Fields,
 }
 
-/// The documents a message recalls, best first. Each id is read only when it is asked for.
-pub(crate) struct Recall {
+/// The documents a search found, best first, each with its score and `F`, what else the search says
+/// of it. Each id is read only when it is asked for.
+pub(crate) struct Ranking<F> {
     view: Arc<View>,
-    found: std::vec::IntoIter<(f32, DocAddress)>,
+    found: std::vec::IntoIter<(f32, DocAddress, F)>,
     /// The groups that have their hit, or are no longer there.
     settled: BTreeSet<Group>,
+}
+
+/// What a typed search found.
+pub(crate) struct Typed {
+    pub ranking: Ranking<Fit>,
+    /// The documents in `ranking`.
+    pub matched: usize,
+    /// Their groups.
+    pub groups: usize,
+}
+
+/// How the documents hold some words.
+struct Tally {
+    /// How many of the words any document holds, and what these weigh.
+    words: usize,
+    weight: f32,
+    /// Per segment, per document: how many of the words it holds, their weight, its score.
+    held: Vec<Vec<(u16, f32, f32)>>,
+}
+
+impl Tally {
+    /// Each document, how many of the words it holds, their weight, and its score.
+    fn documents(&self) -> impl Iterator<Item = (DocAddress, u16, f32, f32)> + '_ {
+        let segments = (0..).zip(&self.held);
+        segments.flat_map(|(segment, documents)| {
+            let documents = (0..).zip(documents);
+            documents.map(move |(doc, (count, weight, score))| {
+                (DocAddress::new(segment, doc), *count, *weight, *score)
+            })
+        })
+    }
 }
 
 impl WorkspaceIndex {
@@ -596,29 +628,93 @@ impl View {
         }
     }
 
-    /// The best `limit` documents that hold every one of `words`, best first, and how many hold
-    /// them all.
+    /// The documents that pass `filter` and that a person who typed `words` looks for. No words:
+    /// all that pass. By fit, then by score, then the newest first; those without a date last.
     pub(crate) fn search(
+        self: Arc<Self>,
+        words: &[Word],
+        filter: &Filter,
+    ) -> Result<Typed, SearchError> {
+        let dates = self.dates()?;
+        // All ids: they tell the groups, and keep the order of equal documents the same.
+        let mut found = Vec::new();
+        for (fit, score, address) in self.fits(words, &self.passing(filter)?)? {
+            let id = self.hit(score, address)?.id;
+            found.push((fit, score, date_of(&dates, address), id, address));
+        }
+        found.sort_by(|(fit_a, a, when_a, id_a, _), (fit_b, b, when_b, id_b, _)| {
+            let worse = fit_a.cmp(fit_b).then(b.total_cmp(a));
+            worse.then(when_b.cmp(when_a)).then(id_a.cmp(id_b))
+        });
+        let groups: BTreeSet<_> = found.iter().map(|(_, _, _, id, _)| group_of(id)).collect();
+        let (matched, groups) = (found.len(), groups.len());
+        let found = found.into_iter();
+        let found = found.map(|(fit, score, _, _, address)| (score, address, fit));
+        Ok(Typed {
+            ranking: self.ranking(found.collect()),
+            matched,
+            groups,
+        })
+    }
+
+    /// The documents of `passing` that fit `words`, and their scores. Common words count only when
+    /// there is no other, and then as typed. Otherwise they only move the full matches: letting
+    /// them score everywhere puts `What was the name of the song` above the plumber when somebody
+    /// asks for the name of the plumber.
+    fn fits(
         &self,
-        words: &[String],
-        limit: usize,
-    ) -> Result<(Vec<Hit>, usize), SearchError> {
-        let terms = words
+        words: &[Word],
+        passing: &[Vec<bool>],
+    ) -> Result<Vec<(Fit, f32, DocAddress)>, SearchError> {
+        let mut endings = Endings::new();
+        let telling = Telling::of(words.iter().filter(|word| word.tells()), &mut endings);
+        let common = Telling::as_typed(words.iter().filter(|word| !word.tells()));
+        let only_common = telling.is_empty();
+        let (counted, common) = if only_common {
+            (common, telling)
+        } else {
+            (telling, common)
+        };
+        let tally = self.tally(&counted, counted.len(), passing, &mut endings)?;
+        let holding = |least: usize| -> Vec<_> {
+            let documents = tally.documents().zip(passing.iter().flatten());
+            let holding =
+                documents.filter(|((_, count, ..), pass)| **pass && usize::from(*count) >= least);
+            holding.map(|(document, _)| document).collect()
+        };
+        // 60%, rounded up.
+        let mut found = holding((3 * counted.len()).div_ceil(5));
+        let weak = found.is_empty() && !only_common;
+        if weak {
+            found = holding(1);
+        }
+        let all = |count| usize::from(count) == counted.len();
+        let mut full: Vec<_> = passing
             .iter()
-            .map(|word| {
-                let term = Term::from_field_text(self.fields.text, word);
-                Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)) as Box<dyn Query>
-            })
+            .map(|segment| vec![false; segment.len()])
             .collect();
-        let (top, matched) = self.searcher.search(
-            &BooleanQuery::intersection(terms),
-            &(TopDocs::with_limit(limit).order_by_score(), Count),
-        )?;
-        let hits = top
-            .into_iter()
-            .map(|(score, address)| self.hit(score, address))
-            .collect::<Result<_, SearchError>>()?;
-        Ok((hits, matched))
+        for (address, count, ..) in &found {
+            full[address.segment_ord as usize][address.doc_id as usize] = all(*count);
+        }
+        let more = self.tally(&common, common.len(), &full, &mut endings)?;
+        let found = found.into_iter().map(|(address, count, _, score)| {
+            let fit = match all(count) {
+                true => Fit::All,
+                false if weak => Fit::Weak,
+                false => Fit::Most,
+            };
+            let (_, _, more) = more.held[address.segment_ord as usize][address.doc_id as usize];
+            (fit, score + more, address)
+        });
+        Ok(found.collect())
+    }
+
+    fn ranking<F>(self: Arc<Self>, found: Vec<(f32, DocAddress, F)>) -> Ranking<F> {
+        Ranking {
+            view: self,
+            found: found.into_iter(),
+            settled: BTreeSet::new(),
+        }
     }
 
     fn hit(&self, score: f32, address: DocAddress) -> Result<Hit, SearchError> {
@@ -643,7 +739,7 @@ impl View {
         pasted: &str,
         filter: &Filter,
         now: i64,
-    ) -> Result<Recall, SearchError> {
+    ) -> Result<Ranking<()>, SearchError> {
         let passing = self.passing(filter)?;
         let mut endings = Endings::new();
         let words = words_of(said);
@@ -663,24 +759,20 @@ impl View {
             let best = found.entry(address).or_default();
             *best = best.max(score);
         }
-        let segments = self.searcher.segment_readers().iter();
-        let dates = segments
-            .map(|segment| segment.fast_fields().column_opt::<i64>(WHEN))
-            .collect::<tantivy::Result<Vec<_>>>()?;
+        let dates = self.dates()?;
         let mut found: Vec<_> = found
             .into_iter()
-            .map(|(address, score)| {
-                let dates = &dates[address.segment_ord as usize];
-                let when = dates.as_ref().and_then(|dates| dates.first(address.doc_id));
-                (score * newness(when, now), address)
-            })
+            .map(|(address, score)| (score * newness(date_of(&dates, address), now), address, ()))
             .collect();
-        found.sort_by(|(a, at_a), (b, at_b)| b.total_cmp(a).then(at_a.cmp(at_b)));
-        Ok(Recall {
-            view: self,
-            found: found.into_iter(),
-            settled: BTreeSet::new(),
-        })
+        found.sort_by(|(a, at_a, ()), (b, at_b, ())| b.total_cmp(a).then(at_a.cmp(at_b)));
+        Ok(self.ranking(found))
+    }
+
+    /// For each segment, when its documents happened.
+    fn dates(&self) -> Result<Vec<Option<Column<i64>>>, SearchError> {
+        let segments = self.searcher.segment_readers().iter();
+        let dates = segments.map(|segment| segment.fast_fields().column_opt(WHEN));
+        Ok(dates.collect::<tantivy::Result<_>>()?)
     }
 
     /// For each segment, which of its documents are alive and pass `filter`.
@@ -749,6 +841,23 @@ impl View {
         endings: &mut Endings,
     ) -> Result<(Vec<(DocAddress, f32)>, bool), SearchError> {
         let least = if telling.len() <= SHORT_MESSAGE { 1 } else { 2 };
+        let tally = self.tally(telling, RECALL_WORDS, passing, endings)?;
+        let found = tally
+            .documents()
+            .filter(|(_, count, held, _)| *count >= least && *held >= RECALL_FLOOR * tally.weight);
+        let found = found.map(|(address, _, _, score)| (address, score));
+        Ok((found.collect(), tally.words > 0))
+    }
+
+    /// How the documents of `passing` hold the `most` rarest of `telling`. A word that none of them
+    /// holds does not count as one of these.
+    fn tally(
+        &self,
+        telling: &[Telling],
+        most: usize,
+        passing: &[Vec<bool>],
+        endings: &mut Endings,
+    ) -> Result<Tally, SearchError> {
         let segments = self.searcher.segment_readers();
         let inverted = segments
             .iter()
@@ -776,39 +885,46 @@ impl View {
             .map(|segment| segment.get_fieldnorms_reader(self.fields.text))
             .collect::<tantivy::Result<Vec<_>>>()?;
         let total = passing.iter().flatten().filter(|pass| **pass).count() as f32;
-        // Per segment, per document: how many of the words it holds, their weight, its score.
-        let mut held: Vec<Vec<(u8, f32, f32)>> = passing
-            .iter()
-            .map(|segment| vec![(0, 0.0, 0.0); segment.len()])
-            .collect();
-        let (mut words, mut all) = (0, 0.0);
+        let held = passing.iter();
+        let mut tally = Tally {
+            words: 0,
+            weight: 0.0,
+            held: held.map(|all| vec![(0, 0.0, 0.0); all.len()]).collect(),
+        };
         for (_, forms) in rarest {
-            if words == RECALL_WORDS {
+            if tally.words == most {
                 break;
             }
             // How often each document holds the word, in any form. This is for the order only: a word
             // with another ending is one of the words it holds, and has the whole weight.
-            let mut holding = BTreeMap::<_, f32>::new();
+            let mut holding = Vec::new();
             for (at, (form, counts)) in forms {
                 let postings =
                     inverted[at].read_postings_from_terminfo(&form, IndexRecordOption::WithFreqs);
                 for (doc, times) in documents(postings.map_err(tantivy::TantivyError::from)?) {
                     if passing[at][doc as usize] {
-                        *holding.entry((at, doc)).or_default() += times as f32 * counts;
+                        holding.push(((at, doc), times as f32 * counts));
                     }
                 }
             }
             if holding.is_empty() {
                 continue;
             }
-            words += 1;
+            // One entry a document. The postings of one form are in order already.
+            holding.sort_by_key(|(at, _)| *at);
+            holding.dedup_by(|(other, times), (at, all)| {
+                let same = other == at;
+                *all += if same { *times } else { 0.0 };
+                same
+            });
+            tally.words += 1;
             let documents = holding.len() as f32;
             let weight = (1.0 + (total - documents + 0.5) / (documents + 0.5)).ln();
-            all += weight;
+            tally.weight += weight;
             for ((at, doc), times) in holding {
                 let mean = inverted[at].total_num_tokens() as f32 / segments[at].max_doc() as f32;
                 let length = norms[at].fieldnorm(doc) as f32;
-                let (count, held, score) = &mut held[at][doc as usize];
+                let (count, held, score) = &mut tally.held[at][doc as usize];
                 *count += 1;
                 *held += weight;
                 *score +=
@@ -816,15 +932,7 @@ impl View {
             }
         }
 
-        let mut found = Vec::new();
-        for (segment, documents) in (0..).zip(held) {
-            for (doc, (count, held, score)) in (0..).zip(documents) {
-                if count >= least && held >= RECALL_FLOOR * all {
-                    found.push((DocAddress::new(segment, doc), score));
-                }
-            }
-        }
-        Ok((found, words > 0))
+        Ok(tally)
     }
 }
 
@@ -868,6 +976,12 @@ fn documents(mut postings: SegmentPostings) -> impl Iterator<Item = (DocId, u32)
     })
 }
 
+/// When the document at `address` happened, by the `dates` of each segment.
+fn date_of(dates: &[Option<Column<i64>>], address: DocAddress) -> Option<i64> {
+    let dates = dates[address.segment_ord as usize].as_ref();
+    dates.and_then(|dates| dates.first(address.doc_id))
+}
+
 /// What the score of a document of `when` is multiplied with: 1 when it is new, half when it is old
 /// or has no date.
 fn newness(when: Option<i64>, now: i64) -> f32 {
@@ -878,24 +992,24 @@ fn newness(when: Option<i64>, now: i64) -> f32 {
     (0.5 + 0.5 * new) as f32
 }
 
-impl Recall {
+impl<F> Ranking<F> {
     /// The next best documents of groups that are not settled, until they are of `groups` groups
     /// or `most` in number. None: there are no more.
     pub(crate) fn next(
         &mut self,
         groups: usize,
         most: usize,
-    ) -> Result<Vec<(Group, Hit)>, SearchError> {
+    ) -> Result<Vec<(Group, Hit, F)>, SearchError> {
         let (mut next, mut met) = (Vec::new(), BTreeSet::new());
         while met.len() < groups && next.len() < most {
-            let Some((score, address)) = self.found.next() else {
+            let Some((score, address, fit)) = self.found.next() else {
                 break;
             };
             let hit = self.view.hit(score, address)?;
             let group = group_of(&hit.id).expect("only a text of a live group is indexed");
             if !self.settled.contains(&group) {
                 met.insert(group);
-                next.push((group, hit));
+                next.push((group, hit, fit));
             }
         }
         Ok(next)
