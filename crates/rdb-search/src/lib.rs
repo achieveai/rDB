@@ -39,8 +39,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rdb_api::{
-    ApiError, AsyncDb, ErrorKind, Look, OwnerToken, PartitionId, ScopedDb, ScopedPutError, Seen,
-    Value, VersionPage, MAX_PAGE, MAX_VALUE,
+    ApiError, AsyncDb, ErrorKind, ListedValue, Look, OwnerToken, PartitionId, ScopedDb,
+    ScopedPutError, Seen, Value, ValuePage, VersionPage, MAX_PAGE, MAX_VALUE,
 };
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
@@ -73,7 +73,7 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 /// The most groups one query or recall answers.
 pub const MAX_HITS: usize = 100;
 
-/// The most text one batch reads before it is indexed.
+/// The most text one batch reads before it is indexed. The last page of a load's batch can pass it.
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// The texts a call reads before its deadline can stop it. Listing the ids alone can take longer
 /// than a short deadline, and a call that then read one text would need a call per document.
@@ -667,13 +667,7 @@ impl Workspace<'_> {
             Ok(got) => Ok(got.value.map(|(version, bytes)| Changed {
                 id,
                 version,
-                found: match Record::of_text(&bytes) {
-                    Record::Live {
-                        when, tags, text, ..
-                    } => Found::Text(Text { text, when, tags }),
-                    Record::Deleted { .. } => Found::Mark,
-                    Record::Plain | Record::Unreadable => Found::Unreadable,
-                },
+                found: found_in(&bytes),
             })),
             // Not a byte string: another document, or a map, set, list or blob.
             Err(refused) if refused.kind == ErrorKind::InvalidArgument => Ok(Some(Changed {
@@ -693,11 +687,7 @@ impl Workspace<'_> {
                 Seen::Doc(facts) => Some((
                     facts.version,
                     match &facts.value {
-                        Value::Bytes(bytes) => match Record::of_facts(bytes) {
-                            Record::Live { tags, .. } => GroupState::Live(tags.into()),
-                            Record::Deleted { .. } => GroupState::Deleted,
-                            Record::Plain | Record::Unreadable => GroupState::Unreadable,
-                        },
+                        Value::Bytes(bytes) => state_in(bytes),
                         _ => GroupState::Unreadable,
                     },
                 )),
@@ -707,6 +697,26 @@ impl Workspace<'_> {
             Err(refused) if refused.kind == ErrorKind::InvalidArgument => None,
             Err(refused) => return Err(refused.into()),
         })
+    }
+}
+
+/// What the stored text `bytes` is.
+fn found_in(bytes: &[u8]) -> Found<Text> {
+    match Record::of_text(bytes) {
+        Record::Live {
+            when, tags, text, ..
+        } => Found::Text(Text { text, when, tags }),
+        Record::Deleted { .. } => Found::Mark,
+        Record::Plain | Record::Unreadable => Found::Unreadable,
+    }
+}
+
+/// What the stored facts `bytes` say of their group.
+fn state_in(bytes: &[u8]) -> GroupState {
+    match Record::of_facts(bytes) {
+        Record::Live { tags, .. } => GroupState::Live(tags.into()),
+        Record::Deleted { .. } => GroupState::Deleted,
+        Record::Plain | Record::Unreadable => GroupState::Unreadable,
     }
 }
 
@@ -1285,26 +1295,31 @@ impl Search {
 
     /// Make the index hold what is stored: read the facts of each group whose facts moved, walk
     /// the texts of those groups by id and version, read each one the index does not hold at that
-    /// version and with the tags its group has now, and drop each one that is gone. The first time
-    /// it walks all texts at once. A text of a group that is not live is not read. One damaged
-    /// after it was indexed is not noticed here; reading it is what notices.
+    /// version and with the tags its group has now, and drop each one that is gone. A text of a
+    /// group that is not live is not read. One damaged after it was indexed is not noticed here;
+    /// reading it is what notices.
+    ///
+    /// The first time it walks all texts at once: [`Self::load`]. What a load that ended `Behind`
+    /// left in the index is looked at by version, as above, and the load goes on after it.
     ///
     /// It reads no text while an id that the index holds is still to be met: that one may be gone. So
-    /// a workspace is refused for what is stored, not for what the index still held. A first load
-    /// reads as it lists. More ids than the limit: it stops at once. So it keeps at most a page over
-    /// [`MAX_DOCUMENTS`] of them, and the index, which drops the old texts with the first batch,
-    /// never grows past the limits by more than a batch, however many calls there are.
+    /// a workspace is refused for what is stored, not for what the index still held. More ids than
+    /// the limit: it stops at once. So it keeps at most a page over [`MAX_DOCUMENTS`] of them, and
+    /// the index, which drops the old texts with the first batch, never grows past the limits by
+    /// more than a batch, however many calls there are.
     async fn catch_up(
         &self,
         workspace: &Workspace<'_>,
         mut held: Held,
         done: &mut CatchUp,
     ) -> Result<Held, SearchError> {
-        // Before the texts: whoever creates a group writes its facts first.
-        self.catch_up_facts(workspace, &mut held).await?;
         let first = lock(&held.shared.view).is_none();
+        // Before the texts: whoever creates a group writes its facts first.
+        self.catch_up_facts(workspace, &mut held, first).await?;
+        // How far a load that goes on has come.
+        let loaded = held.index().last_id().filter(|_| first).cloned();
         let walks: Vec<_> = if first {
-            vec![Bytes::new()]
+            loaded.iter().map(|_| Bytes::new()).collect()
         } else {
             let moved = held.index().moved().iter();
             moved.map(|group| Bytes::copy_from_slice(group)).collect()
@@ -1319,8 +1334,12 @@ impl Search {
                 page_number += 1;
                 let permit = self.turn(workspace, &held).await?;
                 let from = after.as_ref().map(|id| text_key(id));
-                let page = self.listed(workspace, &held, text_key(&walk), from).await?;
+                let mut page = self.listed(workspace, &held, text_key(&walk), from).await?;
                 drop(permit);
+                if let Some(loaded) = loaded.as_ref().map(|id| text_key(id)) {
+                    page.entries.retain(|(id, _)| *id <= loaded);
+                    page.next = page.next.filter(|next| *next < loaded);
+                }
 
                 // Through the page's last id, or to the end of the walk when no page follows.
                 let last = page.next.as_ref().map(document_of);
@@ -1354,10 +1373,6 @@ impl Search {
                     .extend(ids.filter(|id| !stored.contains(*id)).cloned());
                 let gone = done.gone.len() - gone;
                 documents -= gone;
-                let ahead = index
-                    .ids_between(&walk, last.as_ref(), None)
-                    .next()
-                    .is_some();
                 tracing::debug!(
                     partition = workspace.partition.0,
                     page = page_number,
@@ -1374,9 +1389,6 @@ impl Search {
                 if last.is_none() {
                     break;
                 }
-                if first && !ahead && done.stale.len() >= self.limits.page {
-                    held = self.read_listed(workspace, held, done).await?;
-                }
                 after = last;
             }
         }
@@ -1385,8 +1397,126 @@ impl Search {
             return Err(held.refuse(done.marker, documents, 0));
         }
         held = self.read_listed(workspace, held, done).await?;
+        if first {
+            held = self.load(workspace, held, done, loaded, met).await?;
+        }
         held.index_mut().looked_at_groups();
         Ok(held)
+    }
+
+    /// The last part of a first [`Self::catch_up`]: read all texts after `after`, of which the
+    /// index holds none, page by page with their ids, and index them in batches. `met`: how many
+    /// stored ones come before.
+    async fn load(
+        &self,
+        workspace: &Workspace<'_>,
+        mut held: Held,
+        done: &mut CatchUp,
+        after: Option<Bytes>,
+        mut met: usize,
+    ) -> Result<Held, SearchError> {
+        let mut after = after.map(|id| text_key(&id));
+        let (mut pages, mut last, mut late) = (0, false, false);
+        loop {
+            let (documents, text_bytes) = held.index().stored();
+            if text_bytes > self.limits.text_bytes {
+                return Err(held.refuse(done.marker, documents, text_bytes));
+            }
+            if last {
+                return Ok(held);
+            }
+            if late {
+                return Err(SearchError::Behind {
+                    documents: held.index().documents(),
+                });
+            }
+            let permit = self.turn(workspace, &held).await?;
+            let (mut changed, mut batch_bytes) = (Vec::new(), 0);
+            let mut fetched = 0;
+            let started = Instant::now();
+            // Stop while one more of any size still fits; the page that gets there ends first.
+            while batch_bytes + MAX_VALUE <= self.limits.batch_bytes
+                && changed.len() < self.limits.page
+            {
+                let mut room = self.limits.page - changed.len();
+                if workspace.clock.passed() {
+                    let least = MIN_FETCHED.saturating_sub(done.fetched + fetched);
+                    if least == 0 {
+                        // Late only when something is left.
+                        let rest = self.listed_values(workspace, &held, TEXT_PREFIX, &after, 1);
+                        late = !rest.await?.entries.is_empty();
+                        last = !late;
+                        break;
+                    }
+                    room = room.min(least);
+                }
+                let page = self.listed_values(workspace, &held, TEXT_PREFIX, &after, room);
+                let page = page.await?;
+                pages += 1;
+                tracing::debug!(
+                    partition = workspace.partition.0,
+                    page = pages,
+                    listed = page.entries.len(),
+                    last = page.next.is_none(),
+                    "search_page"
+                );
+                for (id, version, value) in page.entries {
+                    let document = document_of(&id);
+                    if held.index().hidden(&document) {
+                        continue;
+                    }
+                    met += 1;
+                    let (version, found) = match (held.index().unread(&document), value) {
+                        (Some(unread), _) => (version, unread),
+                        (None, ListedValue::Bytes(bytes)) => (version, found_in(&bytes)),
+                        (None, ListedValue::Other) => (version, Found::Unreadable),
+                        // Read by itself: that refuses, and names the object in the log.
+                        (None, ListedValue::Damaged) => {
+                            match workspace.fetch(&id, version).await? {
+                                Some(text) => (text.version, text.found),
+                                None => continue,
+                            }
+                        }
+                    };
+                    fetched += usize::from(!matches!(found, Found::NoFacts));
+                    if let Found::Text(text) = &found {
+                        batch_bytes += text.len();
+                    }
+                    changed.push(Changed {
+                        id: Bytes::copy_from_slice(&document),
+                        version,
+                        found,
+                    });
+                }
+                if met > self.limits.documents {
+                    return Err(held.refuse(done.marker, met, 0));
+                }
+                after = page.next;
+                if after.is_none() {
+                    last = true;
+                    break;
+                }
+            }
+            done.fetched += fetched;
+            if changed.is_empty() {
+                continue;
+            }
+            let (read, unread) = (started.elapsed(), changed.len() - fetched);
+            (held, ()) = held
+                .run(permit, move |index| index.apply(&[], changed).map(|_| ()))
+                .await?;
+            tracing::debug!(
+                partition = workspace.partition.0,
+                fetched,
+                unread,
+                batch_bytes,
+                documents = held.index().documents(),
+                late,
+                read_us = read.as_micros(),
+                commit_us = (started.elapsed() - read).as_micros(),
+                "search_batch"
+            );
+        }
     }
 
     /// The last part of [`Self::catch_up`]: read what `done` lists and index it, in batches.
@@ -1472,19 +1602,38 @@ impl Search {
         }
     }
 
-    /// The first part of [`Self::catch_up`]: what the stored facts of each group say.
+    /// The first part of [`Self::catch_up`]: what the stored facts of each group say. The `first`
+    /// time it lists them with their values.
     async fn catch_up_facts(
         &self,
         workspace: &Workspace<'_>,
         held: &mut Held,
+        first: bool,
     ) -> Result<(), SearchError> {
         let (mut stored, mut read) = (BTreeSet::new(), 0);
         let mut after: Option<Bytes> = None;
         loop {
             let _permit = self.turn(workspace, held).await?;
-            let prefix = Bytes::from_static(FACTS_PREFIX);
-            let page = self.listed(workspace, held, prefix, after).await?;
-            for (id, version) in page.entries {
+            let (entries, next) = if first {
+                let limit = self.limits.page;
+                let page = self.listed_values(workspace, held, FACTS_PREFIX, &after, limit);
+                let page = page.await?;
+                let entries = page.entries.into_iter().map(|(id, version, value)| {
+                    let state = match value {
+                        ListedValue::Bytes(bytes) => Some(state_in(&bytes)),
+                        ListedValue::Other | ListedValue::Damaged => None,
+                    };
+                    (id, version, state)
+                });
+                (entries.collect(), page.next)
+            } else {
+                let prefix = Bytes::from_static(FACTS_PREFIX);
+                let page = self.listed(workspace, held, prefix, after).await?;
+                let entries = page.entries.into_iter();
+                let entries: Vec<_> = entries.map(|(id, version)| (id, version, None)).collect();
+                (entries, page.next)
+            };
+            for (id, version, state) in entries {
                 // An id of another length is nobody's group.
                 let Ok(group) = Group::try_from(&id[FACTS_PREFIX.len()..]) else {
                     continue;
@@ -1499,14 +1648,18 @@ impl Search {
                     });
                 }
                 read += 1;
-                match workspace.facts(&group).await? {
+                let facts = match state {
+                    Some(state) => Some((version, state)),
+                    None => workspace.facts(&group).await?,
+                };
+                match facts {
                     Some((version, state)) => held.index_mut().set_facts(group, version, state),
                     None => {
                         stored.remove(&group);
                     }
                 }
             }
-            after = page.next;
+            after = next;
             if after.is_none() {
                 break;
             }
@@ -1531,6 +1684,20 @@ impl Search {
     ) -> Result<VersionPage, SearchError> {
         let (user, page) = (workspace.tenant, self.limits.page);
         let list = || user.list_versions(workspace.space, prefix.clone(), after.clone(), page);
+        self.led(workspace, held.index().token, list).await
+    }
+
+    /// The next page of the objects whose id starts with `prefix`, with their values.
+    async fn listed_values(
+        &self,
+        workspace: &Workspace<'_>,
+        held: &Held,
+        prefix: &'static [u8],
+        after: &Option<Bytes>,
+        limit: usize,
+    ) -> Result<ValuePage, SearchError> {
+        let (user, prefix) = (workspace.tenant, Bytes::from_static(prefix));
+        let list = || user.list_values(workspace.space, prefix.clone(), after.clone(), limit);
         self.led(workspace, held.index().token, list).await
     }
 

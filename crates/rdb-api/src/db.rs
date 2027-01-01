@@ -41,7 +41,7 @@ pub use rdb_storage::StorageOptions;
 use rdb_value::collection::ElemOp;
 use rdb_value::delta::{Delta, Op};
 use rdb_value::envelope::Kind as ObjectKind;
-use rdb_value::keys::Listed;
+use rdb_value::keys::{Listed, RootValue};
 use rdb_value::value::Value;
 use rdb_value::{Document, Expected};
 use tokio::runtime::Handle;
@@ -563,6 +563,30 @@ pub struct VersionPage {
     pub at: Seq,
 }
 
+/// What [`Db::list_values_in`] found in an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListedValue {
+    /// A byte string.
+    Bytes(Bytes),
+    /// Another document, or a map, set, list or blob.
+    Other,
+    /// It does not open. Reading the object says why: it is damaged, or a newer build wrote it.
+    Damaged,
+}
+
+/// A page of [`Db::list_values_in`]: objects with a root, in id order, from one view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValuePage {
+    /// The id, whole, the root's version and the value of each object.
+    pub entries: Vec<(Bytes, u64, ListedValue)>,
+    /// As [`ObjectPage::next`].
+    pub next: Option<Bytes>,
+    /// The storage generation of the view.
+    pub generation: Generation,
+    /// The position of the view.
+    pub at: Seq,
+}
+
 /// A [`Db::delete_prefix_in`] that stopped (#147): how many objects it emptied first, and why it
 /// stopped. It is not atomic: run it again to finish, once the cause is gone. Its message says
 /// so only when a rerun can finish ([`Self::rerun_can_finish`]).
@@ -870,7 +894,8 @@ struct Opened {
     restart_holds: Mutex<Vec<RestartHold>>,
 }
 
-/// Where a crate test may hold a restart ([`Db::hold_restart`], #170 review r7).
+/// Where a crate test may hold a restart, or a call beside one ([`Db::hold_restart`], #170 review
+/// r7).
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestartStage {
@@ -879,6 +904,8 @@ pub(crate) enum RestartStage {
     /// The new handle is in place under the node lock, and the restart has not yet dropped
     /// its mark.
     Published,
+    /// A [`Db::list_values_in`] has its view, and has not walked it.
+    Lent,
 }
 
 /// One held restart stage: where it holds, the sender that says it got there, and the
@@ -4423,6 +4450,8 @@ impl Db {
             // record names now (#80 S3 R1s). It moves the route only: the answer is still
             // `None`, so each caller reports its own timeout outcome as before.
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A late answer may be a view, which must not wait here: [`host::LentView`].
+                drop(answer);
                 self.refresh_owner(partition);
                 None
             }
@@ -5760,8 +5789,9 @@ impl Db {
     /// `INVALID_ARGUMENT` (`KindMismatch`) when `look` does not fit the object's kind.
     /// `INCOMPATIBLE_VERSION` (retry `Quarantine`) when a record the read meets was written by a
     /// newer build, named before anything else about that record (M9 S7); a page that stops
-    /// before that record answers as usual. `INVALID_ARGUMENT` for a [`Look::Versions`] or a
-    /// [`Look::VersionsOf`]: use [`Self::list_versions_in`] or [`Self::versions_of_in`].
+    /// before that record answers as usual. `INVALID_ARGUMENT` for a [`Look::Versions`], a
+    /// [`Look::Values`] or a [`Look::VersionsOf`]: use [`Self::list_versions_in`],
+    /// [`Self::list_values_in`] or [`Self::versions_of_in`].
     pub fn read(&self, object: &[u8], look: Look) -> Result<ReadOk, ApiError> {
         if let Some(error) = self.refuse_groupless("read", "use read_in") {
             return Err(error);
@@ -5781,9 +5811,13 @@ impl Db {
         object: &[u8],
         look: Look,
     ) -> Result<ReadOk, ApiError> {
-        if matches!(look, Look::Versions { .. } | Look::VersionsOf { .. }) {
+        if matches!(
+            look,
+            Look::Versions { .. } | Look::Values { .. } | Look::VersionsOf { .. }
+        ) {
             return Err(ApiError::invalid(
-                "a read takes no versions look; use list_versions_in or versions_of_in",
+                "a read takes no versions or values look; use list_versions_in, list_values_in or \
+                 versions_of_in",
             ));
         }
         self.read_call(ClientCall::Get {
@@ -5799,6 +5833,31 @@ impl Db {
     }
 
     fn read_within(&self, call: ClientCall, wait: Duration) -> Result<ReadOk, ApiError> {
+        match self.read_answer(call, wait)? {
+            Answer::Read {
+                outcome,
+                seen,
+                generation,
+                at,
+                recovery_mode,
+            } => Ok(ReadOk {
+                seen,
+                generation,
+                at,
+                waited: outcome == ReadServiceOutcome::WaitedAtBarrier,
+                recovery_mode,
+            }),
+            other => {
+                let error = ApiError::host(&format!("a read was answered with {other:?}"));
+                // It may be a view: [`host::LentView`].
+                drop(other);
+                Err(self.explained(error))
+            }
+        }
+    }
+
+    /// What the owner answers a read `call` with, unless it refuses it.
+    fn read_answer(&self, call: ClientCall, wait: Duration) -> Result<Answer, ApiError> {
         if let Some(error) = self.removed_refusal() {
             return Err(error);
         }
@@ -5815,23 +5874,8 @@ impl Db {
                 outcome: ReadServiceOutcome::Rejected(kind),
                 ..
             }) => Err(refused_read(kind)),
-            Some(Answer::Read {
-                outcome,
-                seen,
-                generation,
-                at,
-                recovery_mode,
-            }) => Ok(ReadOk {
-                seen,
-                generation,
-                at,
-                waited: outcome == ReadServiceOutcome::WaitedAtBarrier,
-                recovery_mode,
-            }),
             Some(Answer::Error { error, .. }) => Err(error),
-            Some(other) => Err(ApiError::host(&format!(
-                "a read was answered with {other:?}"
-            ))),
+            Some(answer) => Ok(answer),
             None => Err(ApiError::new(
                 ErrorKind::Unavailable,
                 format!("no read answer in {wait:?}"),
@@ -5973,6 +6017,74 @@ impl Db {
             entries,
             generation: read.generation,
             at: read.at,
+        })
+    }
+
+    /// The id, version and value of each object [`Self::list_in`] lists, in the same order. A page
+    /// ends after `limit` of them, and once its values are over 256 KiB together; it holds one at
+    /// least, when there is one. A value that does not open does not refuse the page: the entry
+    /// says [`ListedValue::Damaged`].
+    ///
+    /// The owner's thread only hands over the view. **This thread walks it**, and reads, checks and
+    /// decodes each value, so call it where that may block. Only a process that runs the
+    /// partition's owner can ask: the look has no wire form.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_versions_in`].
+    pub fn list_values_in(
+        &self,
+        group: AffinityId,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ValuePage, ApiError> {
+        let call = ClientCall::Get {
+            identity: self.identity(),
+            group,
+            object: Bytes::copy_from_slice(prefix),
+            look: Look::Values {
+                after: after.map(Bytes::copy_from_slice),
+                limit,
+            },
+        };
+        let view = match self.read_answer(call, self.timeouts.read)? {
+            Answer::View(view) => view,
+            other => {
+                return Err(ApiError::host(&format!(
+                    "a list of values was answered with {other:?}"
+                )))
+            }
+        };
+        #[cfg(test)]
+        self.restart_held(OWNER, RestartStage::Lent);
+        let (generation, at) = view.place();
+        let listed = view.values(group, prefix, after, limit);
+        // Before anything that can wait: [`host::LentView`].
+        drop(view);
+        let (objects, full) = match listed {
+            Ok(listed) => listed,
+            Err(error) => {
+                // The owner looks for itself: after a write it has another view, which knows
+                // nothing of a fault met in this one, and a damaged owner must not go on.
+                self.list_versions_in(group, prefix, after, limit)?;
+                return Err(self.explained(error));
+            }
+        };
+        let entries = objects.into_iter().map(|(id, version, value)| {
+            let value = match value {
+                RootValue::Bytes(bytes) => ListedValue::Bytes(bytes.into()),
+                RootValue::Other => ListedValue::Other,
+                RootValue::Damaged => ListedValue::Damaged,
+            };
+            (Bytes::from(id), version, value)
+        });
+        let entries: Vec<_> = entries.collect();
+        Ok(ValuePage {
+            next: entries.last().filter(|_| full).map(|(id, ..)| id.clone()),
+            entries,
+            generation,
+            at,
         })
     }
 
@@ -10920,7 +11032,8 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
             | Look::Items { limit, .. }
             | Look::ItemsAfter { limit, .. }
             | Look::List { limit, .. }
-            | Look::Versions { limit, .. },
+            | Look::Versions { limit, .. }
+            | Look::Values { limit, .. },
         ) => *limit,
         Some(Look::VersionsOf { ids }) => ids.len(),
         Some(Look::Doc | Look::Range { .. }) | None => 0,
@@ -10942,6 +11055,9 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
                 after: Some(after), ..
             }
             | Look::Versions {
+                after: Some(after), ..
+            }
+            | Look::Values {
                 after: Some(after), ..
             },
         ) if after.len() > MAX_OBJECT_ID => Some(limit_refused(
@@ -10973,7 +11089,7 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
                 ),
             ))
         }
-        Some(Look::List { .. } | Look::Versions { .. }) => None,
+        Some(Look::List { .. } | Look::Versions { .. } | Look::Values { .. }) => None,
         Some(
             Look::Members { after: None, .. }
             | Look::Doc
@@ -11201,6 +11317,8 @@ mod feed_tests;
 #[cfg(test)]
 mod s80s4_tests;
 
+#[cfg(all(test, debug_assertions))]
+mod list_values_tests;
 #[cfg(test)]
 mod txn_deletes_tests;
 

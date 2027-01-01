@@ -91,7 +91,9 @@ use rdb_storage::{
 use rdb_value::blob::{Blob, Upload};
 use rdb_value::collection::{CollectionKind, ElemOp, Members};
 use rdb_value::delta::{ApplyError, Delta};
-use rdb_value::keys::{list_objects, list_versions, parse, root_key, Listed, RootKey};
+use rdb_value::keys::{
+    list_objects, list_values, list_versions, parse, root_key, IdValue, ListError, Listed, RootKey,
+};
 use rdb_value::list::{Items, ListOp, Start, Token, DEFAULT_BLOCK_MAX};
 use rdb_value::repair::Cleared;
 use rdb_value::value::Value;
@@ -1382,6 +1384,14 @@ pub enum Look {
         /// The most objects to return.
         limit: usize,
     },
+    /// The view to list ids, versions and values from ([`crate::Db::list_values_in`]), which the
+    /// caller walks on its own thread. It is answered only where [`Self::Versions`] is.
+    Values {
+        /// Start after this object id.
+        after: Option<Bytes>,
+        /// The most objects to return.
+        limit: usize,
+    },
     /// The version of each of these objects ([`crate::Db::versions_of_in`]). No value is opened,
     /// and it is answered only where [`Self::Versions`] is.
     VersionsOf {
@@ -1428,6 +1438,56 @@ pub enum Seen {
     },
 }
 
+/// A view the owner answered a read from, for the caller to walk on its own thread.
+///
+/// It holds the database open, so its node stops, and a restart opens the folder again, only once
+/// it is dropped. Take one for a page, never one for many.
+///
+/// **Nothing that can wait for a lock or for the host may run while one is held.** Who stops the
+/// node may hold that lock, and waits for this view. So walk, drop it, and only then do the rest:
+/// `Db::explained` too takes the lock of the nodes.
+#[derive(Debug, Clone)]
+pub struct LentView {
+    /// Declared first, so it is dropped before the node hears of it.
+    view: RocksSnapshot,
+    _lent: Sender<()>,
+}
+
+impl LentView {
+    /// Up to `limit` objects of `group` whose id starts with `prefix`, after `after`, with their
+    /// values, and whether more may follow; [`list_values`].
+    ///
+    /// # Errors
+    ///
+    /// Stored damage in the keys, and a storage fault the walk met: what it found may then be
+    /// short, so none of it is answered.
+    pub(crate) fn values(
+        &self,
+        group: AffinityId,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<IdValue>, bool), ApiError> {
+        let (cursor, tenant) = (self.view.cursor(), crate::db::TENANT);
+        let bytes = VALUE_PAGE_BYTES;
+        let listed = list_values(&cursor, tenant, group, prefix, after, limit, bytes);
+        view_whole(&self.view, "list of values").map_err(|fault| fault.error())?;
+        listed.map_err(|error| list_refused(None, group, &error))
+    }
+
+    /// The view's generation and position.
+    pub(crate) fn place(&self) -> (Generation, Seq) {
+        (self.view.generation(), self.view.at())
+    }
+}
+
+/// A page of values ends once it is over this.
+const VALUE_PAGE_BYTES: usize = 256 * 1024;
+
+/// How long a node's thread waits for the views it lent before it says so in the log, once. A page
+/// takes milliseconds. Crate tests do not wait that long.
+const LENT_WAIT_LOGGED: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1_000 });
+
 /// A node's answer to a client call.
 #[derive(Debug, Clone)]
 pub enum Answer {
@@ -1453,6 +1513,8 @@ pub enum Answer {
         /// (A-R401 F3, A-R402).
         recovery_mode: bool,
     },
+    /// A [`Look::Values`] was answered.
+    View(LentView),
     /// A put compiled and not sent. Send it with [`ClientCall::Resend`].
     Compiled(TxnRequest),
     /// The writes compiled to nothing: what they ask is already stored. Nothing was sent.
@@ -2125,6 +2187,8 @@ pub(crate) fn spawn_on(
     host.nodes = nodes;
     host.history_retention = retention;
     host.transaction = Transaction::with_limits(limits);
+    let (lent, returned) = mpsc::channel();
+    host.lent = lent;
     host.warn_possible_losses();
     // In crate tests the node thread logs under the opener's span, so a `#[retcd_test]` row
     // reads its own nodes' lines from its own file rather than the shared untagged one.
@@ -2136,6 +2200,12 @@ pub(crate) fn spawn_on(
             #[cfg(test)]
             let _span = span.enter();
             host.run(&rx);
+            // The engine is gone. Its `LOCK` goes with the last view a caller still walks, each
+            // for one page at most, and a restart opens the folder once this thread has ended.
+            if returned.recv_timeout(LENT_WAIT_LOGGED) == Err(mpsc::RecvTimeoutError::Timeout) {
+                tracing::warn!(node = node.0, "node_waits_for_lent_views");
+                let _ = returned.recv();
+            }
         })
         .map_err(|e| format!("node {}: spawn: {e}", node.0))?;
     Ok(NodeHandle {
@@ -3492,6 +3562,8 @@ struct Host {
     /// partition, because the flusher's completions arrive on partition 0 and would otherwise
     /// evict partition 1's view every 100 ms.
     views: BTreeMap<PartitionId, ((Generation, AppliedSeq), RocksSnapshot)>,
+    /// Cloned into each [`LentView`]: the node's thread ends when all are gone.
+    lent: Sender<()>,
     bound: BTreeMap<SnapshotHandle, RocksSnapshot>,
     pending: BTreeMap<RequestIdentity, Pending>,
     /// Calls under an identity that already has a waiter in `pending`, in arrival order: each
@@ -3911,6 +3983,7 @@ impl Host {
             marks_written: BTreeMap::new(),
             flushed_once: false,
             views: BTreeMap::new(),
+            lent: mpsc::channel().0,
             bound: BTreeMap::new(),
             pending: BTreeMap::new(),
             queued: BTreeMap::new(),
@@ -18802,6 +18875,14 @@ impl Host {
             return Err(Fault::from("read reply with no step view".to_owned()));
         };
         let (generation, at) = (view.generation(), view.at());
+        if matches!(look, Look::Values { .. })
+            && !matches!(outcome, ReadServiceOutcome::Rejected(_))
+        {
+            return Ok(Answer::View(LentView {
+                view: view.clone(),
+                _lent: self.lent.clone(),
+            }));
+        }
         if matches!(
             look,
             Look::List { .. } | Look::Versions { .. } | Look::VersionsOf { .. }
@@ -20161,7 +20242,10 @@ fn object_answer_unchecked(
                 read => read.map(Seen::Items),
             }
         }
-        Look::List { .. } | Look::Versions { .. } | Look::VersionsOf { .. } => {
+        Look::List { .. }
+        | Look::Versions { .. }
+        | Look::Values { .. }
+        | Look::VersionsOf { .. } => {
             return Err(Fault::from(
                 "a list is answered from the read reply, never as one object".to_owned(),
             ))
@@ -20250,19 +20334,23 @@ fn list_answer(
             at: view.at(),
             recovery_mode: false,
         },
-        Err(error) => {
-            tracing::warn!(
-                node = node.0,
-                affinity = at.affinity.0,
-                detail = %error,
-                "list_refused_stored_damage"
-            );
-            Answer::Error {
-                error: ApiError::new(ErrorKind::CorruptHistory, format!("list: {error}")),
-                request: None,
-            }
-        }
+        Err(error) => Answer::Error {
+            error: list_refused(Some(node), at.affinity, &error),
+            request: None,
+        },
     })
+}
+
+/// The refusal of a list that met stored damage, and its one warn line. `node`: whose thread
+/// walked, when one did.
+fn list_refused(node: Option<NodeId>, affinity: AffinityId, error: &ListError) -> ApiError {
+    tracing::warn!(
+        node = node.map(|node| node.0),
+        affinity = affinity.0,
+        detail = %error,
+        "list_refused_stored_damage"
+    );
+    ApiError::new(ErrorKind::CorruptHistory, format!("list: {error}"))
 }
 
 /// The index of the chunk a blob refusal found damaged: one that does not open, is not the one

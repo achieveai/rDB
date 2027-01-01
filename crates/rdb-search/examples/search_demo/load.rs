@@ -8,13 +8,14 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use rdb_api::{Scope, ScopedDb};
-use rdb_search::{push, Answer, Ask, Document, Filter, Fresh, Group, Search};
+use rdb_search::{push, remove_documents, Answer, Ask, Document, Filter, Fresh, Group, Search};
 use tokio::task::JoinSet;
 use tracing::field::Field;
 use tracing::instrument::WithSubscriber as _;
@@ -240,7 +241,7 @@ impl User {
 
 /// How long each of some calls took, in ms, and the errors of the others.
 #[derive(Default)]
-struct Times(Mutex<(Vec<f64>, BTreeMap<String, usize>)>);
+pub struct Times(Mutex<(Vec<f64>, BTreeMap<String, usize>)>);
 
 impl Times {
     fn add(&self, took: Duration, error: Option<String>) {
@@ -272,10 +273,10 @@ impl std::fmt::Display for Times {
         times.sort_by(f64::total_cmp);
         let at = |part: f64| times.get((times.len() as f64 * part) as usize);
         let at = |part| at(part).or(times.last()).copied().unwrap_or(f64::NAN);
-        let (p50, p99, most) = (at(0.5), at(0.99), at(1.0));
+        let (p50, p95, p99, most) = (at(0.5), at(0.95), at(0.99), at(1.0));
         write!(
             f,
-            "p50={p50:.1} p99={p99:.1} max={most:.1} n={}",
+            "p50={p50:.1} p95={p95:.1} p99={p99:.1} max={most:.1} n={}",
             times.len()
         )?;
         if !errors.is_empty() {
@@ -625,18 +626,12 @@ impl Load {
             }
         };
         tokio::join!(writes, sends, unloads);
-        let took = started.elapsed().as_secs_f64();
-        let used = processor();
-        let share = used
-            .iter()
-            .zip(&before)
-            .map(|((name, now), (_, then))| format!("{name}={:.1}%", (now - then) / took * 100.0));
-        let share: Vec<_> = share.collect();
+        let share = shares(&before, started);
         // Late calls end, and count.
         while messages.join_next().await.is_some() {}
         say(&format!("load: {name}"));
         say(&format!("load:   another user's write {}", phase.other));
-        say(&format!("load:   threads              {}", share.join(" ")));
+        say(&format!("load:   threads              {share}"));
         if pushes {
             say(&format!("load:   push                 {}", phase.push));
         }
@@ -673,9 +668,7 @@ impl Load {
             started.elapsed().as_secs_f64()
         ));
         self.phase("nothing else", 60.0, Do::Nothing, UNLOADS).await;
-        self.load_alone("3 MiB", 2).await;
-        self.load_alone("mean", 1).await;
-        self.load_alone("heavy", 0).await;
+        Arc::clone(&self).alone().await;
         let started = Instant::now();
         let refused = Arc::new(Times::default());
         self.each(|load, n| {
@@ -732,4 +725,292 @@ impl Load {
         say(&format!("load:   recall, not warmed   {}", cold.came_back));
         say(&format!("load:   recall, warmed 2 s   {}", warm.came_back));
     }
+
+    /// One more level of rows, when `round` runs after each start of the database: every user
+    /// pushes a new turn, pushes four old ones again with a changed text, and removes a text.
+    pub async fn churn(self: Arc<Self>, round: u64) -> Result<(), String> {
+        self.each(move |load, n| async move {
+            let user = &load.users[n];
+            let mut rng = Rng(mix(round << 20 | n as u64));
+            let old = [(); 5].map(|()| rng.below(u64::from(user.stored)) as u32);
+            let new = user.next.fetch_add(1, Ordering::Relaxed);
+            for turn in old[1..].iter().copied().chain([new]) {
+                let mut documents = user.turn(&load.words, turn);
+                for document in &mut documents {
+                    document.text += &format!(" {round}");
+                }
+                push(&user.db, SPACE, user.group(turn), &[], &documents, WRITE)
+                    .await
+                    .or_else(|error| match error {
+                        rdb_search::PushError::DocumentDeleted(_) => Ok(()),
+                        error => Err(push_error(error)),
+                    })?;
+            }
+            let rest = user.turn(&load.words, old[0]).pop().expect("its last").rest;
+            let group = user.group(old[0]);
+            remove_documents(&user.db, SPACE, group, &[], &[rest], WRITE)
+                .await
+                .map_err(push_error)
+        })
+        .await
+    }
+
+    /// How long the indexes of three users take, each alone.
+    pub async fn alone(self: Arc<Self>) {
+        self.load_alone("3 MiB", 2).await;
+        self.load_alone("mean", 1).await;
+        self.load_alone("heavy", 0).await;
+    }
+
+    /// The indexes of all users, eight at a time, and then what they answer: one number, the same
+    /// for the same answers.
+    pub async fn all(self: Arc<Self>) -> Result<(), String> {
+        let (started, before) = (Instant::now(), processor());
+        let times = Arc::new(Times::default());
+        self.each(|load, n| {
+            let times = Arc::clone(&times);
+            async move {
+                times.of(load.nothing(&load.users[n])).await;
+                Ok(())
+            }
+        })
+        .await?;
+        say(&format!(
+            "load: all at once, eight at a time, {:.1} s: each {times}",
+            started.elapsed().as_secs_f64()
+        ));
+        say(&format!(
+            "load:   threads              {}",
+            shares(&before, started)
+        ));
+        say(&format!("load:   memory               {} MiB", memory()));
+        let (mut hash, mut hits) = (DefaultHasher::new(), 0);
+        for (n, user) in self.users.iter().enumerate() {
+            let mut rng = Rng(mix(n as u64));
+            for _ in 0..5 {
+                let said = user.message(&self.words, &mut rng);
+                let ask = Ask {
+                    said: &said,
+                    pasted: "",
+                    filter: &Filter::default(),
+                    now: 1_798_000_000_000,
+                    limit: RECALLED,
+                    fresh: Fresh::Now,
+                };
+                let recalled = self.search.recall(&user.db, SPACE, &ask, WRITE * 6).await;
+                let recalled = recalled.map_err(search_error)?;
+                for hit in &recalled.hits {
+                    (&hit.id[..], hit.version, hit.score.to_bits()).hash(&mut hash);
+                }
+                let words = user.typed(&self.words, &mut rng);
+                let all = Filter::default();
+                let query = self
+                    .search
+                    .query(&user.db, SPACE, &words, &all, RECALLED, WRITE * 6);
+                let answer = query.await.map_err(search_error)?;
+                for hit in &answer.hits {
+                    (&hit.id[..], hit.version, hit.score.to_bits()).hash(&mut hash);
+                }
+                (answer.matched, answer.groups, answer.documents).hash(&mut hash);
+                hits += recalled.hits.len() + answer.hits.len();
+            }
+        }
+        say(&format!(
+            "load:   answers              {:016x} of {hits} hits",
+            hash.finish()
+        ));
+        Ok(())
+    }
+
+    /// Nothing is loaded. Users arrive at random moments, `rate` new ones a second, each with a
+    /// message; those already there send one a minute. How long each waits for its first recall.
+    pub async fn arrive(
+        self: Arc<Self>,
+        rate: f64,
+        seed: u64,
+        sums: &Arrivals,
+    ) -> Result<(), String> {
+        let mut rng = Rng(mix(seed));
+        let mut order: Vec<_> = (0..self.users.len()).collect();
+        for n in (1..order.len()).rev() {
+            order.swap(n, rng.below(n as u64 + 1) as usize);
+        }
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let all: Arc<[AtomicBool]> = order.iter().map(|_| AtomicBool::new(false)).collect();
+        // The messages of users who come, and of those already there.
+        let (phase, there) = (Arc::new(Phase::default()), Arc::new(Phase::default()));
+        let (light, mean, heavy) = (Times::default(), Times::default(), Times::default());
+        let firsts = Arc::new([light, mean, heavy]);
+        let done = AtomicBool::new(false);
+        let (started, before) = (Instant::now(), processor());
+        let mut queue = Vec::new();
+        let writes = async {
+            let mut every = tokio::time::interval(WRITES);
+            let mut n = 0_u64;
+            while !done.load(Ordering::Relaxed) {
+                every.tick().await;
+                n += 1;
+                let (id, value) = (Bytes::from("row"), Bytes::from(vec![7; 200]));
+                let put = self.other.put(n % 16, id, value, None);
+                let put = async { put.await.map_err(|e| api_error(&e.error)) };
+                let took = Instant::now();
+                let error = phase.other.time(put).await.err();
+                sums.beside.add(took.elapsed(), error);
+            }
+        };
+        let messages = async {
+            let (mut messages, mut seed) = (JoinSet::new(), seed << 32);
+            let mut every = tokio::time::interval(self.every);
+            while !done.load(Ordering::Relaxed) {
+                every.tick().await;
+                seed += 1;
+                let mut rng = Rng(mix(seed));
+                let n = rng.below(self.users.len() as u64) as usize;
+                if all[n].load(Ordering::Relaxed) {
+                    let (load, there) = (Arc::clone(&self), Arc::clone(&there));
+                    messages
+                        .spawn(async move { load.turn(&load.users[n], &there, true, rng).await });
+                }
+            }
+            while messages.join_next().await.is_some() {}
+        };
+        let arrivals = async {
+            let (mut coming, mut next) = (JoinSet::new(), tokio::time::Instant::now());
+            for &n in &order {
+                next += Duration::from_secs_f64(-(1.0 - rng.part()).ln() / rate);
+                tokio::time::sleep_until(next).await;
+                queue.push(waiting.fetch_add(1, Ordering::Relaxed));
+                let (load, all) = (Arc::clone(&self), Arc::clone(&all));
+                let (phase, waiting) = (Arc::clone(&phase), Arc::clone(&waiting));
+                let (firsts, rng) = (Arc::clone(&firsts), Rng(rng.next()));
+                coming.spawn(async move {
+                    let user = &load.users[n];
+                    let first = async {
+                        let took = load.first(user, Rng(mix(rng.0 ^ 1))).await;
+                        waiting.fetch_sub(1, Ordering::Relaxed);
+                        all[n].store(true, Ordering::Relaxed);
+                        let kind = match n {
+                            1 => 1,
+                            n if n % 10 == 0 => 2,
+                            _ => 0,
+                        };
+                        (kind, took)
+                    };
+                    let message = load.turn(user, &phase, true, Rng(rng.0));
+                    let ((kind, (took, error)), ()) = tokio::join!(first, message);
+                    firsts[kind].add(took, error.clone());
+                    (n, took, error)
+                });
+            }
+            let last = started.elapsed();
+            let mut all = Vec::new();
+            while let Some(one) = coming.join_next().await {
+                all.push(one.map_err(|e| e.to_string())?);
+            }
+            done.store(true, Ordering::Relaxed);
+            Ok::<_, String>((last, started.elapsed(), all))
+        };
+        let ((), (), arrived) = tokio::join!(writes, messages, arrivals);
+        let (last, end, arrived) = arrived?;
+        for (n, took, error) in arrived {
+            let sum = if n % 10 == 0 {
+                &sums.heavy
+            } else {
+                &sums.others
+            };
+            sum.add(took, error.clone());
+            sums.all.add(took, error.clone());
+            if n == 1 {
+                sums.mean.add(took, error);
+            }
+        }
+        let quarter = queue.len().div_ceil(4);
+        let quarters = queue.chunks(quarter).map(|part| {
+            let sum: usize = part.iter().sum();
+            format!("{:.1}", sum as f64 / part.len() as f64)
+        });
+        say(&format!(
+            "load: {} users arrive in {:.1} s, seed {seed}; the last is served at {:.1} s",
+            queue.len(),
+            last.as_secs_f64(),
+            end.as_secs_f64()
+        ));
+        say(&format!("load:   first recall, 3 MiB  {}", firsts[0]));
+        say(&format!("load:   first recall, mean   {}", firsts[1]));
+        say(&format!("load:   first recall, heavy  {}", firsts[2]));
+        say(&format!(
+            "load:   waiting, by quarter  {} most={}",
+            quarters.collect::<Vec<_>>().join(" "),
+            queue.iter().max().unwrap_or(&0)
+        ));
+        say(&format!("load:   another user's write {}", phase.other));
+        say(&format!("load:   its other recalls    {}", phase.recall));
+        say(&format!("load:   those there, recall  {}", there.recall));
+        say(&format!("load:   those there, typed   {}", there.typed));
+        say(&format!("load:   those there, push    {}", there.push));
+        say(&format!("load:   push                 {}", phase.push));
+        say(&format!(
+            "load:   threads              {}",
+            shares(&before, started)
+        ));
+        say(&format!("load:   memory               {} MiB", memory()));
+        // The same users and writes, with everything loaded.
+        self.phase("and then, all loaded", 20.0, Do::PushAndRecall, UNLOADS)
+            .await;
+        Ok(())
+    }
+
+    /// The first recall of a user, asked again until it is answered: how long that took.
+    async fn first(&self, user: &User, mut rng: Rng) -> (Duration, Option<String>) {
+        let said = user.message(&self.words, &mut rng);
+        let ask = Ask {
+            said: &said,
+            pasted: "",
+            filter: &Filter::default(),
+            now: crate::clock(),
+            limit: RECALLED,
+            fresh: Fresh::Held,
+        };
+        let started = Instant::now();
+        loop {
+            let recall = self.search.recall(&user.db, SPACE, &ask, RECALL).await;
+            let error = recall.map_err(search_error).err();
+            if error.is_none() || started.elapsed() > Duration::from_secs(120) {
+                return (started.elapsed(), error);
+            }
+        }
+    }
+}
+
+/// What several runs of [`Load::arrive`] had together.
+#[derive(Default)]
+pub struct Arrivals {
+    pub all: Times,
+    pub others: Times,
+    pub mean: Times,
+    pub heavy: Times,
+    /// Another user's writes beside them.
+    pub beside: Times,
+}
+
+impl std::fmt::Display for Arrivals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "load: all arrivals")?;
+        writeln!(f, "load:   first recall, all    {}", self.all)?;
+        writeln!(f, "load:   first recall, 3 MiB  {}", self.others)?;
+        writeln!(f, "load:   first recall, mean   {}", self.mean)?;
+        writeln!(f, "load:   first recall, heavy  {}", self.heavy)?;
+        write!(f, "load:   another user's write {}", self.beside)
+    }
+}
+
+/// The processor time since `before`, taken at `started`, as a share of one core.
+fn shares(before: &[(String, f64)], started: Instant) -> String {
+    let took = started.elapsed().as_secs_f64();
+    let used = processor();
+    let share = used
+        .iter()
+        .zip(before)
+        .map(|((name, now), (_, then))| format!("{name}={:.1}%", (now - then) / took * 100.0));
+    share.collect::<Vec<_>>().join(" ")
 }

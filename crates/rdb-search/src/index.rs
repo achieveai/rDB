@@ -477,6 +477,11 @@ impl WorkspaceIndex {
         self.known.contains_key(id)
     }
 
+    /// The last id it holds. A load takes them in order, so it goes on after this one.
+    pub(crate) fn last_id(&self) -> Option<&Bytes> {
+        self.known.keys().next_back()
+    }
+
     /// Whether the group of `id` is deleted. Its texts are as good as gone: they are not kept here,
     /// and count for nothing, so their clearing changes nothing.
     pub(crate) fn hidden(&self, id: &[u8]) -> bool {
@@ -760,12 +765,28 @@ impl View {
             *best = best.max(score);
         }
         let dates = self.dates()?;
-        let mut found: Vec<_> = found
+        let found = found.into_iter().map(|(address, score)| {
+            let when = date_of(&dates, address);
+            (score * newness(when, now), when, address)
+        });
+        let mut found: Vec<_> = found.collect();
+        // Equal ones as in a typed search. Few are equal to the end, and only these need their ids.
+        found.sort_by(|(a, when_a, _), (b, when_b, _)| b.total_cmp(a).then(when_b.cmp(when_a)));
+        let same = |a: &(f32, _, _), b: &(f32, _, _)| (a.0, a.1) == (b.0, b.1);
+        for equal in found.chunk_by_mut(same).filter(|equal| equal.len() > 1) {
+            let mut by_id = Vec::new();
+            for (score, _, address) in &*equal {
+                by_id.push((self.hit(*score, *address)?.id, *address));
+            }
+            by_id.sort();
+            for ((_, _, address), (_, next)) in equal.iter_mut().zip(by_id) {
+                *address = next;
+            }
+        }
+        let found = found
             .into_iter()
-            .map(|(address, score)| (score * newness(date_of(&dates, address), now), address, ()))
-            .collect();
-        found.sort_by(|(a, at_a, ()), (b, at_b, ())| b.total_cmp(a).then(at_a.cmp(at_b)));
-        Ok(self.ranking(found))
+            .map(|(score, _, address)| (score, address, ()));
+        Ok(self.ranking(found.collect()))
     }
 
     /// For each segment, when its documents happened.
@@ -865,6 +886,7 @@ impl View {
             .collect::<tantivy::Result<Vec<_>>>()?;
 
         // Rarest first. This count also has documents that do not pass, so it only orders the words.
+        // It has no deleted ones: when these leave the index depends on how the texts were loaded.
         let mut rarest = Vec::new();
         for word in telling {
             let mut forms = Vec::new();
@@ -873,7 +895,16 @@ impl View {
                 let found = found.map_err(tantivy::TantivyError::from)?;
                 forms.extend(found.into_iter().map(|form| (at, form)));
             }
-            let documents: u32 = forms.iter().map(|(_, (form, _))| form.doc_freq).sum();
+            let mut documents = 0;
+            for (at, (form, _)) in &forms {
+                documents += match segments[*at].alive_bitset() {
+                    None => form.doc_freq,
+                    Some(alive) => inverted[*at]
+                        .read_postings_from_terminfo(form, IndexRecordOption::Basic)
+                        .map_err(tantivy::TantivyError::from)?
+                        .doc_freq_given_deletes(alive),
+                };
+            }
             if documents > 0 {
                 rarest.push((documents, forms));
             }
@@ -884,7 +915,16 @@ impl View {
             .iter()
             .map(|segment| segment.get_fieldnorms_reader(self.fields.text))
             .collect::<tantivy::Result<Vec<_>>>()?;
-        let total = passing.iter().flatten().filter(|pass| **pass).count() as f32;
+        // Of all that pass, not of a segment: how the texts are split into these depends on how they
+        // were loaded, and no score may.
+        let (mut total, mut length) = (0, 0);
+        for (norms, passing) in norms.iter().zip(passing) {
+            for (doc, _) in (0..).zip(passing).filter(|(_, pass)| **pass) {
+                total += 1;
+                length += u64::from(norms.fieldnorm(doc));
+            }
+        }
+        let (total, mean) = (total as f32, length as f32 / total as f32);
         let held = passing.iter();
         let mut tally = Tally {
             words: 0,
@@ -922,7 +962,6 @@ impl View {
             let weight = (1.0 + (total - documents + 0.5) / (documents + 0.5)).ln();
             tally.weight += weight;
             for ((at, doc), times) in holding {
-                let mean = inverted[at].total_num_tokens() as f32 / segments[at].max_doc() as f32;
                 let length = norms[at].fieldnorm(doc) as f32;
                 let (count, held, score) = &mut tally.held[at][doc as usize];
                 *count += 1;

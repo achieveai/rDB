@@ -2008,6 +2008,35 @@ fn a_search_finds_exactly_what_is_stored() {
             (ids.as_str(), answer.fetched, answer.unreadable),
             ("", 1, 2)
         );
+        // The facts of a group too: nobody can read them, so its text counts as one without facts. A
+        // first load, which reads values in bulk, counts the same.
+        let other = [b'f'; 16];
+        t.push(other, &[document("t", "red")])
+            .await
+            .expect("a push");
+        let replace = Op::Replace(Value::Text("facts".to_owned()));
+        let facts = Change::Doc(Delta(vec![replace]));
+        let written = t.db.write(1, facts_key(&other), facts, None).await;
+        written.expect("facts that are a string");
+        t.touch().await;
+        let counts = |answer: &Answer| (answer.matched, answer.documents, answer.unreadable);
+        assert_eq!(counts(&t.found("red").await.1), (0, 0, 3));
+        let first = Search::new(world.db.clone());
+        let all = Filter::default();
+        let answer = first.query(&t.db, 1, "red", &all, 100, LONG).await;
+        assert_eq!(counts(&answer.expect("an answer")), (0, 0, 3));
+        let gone = t.db.write(1, facts_key(&other), Change::Delete, None).await;
+        gone.expect("its facts deleted");
+        t.db.write(
+            1,
+            text_key(&[&other[..], b"t"].concat()),
+            Change::Delete,
+            None,
+        )
+        .await
+        .expect("its text deleted");
+        t.touch().await;
+        assert_eq!(t.found("red").await.1.removed, 1);
         t.db.write(1, text_key(&id("b")), Change::Delete, None)
             .await
             .expect("delete the map");
@@ -2105,6 +2134,240 @@ fn a_call_that_runs_out_of_time_keeps_its_progress() {
             ),
             "{refused:?}"
         );
+        // Nor for a user whose index was loaded before the texts came.
+        let t = world.tenant("loaded");
+        t.put("first", "x").await;
+        let answer = small.query(&t.db, 1, "x", &all, 100, LONG).await;
+        assert_eq!(answer.expect("an answer").matched, 1);
+        for batch in 0..3 {
+            let texts: Vec<_> = (0..50)
+                .map(|n| document(&format!("{batch}-{n:02}"), "x"))
+                .collect();
+            t.push(G, &texts).await.expect("50 texts");
+        }
+        let refused = small.query(&t.db, 1, "x", &all, 100, Duration::ZERO).await;
+        assert!(
+            matches!(
+                refused,
+                Err(SearchError::WorkspaceTooLarge {
+                    text_bytes: 101,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    });
+}
+
+/// A first load that ran out of time goes on after the texts it holds. What was changed meanwhile
+/// before that place is found by their versions, and what came after it is read with the rest.
+/// The walk for the versions ends at that place.
+/// Cut: no walk over the texts held, red: `t005` is still found.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_load_that_goes_on_sees_what_changed_before_and_after_its_place() {
+    let world = World::open(1, Limits { page: 50, ..LIMITS });
+    let t = world.tenant("app");
+    // Every query below is polled on this thread, so this one sees all of its events.
+    let events = Events::default();
+    let collecting = tracing_subscriber::registry().with(events.clone());
+    let _collecting = tracing::subscriber::set_default(collecting);
+    world.on(async {
+        for batch in 0..5 {
+            let documents = (0..50).map(|n| document(&format!("t{:03}", batch * 50 + n), "old"));
+            t.push(G, &documents.collect::<Vec<_>>())
+                .await
+                .expect("50 texts");
+        }
+        let behind = t.query("old", Duration::ZERO).await;
+        assert_eq!(behind, Err(SearchError::Behind { documents: 100 }));
+
+        // Its place is `t099`.
+        for id in ["t005", "t0055", "t150", "t1505"] {
+            t.put(id, "new").await;
+        }
+        t.delete("t010").await;
+        t.delete("t160").await;
+        events.take("");
+        let (ids, answer) = t.found("new").await;
+        let pages = events.take("search_page");
+        let of_versions = pages.iter().filter(|page| page.contains(" stale="));
+        assert_eq!(of_versions.count(), 2, "{pages:?}");
+        assert_eq!(ids, "t005 t0055 t150 t1505");
+        // Two before its place, one gone there, and the rest: 150 texts, one more and one less.
+        assert_eq!(did(&answer), (2 + 150, 1, 250, false));
+        let (ids, _) = t.found("old").await;
+        let old = (0..250).filter(|n| ![5, 10, 150, 160].contains(n));
+        let old: Vec<_> = old.map(|n| format!("t{n:03}")).collect();
+        assert_eq!(ids, old.join(" "));
+    });
+}
+
+/// A first load reads pages until the next text may not fit into its batch any more, then indexes
+/// them: here the first page has two of the three texts, and the batch is full.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_first_load_indexes_its_texts_in_batches_of_a_bounded_size() {
+    let limits = Limits {
+        batch_bytes: MAX_VALUE,
+        ..LIMITS
+    };
+    let world = World::open(1, limits);
+    let t = world.tenant("app");
+    let events = Events::default();
+    let collecting = tracing_subscriber::registry().with(events.clone());
+    let _collecting = tracing::subscriber::set_default(collecting);
+    world.on(async {
+        for id in ["a", "b", "c"] {
+            t.put(id, &"lamp ".repeat(40_000)).await;
+        }
+        assert_eq!(t.found("lamp").await.0, "a b c");
+        let batches = events.take("search_batch");
+        let sizes = batches
+            .iter()
+            .map(|batch| (batch.contains("fetched=2 "), batch.contains("fetched=1 ")));
+        let sizes: Vec<_> = sizes.collect();
+        assert_eq!(sizes, [(true, false), (false, true)], "{batches:?}");
+    });
+}
+
+/// Texts change while a first load is under way: between the page of facts and the texts, and
+/// between two pages of texts. That answer names nothing that is gone, and the next one is as
+/// stored. Cuts: the marker read at the end of the load, red: the next one reads nothing; no look at
+/// the version of a hit, red: the answer names the deleted `a`.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn a_write_during_a_first_load_is_read_or_found_by_the_next_search() {
+    let limits = Limits { page: 2, ..LIMITS };
+    let world = World::open(1, limits);
+    world.on(async {
+        for (place, first) in [
+            // The new text of `G` is read with the rest; that of the new group waits for its facts.
+            ("search_facts", "a0 c d"),
+            // `a` and `b` are read: they are still as they were.
+            ("search_page", "a b d"),
+        ] {
+            let t = world.tenant(place);
+            let texts = ["a", "b", "c", "d"].map(|id| document(id, "old"));
+            t.push(G, &texts).await.expect("four texts");
+            let (writer, rt) = (t.clone(), tokio::runtime::Handle::current());
+            let changes = at(place, 1, move || {
+                rt.block_on(async {
+                    if place == "search_facts" {
+                        writer.put("a", "new").await;
+                        writer.delete("b").await;
+                    } else {
+                        writer.put("c", "new").await;
+                        // The best hit of this answer, so it must be dropped at the last look.
+                        writer.delete("a").await;
+                    }
+                    writer.put("a0", "old").await;
+                    let other = [document("t", "old")];
+                    writer.push([b'n'; 16], &other).await.expect("a new group");
+                });
+            });
+            let answer = t.query("old", LONG).with_subscriber(changes).await;
+            let answer = answer.expect("an answer");
+            let ids = |t: &Tenant| {
+                let ids = t.fitting("old").into_iter().map(|id| {
+                    let rest = String::from_utf8_lossy(&id[16..]).into_owned();
+                    (id[0], rest)
+                });
+                let (mut of_g, mut others) = (Vec::new(), 0);
+                for (group, rest) in ids {
+                    if group == G[0] {
+                        of_g.push(rest);
+                    } else {
+                        others += 1;
+                    }
+                }
+                of_g.sort();
+                (of_g.join(" "), others)
+            };
+            assert_eq!(ids(&t), (first.to_owned(), 0), "{place}");
+            for hit in &answer.hits {
+                let stored = t.stored(text_key(&hit.id)).await.expect("it is stored");
+                assert!(stored.ends_with(b"old"), "{place}: {:?}", hit.id);
+            }
+            let answer = t.query("old", LONG).await.expect("an answer");
+            let left = if place == "search_facts" {
+                "a0 c d"
+            } else {
+                "a0 b d"
+            };
+            assert_eq!(ids(&t), (left.to_owned(), 1), "{place}");
+            assert_eq!((answer.groups, answer.documents), (2, 5), "{place}");
+        }
+    });
+}
+
+/// Damage the stored text of `id` in the owner's copy. A write after it takes a view that has it.
+#[cfg(debug_assertions)]
+async fn damage(t: &Tenant, db: &AsyncDb, id: &[u8]) {
+    let affinity = t.db.affinity(t.workspace);
+    let object = [&t.db.scope().prefix(t.workspace)[..], &text_key(id)].concat();
+    let key = rdb_value::keys::root_key(rdb_api::TENANT, affinity, &object);
+    let (owner, db) = (db.route(affinity).await.expect("a route").owner, db.clone());
+    let damaged = tokio::task::spawn_blocking(move || {
+        let mut nodes = db.db().node_status().into_iter();
+        let node = nodes.find(|status| status.node == owner);
+        let held = node.and_then(|status| status.holds).expect("a lineage");
+        let space = rdb_core::contracts::storage::Namespace::User;
+        let damage = db.db();
+        damage.damage_record(owner, held.generation, space, key.as_bytes())
+    });
+    damaged.await.expect("no panic").expect("it is stored");
+    t.touch().await;
+}
+
+/// A damaged text refuses the whole first load, as it refuses a catch-up: an answer without it would
+/// not say that it misses one. In a group without facts it only counts as unreadable, and in a
+/// deleted group as nothing. Another tenant is not touched.
+/// Cut: a damaged text as unreadable, red: an answer where a refusal is due.
+/// Integration (~1 s): one database of three nodes.
+#[cfg(debug_assertions)]
+#[retcd_test]
+fn a_damaged_text_refuses_a_first_load_unless_nobody_could_find_it() {
+    let world = World::open(1, LIMITS);
+    let (live, none) = ([b'l'; 16], [b'n'; 16]);
+    world.on(async {
+        let t = world.tenant("app");
+        for (group, id) in [(G, "a"), (G, "b"), (live, "t"), (live, "u"), (none, "t")] {
+            t.push(group, &[document(id, "alpha")])
+                .await
+                .expect("a push");
+        }
+        let other = world.tenant("other");
+        other.put("a", "alpha").await;
+        let unfacted = vec![ScopedDelete {
+            id: facts_key(&none),
+            if_version: None,
+        }];
+        let sent = t.db.txn_with_deletes(1, None, Vec::new(), unfacted, LONG);
+        sent.await.expect("facts deleted");
+        // A new `Search` each time, so each one loads.
+        let asked = || async {
+            let search = Search::new(world.db.clone());
+            let all = Filter::default();
+            search.query(&t.db, 1, "alpha", &all, 100, LONG).await
+        };
+        damage(&t, &world.db, &[&none[..], b"t"].concat()).await;
+        let answer = asked().await.expect("an answer");
+        let counts = (answer.groups, answer.documents, answer.unreadable);
+        assert_eq!(counts, (2, 4, 1));
+
+        damage(&t, &world.db, &[&live[..], b"t"].concat()).await;
+        let refused = asked().await;
+        let Err(SearchError::Rdb(error)) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(error.kind, ErrorKind::CorruptHistory, "{error}");
+        assert_eq!(other.found("alpha").await.0, "a");
+
+        t.hide(live).await;
+        let answer = asked().await.expect("an answer");
+        let counts = (answer.groups, answer.documents, answer.unreadable);
+        assert_eq!(counts, (1, 2, 1));
     });
 }
 
@@ -2270,7 +2533,7 @@ fn a_workspace_over_a_limit_is_refused_and_memory_is_bounded() {
 }
 
 /// A refusal rests on what is stored, wherever the ids sort: a walk meets a new text before or after
-/// one that is gone or got shorter. A first load that is far too large stops early. The texts of a
+/// one that is gone or got shorter. A catch-up that is far too large stops early. The texts of a
 /// deleted group count from no moment on, so no refusal outlives its clearing.
 /// Integration (~1 s): one database of three nodes.
 #[retcd_test]
@@ -2345,37 +2608,45 @@ fn a_user_who_deletes_enough_is_answered_again_whatever_the_order() {
             );
         }
 
-        let t = world.tenant("large");
-        for id in 0..9 {
-            t.put(&format!("{id}"), "x").await;
+        // Also for a user whose index was loaded before the many texts came.
+        for loaded in [false, true] {
+            let t = world.tenant(&format!("large-{loaded}"));
+            t.put("0", "x").await;
+            if loaded {
+                assert_eq!(t.found("x").await.1.matched, 1);
+            }
+            for id in 1..9 {
+                t.put(&format!("{id}"), "x").await;
+            }
+            events.take("");
+            let refused = t.query("x", LONG).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(SearchError::WorkspaceTooLarge { documents: 6, .. })
+                ),
+                "{loaded}: {refused:?}"
+            );
+            let pages = events.take("search_page").len();
+            assert_eq!(pages, 3, "{loaded}: it lists no more");
         }
-        events.take("");
-        let refused = t.query("x", LONG).await;
-        assert!(
-            matches!(
-                refused,
-                Err(SearchError::WorkspaceTooLarge { documents: 6, .. })
-            ),
-            "{refused:?}"
-        );
-        assert_eq!(events.take("search_page").len(), 3, "it lists no more");
 
-        // One text is too much. It stops there, before it has listed the third: a first load reads as
-        // it lists, so that one with a short deadline gets on.
+        // One text is too much. It stops after the page of two, before it has listed the third: a
+        // first load reads as it lists, so that one with a short deadline gets on.
         for way in ["deleted", "shorter"] {
             let t = world.tenant(way);
             for id in 0..4 {
                 t.put(&format!("{id}"), "twenty-one bytes long").await;
             }
             events.take("");
-            let too_large = |refused: &Result<Answer, SearchError>| {
+            let too_large = |refused: &Result<Answer, SearchError>, held: usize| {
                 matches!(
                     refused,
-                    Err(SearchError::WorkspaceTooLarge { text_bytes: 21, .. })
+                    Err(SearchError::WorkspaceTooLarge { text_bytes, .. }) if *text_bytes == held
                 )
             };
             let refused = t.query("twenty", LONG).await;
-            assert!(too_large(&refused), "{refused:?}");
+            assert!(too_large(&refused, 42), "{refused:?}");
             assert_eq!(events.take("search_page").len(), 1);
 
             // Another push: refused for what is held, and nothing more is read.
@@ -2383,10 +2654,10 @@ fn a_user_who_deletes_enough_is_answered_again_whatever_the_order() {
             t.put("9", "beta").await;
             events.take("");
             let refused = t.query("twenty", LONG).await;
-            assert!(too_large(&refused), "{refused:?}");
+            assert!(too_large(&refused, 21), "{refused:?}");
             assert_eq!(events.take("search_batch").len(), 0, "{way}");
 
-            // The one text held goes or gets shorter, and new ones come, for one search to find.
+            // The one text left goes or gets shorter, and new ones come, for one search to find.
             match way {
                 "deleted" => t.delete("0").await,
                 _ => drop(t.put("0", "beta").await),
@@ -3309,10 +3580,12 @@ fn a_recall_filters_by_what_was_pushed_last_and_refuses_what_it_cannot_take() {
         assert_eq!(recall("invoice", "", &with(&[b"draft"])).await, Ok(0));
         assert_eq!(recall("invoice", "", &early).await, Ok(0));
 
-        // The date counts as of `now`. Were it not passed on, both would be new, and `a` come first.
+        // The date counts as of `now`. Were it not passed on, both would be new, and `a` come first:
+        // it is shorter, so it fits better.
         const DAY: i64 = 86_400_000;
-        for (group, day) in [([b'a'; 16], 1), ([b'b'; 16], 60)] {
-            let mut place = document("p", "my parking place");
+        let (a, b) = ("my parking place", "my parking place again");
+        for (group, day, said) in [([b'a'; 16], 1, a), ([b'b'; 16], 60, b)] {
+            let mut place = document("p", said);
             place.when = Some(day * DAY);
             t.push(group, &[place]).await.expect("a push");
         }

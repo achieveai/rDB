@@ -3826,6 +3826,8 @@ dependencies = [
  "config-testkit",
  "libc",
  "rdb-api",
+ "rdb-core",
+ "rdb-value",
  "tantivy",
  "thiserror 2.0.20",
  "tokio",

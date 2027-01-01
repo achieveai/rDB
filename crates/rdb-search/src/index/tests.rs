@@ -382,6 +382,91 @@ fn recalled_with(
         .collect()
 }
 
+/// The same texts give the same answer, to the last bit of every score, however they were put in:
+/// all at once, or in small steps with edits, and with texts removed whose words are still held.
+/// One cut each: the mean length of a segment for that of all that pass, red for a score; equal
+/// scores by their place in the index, red for the order of the eggs; removed texts counted when the
+/// rarest words of a long message are chosen, red for the long message, which has 13 words.
+#[retcd_test]
+fn an_answer_depends_on_the_texts_alone() {
+    let rare = |n: usize| format!("w{:02}", n % 13);
+    // Each holds five of the thirteen, so `w12` is one of the rarest.
+    let mut texts: Vec<_> = (0..25)
+        .map(|n| {
+            let rare: Vec<_> = (n..n + 5).map(rare).collect();
+            let long = "pad ".repeat(n * 17 % 40);
+            (
+                format!("t{n:02}"),
+                format!("lamp {} {long}", rare.join(" ")),
+            )
+        })
+        .collect();
+    for id in ["egg-2", "egg-4", "egg-3", "egg-1"] {
+        texts.push((id.to_owned(), "egg kettle".to_owned()));
+    }
+    let when = |id: &str| match id {
+        "egg-3" => Some(1),
+        "egg-4" => Some(2),
+        _ => None,
+    };
+    let changed = |(id, said): &(String, String)| {
+        let mut changed = text(id, 1, said);
+        if let Found::Text(text) = &mut changed.found {
+            text.when = when(id);
+        }
+        changed
+    };
+    let mut at_once = new_index();
+    let all = texts.iter().rev().map(changed).collect();
+    at_once.apply(&[], all).expect("one batch");
+
+    let mut in_steps = new_index();
+    let gone: Vec<_> = (0..6).map(|n| format!("x{n}")).collect();
+    let before = gone.iter().map(|id| text(id, 1, "w12 lamp pad"));
+    let old = text("t24", 0, "w12 egg");
+    let first = texts[..20].iter().map(changed);
+    let batch = before.chain([old]).chain(first).collect();
+    in_steps.apply(&[], batch).expect("the first batch");
+    for one in &texts[20..] {
+        in_steps.apply(&[], vec![changed(one)]).expect("a step");
+    }
+    let gone: Vec<_> = gone.into_iter().map(Bytes::from).collect();
+    assert_eq!(in_steps.apply(&gone, Vec::new()).expect("a remove"), 6);
+    assert_eq!(held(&at_once, "w12"), 9);
+    assert_eq!(held(&in_steps, "w12"), 9 + 6, "the removed ones too");
+    assert!(segments(&in_steps).len() > 1);
+
+    let now = 10 * 365 * 24 * 60 * 60 * 1_000;
+    let every: Vec<_> = (0..13).map(rare).collect();
+    let every = every.join(" ");
+    let answers = |index: &WorkspaceIndex, asked: &str| {
+        let view = Arc::new(index.view(None, false));
+        let filter = Filter::default();
+        let recall = Arc::clone(&view).recall(asked, "", &filter, now);
+        let recall = recall.expect("a recall").found;
+        let recall: Vec<_> = recall.map(|(score, at, ())| (score, at)).collect();
+        let typed = Arc::clone(&view).search(&words_of(asked), &filter);
+        let typed = typed.expect("a search").ranking.found;
+        let typed: Vec<_> = typed.map(|(score, at, _)| (score, at)).collect();
+        [recall, typed].map(|found| {
+            let hits = found.into_iter().map(|(score, at)| {
+                let id = view.hit(score, at).expect("a hit").id;
+                (String::from_utf8(id.to_vec()).expect("a text id"), score)
+            });
+            hits.collect::<Vec<_>>()
+        })
+    };
+    for asked in ["lamp", "w03 lamp", "who has the lamp of w12", "egg", &every] {
+        let found = answers(&in_steps, asked);
+        assert_eq!(found, answers(&at_once, asked), "{asked:?}");
+        assert!(found.iter().all(|hits| hits.len() > 3), "{asked:?}");
+    }
+    for eggs in answers(&in_steps, "egg") {
+        let ids: Vec<_> = eggs.iter().map(|(id, _)| &id[..]).collect();
+        assert_eq!(ids, ["egg-4", "egg-3", "egg-1", "egg-2"], "newest first");
+    }
+}
+
 /// Which documents a message recalls. One word is enough only for a message of at most three, and
 /// words that nobody stored count for that, but common words do not; else two. They need 30% of the
 /// weight, and rare words weigh most. The best one comes first.
@@ -587,13 +672,18 @@ fn a_pasted_text_is_judged_apart() {
     assert_eq!(recalled_with(&index, "", "ask Will", &all, 0), ["work"]);
 }
 
-/// Of the same words, the newer text comes first, and one without a date last.
+/// Of the same words, the newer text comes first, and one without a date last. Also when the newest
+/// fits a little less, as a longer one does, so that it is not the order of equal scores.
 #[retcd_test]
 fn of_the_same_words_the_newer_text_comes_first() {
     const DAY: i64 = 86_400_000;
     let now = 1_000 * DAY;
     let of = |id: &str, when| {
-        let mut changed = text(id, 1, "my parking place");
+        let said = match id {
+            "today" => "my parking place again",
+            _ => "my parking place",
+        };
+        let mut changed = text(id, 1, said);
         if let Found::Text(text) = &mut changed.found {
             text.when = when;
         }

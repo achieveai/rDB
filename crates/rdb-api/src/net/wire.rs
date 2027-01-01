@@ -1589,6 +1589,7 @@ impl TryFrom<&Look> for WireLook {
                 rootless: *rootless,
             },
             Look::Versions { .. } => return Err(WireError::LocalOnly("a list of versions")),
+            Look::Values { .. } => return Err(WireError::LocalOnly("a list of values")),
             Look::VersionsOf { .. } => return Err(WireError::LocalOnly("a read of versions")),
         })
     }
@@ -2174,6 +2175,11 @@ impl WireAnswer {
                     error: WireApiError::from(&ApiError::host(&error.to_string())),
                     request: None,
                 },
+            },
+            // `Look::Values` has no wire form, so no peer can have asked.
+            Answer::View(_) => Self::Error {
+                error: WireApiError::from(&ApiError::host("a view does not leave its process")),
+                request: None,
             },
             Answer::Compiled(request) => Self::Compiled(request.clone()),
             Answer::Unchanged => Self::Unchanged,

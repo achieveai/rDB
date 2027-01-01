@@ -407,7 +407,8 @@ fn sbx_147_h_list_ranges_end_at_a_scopes_last_key() {
 
 /// #147 row w: a list of versions answers what the list does, by the app's own ids, page by page,
 /// and stays in its scope and workspace. Its limits and id lengths are refused as the list's, and
-/// no read takes the look. Cut: hand back the stored ids; drop `Look::Versions` from
+/// no read takes the look. A list of values has the same pages and refusals. Cut: hand back the
+/// stored ids; drop `Look::Versions` from
 /// `read_refusal`'s limit; drop the refusal from a read, which then answers a page of stored ids.
 #[config_log::retcd_test]
 fn sbx_147_w_a_list_of_versions_is_the_list_with_its_scope_and_limits() {
@@ -435,9 +436,11 @@ fn sbx_147_w_a_list_of_versions_is_the_list_with_its_scope_and_limits() {
                     let list = scope.list(group, b(prefix), after.clone(), limit).await;
                     let list = list.expect("list");
                     let page = scope
-                        .list_versions(group, b(prefix), after, limit)
+                        .list_versions(group, b(prefix), after.clone(), limit)
                         .await
                         .expect("list_versions");
+                    let values = scope.list_values(group, b(prefix), after, limit).await;
+                    let values = values.expect("list_values");
                     let want: Vec<_> = list
                         .entries
                         .into_iter()
@@ -447,6 +450,9 @@ fn sbx_147_w_a_list_of_versions_is_the_list_with_its_scope_and_limits() {
                     assert_eq!(page.entries, want, "{group} {prefix:?} limit {limit}");
                     assert_eq!(page.next, list.next, "{group} {prefix:?} limit {limit}");
                     assert_eq!((page.generation, page.at), (list.generation, list.at));
+                    let ids = values.entries.into_iter().map(|(id, v, _)| (id, v));
+                    assert_eq!(ids.collect::<Vec<_>>(), want, "values of {prefix:?}");
+                    assert_eq!(values.next, page.next, "values of {prefix:?}");
                     after = page.next;
                     if after.is_none() {
                         break;
@@ -465,14 +471,26 @@ fn sbx_147_w_a_list_of_versions_is_the_list_with_its_scope_and_limits() {
         ] {
             let list = c.list(0, prefix.clone(), after.clone(), limit).await;
             let list = list.map(|_| ()).expect_err("over a limit");
-            let refused = c.list_versions(0, prefix, after, limit).await;
-            let refused = refused.expect_err("over a limit");
-            assert_eq!(
-                (refused.kind, refused.too_large()),
-                (list.kind, list.too_large()),
-                "{refused}"
-            );
+            let versions = c
+                .list_versions(0, prefix.clone(), after.clone(), limit)
+                .await;
+            let values = c.list_values(0, prefix, after, limit).await;
+            for refused in [versions.map(|_| ()), values.map(|_| ())] {
+                let refused = refused.expect_err("over a limit");
+                assert_eq!(
+                    (refused.kind, refused.too_large()),
+                    (list.kind, list.too_large()),
+                    "{refused}"
+                );
+            }
         }
+        let values = Look::Values {
+            after: None,
+            limit: 10,
+        };
+        let refused = c.read(0, b(b"x1"), values).await.expect_err("a read");
+        assert_eq!(refused.kind, ErrorKind::InvalidArgument, "{refused}");
+        assert!(refused.detail.contains("a scoped read"), "{refused}");
         let look = Look::Versions {
             after: None,
             limit: 10,
@@ -491,6 +509,7 @@ fn sbx_147_w_a_list_of_versions_is_the_list_with_its_scope_and_limits() {
                 db.list_versions_in(PIN, b"", None, MAX_PAGE + 1)
                     .map(|_| ()),
                 db.list_versions_in(PIN, b"", Some(&long), 1).map(|_| ()),
+                db.list_values_in(PIN, b"", Some(&long), 1).map(|_| ()),
             ] {
                 let refused = refused.expect_err("refused");
                 let whose = refused.too_large().map(|over| over.limit);

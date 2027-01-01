@@ -25,6 +25,9 @@ config-log = { workspace = true }
 config-log-macros = { workspace = true }
 # `search_demo` without `--control` runs on an in-memory rEtcd.
 config-testkit = { workspace = true }
+# A row and `search_demo` damage a stored text by its key.
+rdb-core = { workspace = true }
+rdb-value = { workspace = true }
 # A thread-local collecting layer lets a row read the debug events a query logs.
 tracing-subscriber = { workspace = true }
 

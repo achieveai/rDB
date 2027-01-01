@@ -19,6 +19,7 @@ use rdb_core::contracts::txn::{key_scope, scoped_key, KEY_SCOPE_LEN};
 use rdb_core::{AffinityId, Namespace, SnapshotRead, TenantId};
 
 use crate::delta::ApplyError;
+use crate::envelope::Kind;
 use crate::value::{Decimal, Float, Int, Timestamp, Value};
 
 /// `sub` of an object's root record. Its tail is empty.
@@ -885,10 +886,10 @@ pub fn list_objects(
                     Some((version, opened.kind))
                 }
                 None if rootless => None,
-                None => return Ok(false),
+                None => return Ok(Walk::Skip),
             };
             found.push(Listed { id, root });
-            Ok(true)
+            Ok(Walk::Count)
         },
     )?;
     Ok((found, full))
@@ -920,16 +921,98 @@ pub fn list_versions(
         after,
         limit,
         |id, root| {
-            found.extend(root.map(|(version, _)| (id, version)));
-            Ok(root.is_some())
+            let Some((version, _)) = root else {
+                return Ok(Walk::Skip);
+            };
+            found.push((id, version));
+            Ok(Walk::Count)
         },
     )?;
     Ok((found, full))
 }
 
-/// The walk of [`list_objects`] and [`list_versions`]. `see` takes each object's id, with its
-/// root's version and stored bytes when it has one, and answers whether the object counts. True
-/// when `limit` objects counted.
+/// What [`list_values`] found at an object's root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootValue {
+    /// A byte string.
+    Bytes(Vec<u8>),
+    /// Another document, or a map, set, list or blob.
+    Other,
+    /// It does not open: damaged, or written by a newer build. A read of the object says which.
+    Damaged,
+}
+
+/// An object id, the version of its root, and its value.
+pub type IdValue = (Vec<u8>, u64, RootValue);
+
+/// The id, root version and value of each object [`list_objects`] finds without `rootless`, in
+/// the same order. The page also ends once its values are over `bytes` together, and always holds
+/// one object when there is one. A value that does not open does not end the walk: it is
+/// [`RootValue::Damaged`].
+///
+/// # Errors
+/// As [`list_versions`].
+pub fn list_values(
+    snapshot: &dyn SnapshotRead,
+    tenant: TenantId,
+    affinity: AffinityId,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+    bytes: usize,
+) -> Result<(Vec<IdValue>, bool), ListError> {
+    let (mut found, mut passed) = (Vec::new(), 0);
+    let full = walk_objects(
+        snapshot,
+        tenant,
+        affinity,
+        prefix,
+        after,
+        limit,
+        |id, root| {
+            let Some((version, stored)) = root else {
+                return Ok(Walk::Skip);
+            };
+            found.push((id, version, root_value(stored)));
+            passed += stored.len();
+            Ok(if passed > bytes {
+                Walk::Stop
+            } else {
+                Walk::Count
+            })
+        },
+    )?;
+    Ok((found, full))
+}
+
+/// The stored root record `bytes`, opened as [`crate::read`] does, with its digest checked once.
+fn root_value(bytes: &[u8]) -> RootValue {
+    match crate::envelope::open(bytes) {
+        Ok(opened) if opened.kind == Kind::Document => match crate::cbor::decode(opened.payload) {
+            Ok(Value::Bytes(bytes)) => RootValue::Bytes(bytes),
+            Ok(_) => RootValue::Other,
+            Err(_) => RootValue::Damaged,
+        },
+        Ok(opened) if crate::compile::refuse_list_record_at_root(opened.kind).is_ok() => {
+            RootValue::Other
+        }
+        _ => RootValue::Damaged,
+    }
+}
+
+/// What an object a walk met is to it.
+enum Walk {
+    /// Not one of the page.
+    Skip,
+    /// One of the page.
+    Count,
+    /// The last of the page.
+    Stop,
+}
+
+/// The walk of [`list_objects`], [`list_versions`] and [`list_values`]. `see` takes each object's
+/// id, with its root's version and stored bytes when it has one. True when `limit` objects
+/// counted, or `see` stopped it.
 fn walk_objects(
     snapshot: &dyn SnapshotRead,
     tenant: TenantId,
@@ -937,7 +1020,7 @@ fn walk_objects(
     prefix: &[u8],
     after: Option<&[u8]>,
     limit: usize,
-    mut see: impl FnMut(Vec<u8>, Option<(u64, &[u8])>) -> Result<bool, ListError>,
+    mut see: impl FnMut(Vec<u8>, Option<(u64, &[u8])>) -> Result<Walk, ListError>,
 ) -> Result<bool, ListError> {
     let start = scoped_key(tenant, affinity, &esc_body(prefix)).to_vec();
     let mut from = match after {
@@ -972,7 +1055,11 @@ fn walk_objects(
             None
         };
         from = skip_key(tenant, affinity, &id);
-        counted += usize::from(see(id, root)?);
+        match see(id, root)? {
+            Walk::Skip => {}
+            Walk::Count => counted += 1,
+            Walk::Stop => return Ok(true),
+        }
     }
     Ok(counted == limit)
 }

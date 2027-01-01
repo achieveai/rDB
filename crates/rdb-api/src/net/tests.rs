@@ -285,7 +285,8 @@ fn new_scope_variants_are_appended_and_an_unknown_tag_is_refused() {
 }
 
 /// A list or a read of versions has no wire form, asked or answered: a peer that does not know the
-/// variant is never sent one. Cut: encode the look as a `List`, and the first is no refusal.
+/// variant is never sent one. Nor has a list of values, which lends a view of this process.
+/// Cut: encode the look as a `List`, and the first is no refusal.
 #[test]
 fn a_list_and_a_read_of_versions_have_no_wire_form() {
     let list = Look::Versions {
@@ -296,6 +297,15 @@ fn a_list_and_a_read_of_versions_have_no_wire_form() {
         objects: vec![(b"a".to_vec(), 1)],
         full: true,
     };
+    let values = Look::Values {
+        after: None,
+        limit: 1,
+    };
+    let refused = wire::WireLook::try_from(&values).expect_err("a look");
+    assert!(
+        matches!(refused, wire::WireError::LocalOnly("a list of values")),
+        "{refused}"
+    );
     let read = Look::VersionsOf { ids: Vec::new() };
     let answer = Seen::VersionsOf(vec![Some(1)]);
     for (look, seen, what) in [

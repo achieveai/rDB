@@ -50,8 +50,12 @@
 //! | `par A; B \|\| C; D` | the branches at the same time, each one's commands in order |
 //! | `bg A; B \|\| C; D` | as `par`, but it answers at once, and the lines of the branches come between those of later commands. `reopen` lets the running command of each branch end, and starts none after it |
 //! | `load USERS SECONDS [RATE [RECALLS]]` | made-up users at once, and one table: another user's writes, the owner thread, recalls, typed searches: one for each message. RATE: messages a minute of each user, 1 when not given. RECALLS: for each message, 1 to 5, or 3 to 5 when not given. The first run in a folder stores 6 MiB a user. Recalls of a loaded index and of a dropped one are counted apart. It ends with 20 minutes of quiet, until every index is idle, and then users who come back, every second one warmed |
+//! | `arrive RATE RUNS` | what the 300 users of `load 300` wait when nothing is loaded: three of them alone, all at once, and then RUNS times in random order, RATE new ones a second. `answers` is one number for what 1,500 recalls and as many searches find |
+//! | `arrive churn ROUND` | each of them changes some texts. Between restarts, it gives each generation rows of its own |
 //! | `reopen` | shut the database down and open the folder again. The `filter` stays; `newtags`, `fresh`, `limit`, `now`, `texts` and `write-ms` are as at the start |
 //! | `promote N` | make node N the owner of partition 1, and wait until it serves |
+//! | `restart N` | stop node N and start it again, as a supervisor would. The owner does not come back by itself: `promote` another |
+//! | `damage G R` | debug builds, one partition: damage the stored text, in the owner's copy alone. The store sees it after the next write |
 //! | `hold A-B`, `heal A-B` | cut and restore the link between two nodes |
 //!
 //! `\xNN` is a byte in a G, R, ID, VALUE or PREFIX, and `\g{G}` the 16 bytes of a group. A group
@@ -78,7 +82,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use config_core::ConfigStore;
-use load::{memory, unload_idle, Load};
+use load::{memory, unload_idle, Arrivals, Load};
 use rdb_api::db::{ALL_NODES, DEFAULT_CLIENT};
 use rdb_api::{
     ApiError, AsyncDb, Db, DbConfig, ErrorKind, NodeId, PartitionId, Scope, ScopedDb,
@@ -846,6 +850,16 @@ impl Session {
                 ready.map_err(|e| format!("not ready: {e}"))?;
                 Ok(format!("partition=1 owner={}", done.owner.0))
             }
+            "restart" => {
+                let (db, node) = (self.db.clone(), NodeId(number(first)?));
+                let boot = tokio::task::spawn_blocking(move || db.db().restart_node(node))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| api_error(&e))?;
+                Ok(format!("node={} boot={}", node.0, boot.0))
+            }
+            #[cfg(debug_assertions)]
+            "damage" => self.damage(&group(first)?, &unescape(second)?).await,
             "hold" => {
                 let (a, b) = link(first)?;
                 self.db.db().links().hold(a, b);
@@ -858,6 +872,28 @@ impl Session {
             }
             other => Err(format!("unknown command {other:?}; type help")),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    async fn damage(&self, group: &Group, rest: &[u8]) -> Result<String, String> {
+        let affinity = self.tenant.affinity(self.ws);
+        let scope = self.tenant.scope().prefix(self.ws);
+        let object = [&scope, TEXT_PREFIX, group, rest].concat();
+        let key = rdb_value::keys::root_key(rdb_api::TENANT, affinity, &object);
+        let route = self.db.route(affinity).await.map_err(|e| api_error(&e))?;
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut nodes = db.db().node_status().into_iter();
+            let owner = nodes.find(|status| status.node == route.owner);
+            let held = owner.and_then(|status| status.holds);
+            let held = held.ok_or("the owner's node does not run here")?;
+            let space = rdb_core::contracts::storage::Namespace::User;
+            db.db()
+                .damage_record(route.owner, held.generation, space, key.as_bytes())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok("damaged".to_owned())
     }
 
     fn now(&self) -> i64 {
@@ -1082,6 +1118,37 @@ impl Session {
         say(&format!("{end} {}", ms(started.elapsed())));
     }
 
+    /// `RATE RUNS`, or `churn ROUND`, for the 300 users that `load 300` stored.
+    async fn arrive(&self, rest: &str) {
+        let started = Instant::now();
+        // Nothing is loaded in a new one.
+        let load = || {
+            let search = Arc::new(Search::new(self.db.clone()));
+            Load::new(search, 300, 1.0, None, |scope| self.db.scoped(scope))
+        };
+        let run = async {
+            let (rate, runs) = word(rest);
+            if rate == "churn" {
+                return load()?.churn(number(runs)?).await;
+            }
+            for _ in 0..3 {
+                load()?.alone().await;
+            }
+            load()?.all().await?;
+            let sums = Arrivals::default();
+            for seed in 1..=number(runs)? {
+                load()?.arrive(number(rate)?, seed, &sums).await?;
+            }
+            say(&sums.to_string());
+            Ok(())
+        };
+        let end = match run.await {
+            Ok(()) => "ok arrive".to_owned(),
+            Err(why) => format!("err {why}"),
+        };
+        say(&format!("{end} {}", ms(started.elapsed())));
+    }
+
     /// `A; B || C; D`: each branch on its own task, its commands in order.
     fn start(&self, branches: &str) -> Vec<JoinHandle<()>> {
         let mut running = Vec::new();
@@ -1221,6 +1288,7 @@ async fn serve(args: &Args, dir: &Path) -> Result<(), String> {
                 say("ok bg ms=0.0");
             }
             ("load", rest) => session.load(rest).await,
+            ("arrive", rest) => session.arrive(rest).await,
             ("reopen", _) => {
                 let started = Instant::now();
                 let (scope, ws) = (session.tenant.scope().clone(), session.ws);

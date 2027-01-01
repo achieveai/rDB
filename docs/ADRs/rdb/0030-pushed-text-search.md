@@ -1,9 +1,9 @@
 # ADR-rdb-0030: Pushed-text search — the app stores text in rDB, a throwaway index beside it answers with ids
 
-**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 5 are built; the saved copy and
-typing errors are planned.
-**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slices 2 and 3 added 2026-12-31, slices 4
-and 5 2027-01-01
+**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 5 and the faster load are built.
+Typing errors are planned. Whether a saved copy is still needed is open.
+**Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slices 2 and 3 added 2026-12-31, slices 4,
+5 and the faster load 2027-01-01
 **Spec:** `docs/rdb/design-specification.md` §3.1 (only the owner serves), §4.3.3 (object namespace),
 §5.1–§5.3 (transactions, visibility), §8.1 and §8.4 (generations, read-only recovery). It amends none.
 
@@ -19,8 +19,8 @@ and 5 2027-01-01
 - One rule keeps group writes in order: read the group's facts, then write only if they have not changed.
 - Every search looks at the store again before it answers. So nothing removed before that look is returned.
 - Sized for about 1,000 active users on one machine.
-- **The weak spot today:** a user with much text who comes back after a quiet time waits 2 to 4 seconds for the
-  first recall, unless the app warmed the index first. The saved copy (section 10) is meant to change that.
+- **The weak spot today:** a user with much text (30 MiB) who comes back after a quiet time waits 1 to 1.7 seconds
+  for the first recall, and up to 3 while many others come back too. The app can warm the index first.
 
 | | Content | State |
 |---|---|---|
@@ -30,7 +30,9 @@ and 5 2027-01-01
 | Slice 3 | recall: filters by tag and date, word endings, common words, pasted text, newer first | BUILT |
 | Slice 4 | remove one document, move a group, restore a group | BUILT |
 | Slice 5 | a typed search box that forgives a missing word, with the same filters | BUILT |
-| After that | the saved copy of the index, typing errors | PLANNED |
+| Faster load | a returning user's texts are read in bulk, off the owner's thread | BUILT |
+| After that | typing errors | PLANNED |
+| Perhaps | the saved copy of the index (section 10) | OPEN |
 
 ## Context
 
@@ -212,6 +214,8 @@ the marker nor the facts. The hit check drops a text deleted that way.
 - **The filter comes first.** `fit`, `Weak` and the counts see only living documents that pass it.
 - No words but a filter: what passes, the newest first, undated last. All are `All`.
 - `limit` counts groups, one hit each, its best document. `matched` counts documents, `groups` all groups.
+- **The order is the same after a reload,** in recall too. A score depends on the texts, never on how the index is cut
+  into segments.
 - It has the same hit check as recall (below). `matched` and `groups` are counted before it, once.
 - `behind`: something was pushed, moved or removed **during** the call. A text may be missing, and the two numbers
   may be off. **A whole group can be missing**, also one with a text that nobody touched: when the group was moved,
@@ -221,7 +225,7 @@ the marker nor the facts. The hit check drops a text deleted that way.
 **Recall, `Search::recall` (BUILT):**
 
 - Any telling word may match. The 12 rarest that some document holds count; the others do not. "Some document"
-  means a living one that passes the filter.
+  means a living one that passes the filter. But how rare a word is, is counted over all living ones.
 - A document needs 30% of the weight of those words, and at least two of them. One is enough when the message
   has at most three different telling words.
 - **Common words do not count:** 394 English words, such as `the`, `please` and `thanks`. So most small talk recalls
@@ -237,8 +241,9 @@ the marker nor the facts. The hit check drops a text deleted that way.
 - **Pasted text** (`Ask::pasted`, at most 16 KiB, as the message) is judged by itself. A document that fits either
   is a hit.
 - **Newer counts more:** a document that is old or has no date gets half the score of a new one; the lead halves in 30
-  days. This is weak on purpose: an older text whose words fit better still comes first. **So the app hands the
-  dates to the agent together with the texts.**
+  days. Equal scores: the newest first, undated last, then by id.
+  This is weak on purpose: an older text whose words fit better still comes first. **So the app hands the dates to
+  the agent together with the texts.**
 - **`Filter`:** from a time, before a time, tags (one of each list), without tags, without groups such as the
   conversation that is going on. A document has its own tags and those of its group. One without a date does not
   pass a date.
@@ -265,13 +270,22 @@ past the memory limit of section 8 the least recently used go by themselves.
 
 - A recall whose deadline passes during the first load starts such a warm-up by itself. So asking again is enough.
 
-### 6. The faster list and the check read (BUILT, owner's process only)
+### 6. The faster list, the check read and the bulk read (BUILT, owner's process only)
 
 - `ScopedDb::list_versions`: ids and versions under a prefix. `ScopedDb::versions_of`: the versions of up to
   1,000 named ids, from one view.
-- Both open no value. **So damage in a text that is already indexed is not noticed.** Reading the text still
+- These two open no value. **So damage in a text that is already indexed is not noticed.** Reading the text still
   notices it.
-- Neither has a form on the wire. A process that does not run the owner gets `NOT_PRIMARY`, nothing read.
+- **`ScopedDb::list_values`** loads an index: ids, versions and values, a page at a time, in one walk.
+  - The owner checks the read as always. Then it lends the page's view (`LentView`), and the caller walks, checks
+    and decodes on its own thread. So a load hardly takes time from the owner.
+  - A page ends at its `limit`, or once it holds more than 256 KiB.
+  - A damaged value is an entry of its own. Search skips it when its group is deleted, and counts it as `unreadable`
+    when its group has no facts. Else the load is refused, and the error names the object.
+  - When a walk fails, the owner reads the same page itself. So it meets the fault too, and acts on it as always.
+  - **A node ends only when every lent view is back.** That is a page, so milliseconds, but it has no time limit.
+    After 1 s the log says so once: `node_waits_for_lent_views`.
+- None of the three has a form on the wire. A process that does not run the owner gets `NOT_PRIMARY`, nothing read.
   So search runs only in the owner's process.
 - `push` and `delete_group` use normal calls and work from any process. But over a link a node refuses
   deletes from an app that is not one of its admin apps, until #154. `delete_group` then hides and answers
@@ -367,19 +381,20 @@ past the memory limit of section 8 the least recently used go by themselves.
 
 A mark holds no text. It stays for good, or until a restore.
 
-### 10. The saved copy (PLANNED)
+### 10. The saved copy (OPEN)
 
-- Today a restart rebuilds each index from the texts, at about 8.9 MiB/s: 0.6 s for 5.7 MiB of text, 3.4 s for
-  30 MiB, when nothing else loads.
-- **Measured in slice 2:** loading 300 users took 62 s on a fresh folder and 221 s on one that had been restarted
-  about 15 times. Each restart adds a generation that every read must try (ADR-rdb-0010), until rDB flattens them.
-  Once it took 87 s on a folder started for the third time; the cause is not known.
-- So the index will be saved as rows in the user's own space, when it is unloaded. Every copy of the partition
-  then has it. That, or a faster way to load, **is needed before about 290 active users on one machine**, and 80 on
-  a folder restarted often: 300 users in 62 s is 4.8 loads a second, and each active user comes back within a minute
-  (arithmetic). An earlier text of this section said 700.
-- Two fences belong to it. A save lands only under the owner token the index was built with. And the copy
-  names its partition, so a split makes it invalid.
+- **The question:** the index could be saved as rows in the user's own space when it is unloaded. Then a returning
+  user would not wait for it to be built again. It was the second step of the approved plan.
+- **Why it was planned:** after a restart 300 users took 106 to 110 s, 2.8 loads a second. Each active user comes back
+  within a minute, so that was enough for about 170 active users (arithmetic). Earlier texts said 700. The 40 to 62 s
+  measured before came from folders that had just been filled.
+- **What changed:** most of a load was reading texts one at a time. They are now read in bulk (section 6), and the
+  same 300 users take 13 to 16 s. 17 users a second were tested, which is the rate of 1,000 active users, and the queue
+  did not grow. What limits it now is the processor.
+- **Recommended:** no copy for now. It would add a stored form and rules for when it is stale, to save about a second.
+  The owner of this project decides.
+- If it is built, two fences belong to it. A save lands only under the owner token the index was built with. And the
+  copy names its partition, so a split makes it invalid.
 
 ## Options rejected
 
@@ -405,7 +420,7 @@ The harsh text misses the recall line in every form, the chosen one by 0.7 ms. T
 
 | Option | Why not |
 |---|---|
-| Index files on disk | No less memory, fewer updates, and more files to clean and erase. New files were 0.53 MiB per 10 updates, over the line of 0.2. So the saved copy is written only at unload |
+| Index files on disk | No less memory, fewer updates, and more files to clean and erase. New files were 0.53 MiB per 10 updates, over the line of 0.2. So a saved copy would be written only at unload |
 | One shared index a partition | **The strongest rival**, far cheaper in memory and updates. But every query needs a user filter that nobody may forget, and a new owner must read all texts of the partition before anyone can search. The chosen form fits the design size. **It is where to go next if the size grows ten times**; stored texts would not change |
 | No index, scan the texts | 19 to 32 cores at ten times the load (arithmetic) |
 | Word keys in RocksDB | Up to 230,000 keys a second at ten times the load (arithmetic), and a search engine of our own |
@@ -432,7 +447,7 @@ and `text_delete`. Both are gone, and so is the plain value without a head.
 ## Verification
 
 - Tests: `rdb-search/src/tests.rs`, `src/index/tests.rs`, `src/stored/`; in `rdb-api` `txn_deletes_tests`,
-  `net/tests.rs` and `sbx_147_scopes`; in `rdb-storage` `snapshot_cursor`.
+  `list_values_tests`, `net/tests.rs` and `sbx_147_scopes`; in `rdb-storage` `snapshot_cursor`.
 - By hand: `crates/rdb-search/examples/search_demo.rs`, three data nodes in one process on real RocksDB. Its
   header lists the commands. `delete G stop` halts a delete after the hiding and before the clearing.
 - By hand, on the build before the last small corrections: six kills of the process on a real rEtcd. All 500
@@ -572,8 +587,40 @@ their own build, and the whole once more.
 - The costliest question of 1,024 bytes took 336 ms on 99,000 texts in one group. The deadline does not stop that
   part. Beside 128 large searches at once a small recall still took 3.3 ms.
 
+**The faster load.** 300 users, 889,000 made-up texts, a real restart before each run. "Old folder": restarted 14 times
+without a flatten. Before: slice 5. "Before" is on the fresh folder. Two people ran it; the worse is shown.
+
+| | Line | Before | Now | Now, old folder |
+|---|---|---|---|---|
+| 17 users a second come back: first recall, mean user, p95 | 2 s | 105 s | 0.47 s | 0.58 s |
+| The same, user with 30 MiB, p95 | 3 s | 120 s, most `Behind` | 1.97 s | **2.89 s** |
+| All 300 at once, the last one | 13 s | 106 to 110 s | 12.7 to 14.6 s | 15.6 to 16.2 s |
+| Another user's write beside loads, p99 | +5 ms | 42.8 ms | 5.5 ms | 7.4 ms |
+| Recall of loaded users beside arrivals, p99 | 50 ms | 40.9 ms | 30 ms | 34 ms |
+
+- **A typed search beside arrivals can be slow:** 20 to 70 ms in the middle, at most 109 to 452 ms in runs of about 48.
+  It was 4.6 s. Accepted. Without arrivals p99 is 36 to 38 ms.
+- **Over the line in some runs, accepted:**
+  - all 300 at once, which does not happen in daily use;
+  - the user with 30 MiB on the old folder, 3.0 to 3.15 s in one order of arrival;
+  - another user's write, 19 to 28 ms in one order, not explained.
+- Nothing lost and nothing removed shown: 17,488 and 60,494 checks beside loads, 0 missed without `behind`.
+- **Damage beside a restart or a removal: every call ends.** So does a reopen beside it. An earlier build hung for
+  good when a page failed while its node was removed. By hand and in the tests the removal was forced, not done
+  through a real rEtcd.
+- **The order after a reload:** 0 of 847 answers differ, and 0 of 3,920 after edits, removes and moves. Before, 708 of
+  the 847 did. Against slice 5, 74 of 1,895 answers have another order, none clearly worse.
+- **Two recalls are over their line of 50 ms, accepted.** Both need 99,000 texts of one user:
+  - None has a date, and the message is the most used word of them all: p50 37 ms, p99 56 ms, with texts of 250 bytes.
+    Before the stable order 6.5 and 8 ms. Thousands of texts are equally good there, and each needs its id read. With
+    dates p50 is 8.5 ms. So the app should push dates.
+  - Texts of 2 KB, some of them removed, and 15 KB of pasted text: 56 ms in the middle, before 24. With 16 KB of the
+    most used words 91 ms, before 42. To be right, the count of each word now leaves out the removed texts. A usual
+    message takes 9 ms there. Measured in an optimised test build.
+
 **Not measured:** the crash of section 9 with a remove, a delete or a restore, real conversations, languages other
-than English, a power cut, owner moves between machines, and load on a real rEtcd or with several partitions.
+than English, a power cut, a real removal of a node beside a load, owner moves between machines, and load on a real
+rEtcd or with several partitions.
 
 ## Decisions
 
@@ -589,6 +636,7 @@ Still open:
 1. **Is "remove is not erase" acceptable?** Recommended for now, said plainly to users. A legal erase promise
    needs ADR-rdb-0010 O4 first.
 2. When a user passes the size cap: a refusal, or a partial answer that says so. To decide before real data.
+3. **Is the saved copy still needed?** Recommended: not now (section 10).
 
 ## References
 

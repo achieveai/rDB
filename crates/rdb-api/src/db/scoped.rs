@@ -26,8 +26,8 @@ use rdb_value::Expected;
 use super::async_db::{blocking, put_answer, read_answer, reused_answer};
 use super::{
     app_request_id, ApiError, AsyncDb, Db, GetOk, Limit, ObjectEntry, ObjectPage,
-    PrefixDeleteError, PutError, PutOk, ReadOk, TooLarge, TxnDelete, TxnPut, VersionPage,
-    MAX_SCOPED_ID,
+    PrefixDeleteError, PutError, PutOk, ReadOk, TooLarge, TxnDelete, TxnPut, ValuePage,
+    VersionPage, MAX_SCOPED_ID,
 };
 use crate::host::{Change, Look};
 
@@ -300,10 +300,14 @@ impl ScopedDb {
     pub async fn read(&self, group: u64, id: Bytes, look: Look) -> Result<ReadOk, ApiError> {
         if matches!(
             look,
-            Look::List { .. } | Look::Versions { .. } | Look::VersionsOf { .. }
+            Look::List { .. }
+                | Look::Versions { .. }
+                | Look::Values { .. }
+                | Look::VersionsOf { .. }
         ) {
             return Err(ApiError::invalid(
-                "a scoped read takes no list look; use list, list_versions or versions_of",
+                "a scoped read takes no list look; use list, list_versions, list_values or \
+                 versions_of",
             ));
         }
         let object = scoped_id(&self.scope, group, &id)?;
@@ -603,6 +607,39 @@ impl ScopedDb {
                 .entries
                 .into_iter()
                 .map(|(id, version)| Ok((stripped(&head, id)?, version)))
+                .collect::<Result<_, ApiError>>()?,
+            next: page.next.map(|id| stripped(&head, id)).transpose()?,
+            ..page
+        })
+    }
+
+    /// The id, version and value of each object [`Self::list`] lists; as [`Db::list_values_in`].
+    /// The ids returned are the app's own. It walks on the blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_versions`].
+    pub async fn list_values(
+        &self,
+        group: u64,
+        prefix: Bytes,
+        after: Option<Bytes>,
+        limit: usize,
+    ) -> Result<ValuePage, ApiError> {
+        let head = self.scope.prefix(group);
+        let prefix = scoped_id(&self.scope, group, &prefix)?;
+        let after = after
+            .map(|after| scoped_id(&self.scope, group, &after))
+            .transpose()?;
+        let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
+        let page = read_answer(
+            blocking(move || db.list_values_in(affinity, &prefix, after.as_deref(), limit)).await,
+        )?;
+        Ok(ValuePage {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|(id, version, value)| Ok((stripped(&head, id)?, version, value)))
                 .collect::<Result<_, ApiError>>()?,
             next: page.next.map(|id| stripped(&head, id)).transpose()?,
             ..page
