@@ -464,18 +464,17 @@ impl Tenant {
         delete_group(&self.db, self.workspace, group, LONG).await
     }
 
-    /// Hide `group` and stop there, before any of its texts is deleted.
+    /// Hide `group` and stop there, before any of its texts is deleted: the deadline passes at that
+    /// moment. To drop the call instead is too late, when rDB answers before it is polled again.
     async fn hide(&self, group: Group) {
-        let hidden = Arc::new(tokio::sync::Notify::new());
-        let told = Arc::clone(&hidden);
-        let telling = at("group_hidden", 1, move || told.notify_one());
-        tokio::select! {
-            biased;
-            () = hidden.notified() => {}
-            deleted = self.delete_group(group).with_subscriber(telling) => {
-                panic!("not stopped: {deleted:?}")
-            }
-        }
+        let soon = Duration::from_millis(500);
+        let late = at("group_hidden", 1, move || std::thread::sleep(soon));
+        let deleted = delete_group(&self.db, self.workspace, group, soon);
+        let deleted = deleted.with_subscriber(late).await;
+        assert!(
+            matches!(deleted, Ok(Deleted::Hidden | Deleted::Unsure)),
+            "{deleted:?}"
+        );
     }
 
     /// The ids of all documents that fit `words`. An answer names only the best of each group, so
@@ -1696,6 +1695,61 @@ fn a_typed_search_answers_nothing_that_went_before_its_last_look() {
         }));
         assert_eq!(search().await, ("eb kb sa".to_owned(), 14, 7, true));
         assert_eq!(search().await, ("eb kb sa".to_owned(), 4, 3, false));
+    });
+}
+
+/// An answer says that it guessed, and whether a limit left out a guess, and so does the log line.
+/// No event names a word, typed or stored. What was removed is no guess any more, and does not
+/// count for the limit. Nothing shown counts nothing.
+/// Cuts: `guesses_cut` left out of the answer, and of the log line; removed texts counted.
+/// Integration (~1 s): one database of three nodes.
+#[retcd_test]
+fn an_answer_says_that_it_guessed_and_names_no_word() {
+    let world = World::open(1, LIMITS);
+    let t = world.tenant("app");
+    let events = Events::default();
+    let logged = tracing_subscriber::registry().with(events.clone());
+    let logged = tracing::Dispatch::new(logged);
+    // The hits that fit by a guess, `matched`, `groups` and `guesses_cut`.
+    let search = |words: &'static str| {
+        let (t, events, logged) = (&t, &events, logged.clone());
+        async move {
+            let answer = t.query(words, LONG).with_subscriber(logged).await;
+            let answer = answer.expect("an answer");
+            let all = lock(&events.0).join("\n");
+            for word in [words, "receipt", "fence", "zorka"] {
+                assert!(!all.contains(word), "{word} in {all}");
+            }
+            let line = events.take("search_answered");
+            let said = format!("guesses_cut={} ", answer.guesses_cut);
+            assert!(line.len() == 1 && line[0].contains(&said), "{line:?}");
+            let guessed = answer.hits.iter().filter(|hit| hit.fit == Fit::Guessed);
+            (
+                guessed.count(),
+                answer.matched,
+                answer.groups,
+                answer.guesses_cut,
+            )
+        }
+    };
+    world.on(async {
+        let zorks = "abcdfghjklmnopqrtuvwx".chars();
+        let zorks = zorks.map(|letter| document(&format!("{letter}"), &format!("zork{letter}")));
+        let others = [
+            document("paid", "the receipt of anna"),
+            document("wire", "a wire fence for anna"),
+        ];
+        let documents: Vec<_> = zorks.chain(others).collect();
+        t.push(G, &documents).await.expect("a push");
+        assert_eq!(search("recipt").await, (1, 1, 1, false));
+        assert_eq!(search("fire quartz").await, (0, 0, 0, false));
+        // The fence, too, holds one word as typed.
+        assert_eq!(search("anna recipt").await, (1, 2, 1, false));
+        // 21 close words, in texts of one group.
+        assert_eq!(search("zork").await, (1, 20, 1, true));
+        t.remove(G, &["a", "paid"]).await.expect("a removal");
+        assert_eq!(search("zork").await, (1, 20, 1, false));
+        assert_eq!(search("recipt").await, (0, 0, 0, false));
     });
 }
 

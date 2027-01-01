@@ -77,6 +77,39 @@ fn found(index: &WorkspaceIndex, query: &str) -> Vec<(String, u64)> {
     found
 }
 
+/// What somebody who types `query` with `filter` sees, in order: each id and its fit, the scores,
+/// and whether a limit left out a guess.
+fn fits(index: &WorkspaceIndex, query: &str, filter: &Filter) -> (String, Vec<f32>, bool) {
+    let view = Arc::new(index.view(None, false));
+    let typed = Arc::clone(&view).search(&words_of(query), filter);
+    let typed = typed.expect("a search");
+    let hits = typed.ranking.found.map(|(score, at, fit)| {
+        let hit = view.hit(score, at).expect("a hit");
+        let id = String::from_utf8(hit.id.to_vec()).expect("a text id");
+        (format!("{id} {fit:?}"), score)
+    });
+    let (hits, scores): (Vec<_>, Vec<_>) = hits.unzip();
+    assert_eq!(typed.matched, hits.len());
+    (hits.join(", "), scores, typed.guesses_cut)
+}
+
+/// A text as [`text`], with one tag.
+fn tagged(id: &str, said: &str, tag: &'static [u8]) -> Changed {
+    let mut changed = text(id, 1, said);
+    if let Found::Text(text) = &mut changed.found {
+        text.tags = vec![Bytes::from_static(tag)];
+    }
+    changed
+}
+
+/// The documents with the tag `ws:a`.
+fn of_a() -> Filter {
+    Filter {
+        tags: vec![vec![Bytes::from_static(b"ws:a")]],
+        ..Filter::default()
+    }
+}
+
 fn segments(index: &WorkspaceIndex) -> BTreeSet<SegmentId> {
     let ids = index.index.searchable_segment_ids().expect("segments");
     ids.into_iter().collect()
@@ -291,17 +324,8 @@ fn a_typed_search_says_how_well_each_text_fits() {
     assert_eq!(index.apply(&gone, Vec::new()).expect("a remove"), 1);
     assert_eq!(held(&index, "kettle"), 2, "still in its segment");
     let fits = |query: &str, filter: &Filter| {
-        let view = Arc::new(index.view(None, false));
-        let typed = Arc::clone(&view).search(&words_of(query), filter);
-        let typed = typed.expect("a search");
-        let hits = typed.ranking.found.map(|(score, at, fit)| {
-            let hit = view.hit(score, at).expect("a hit");
-            let id = String::from_utf8(hit.id.to_vec()).expect("a text id");
-            (format!("{id} {fit:?}"), score)
-        });
-        let (hits, scores): (Vec<_>, Vec<_>) = hits.unzip();
-        assert_eq!(typed.matched, hits.len());
-        (hits.join(", "), scores)
+        let (hits, scores, _) = fits(&index, query, filter);
+        (hits, scores)
     };
     let all = Filter::default();
     let of_a = Filter {
@@ -329,6 +353,219 @@ fn a_typed_search_says_how_well_each_text_fits() {
     let (hits, scores) = fits("the harbour of the boat repair", &all);
     assert_eq!(hits, "far Most, near Most");
     assert_eq!(scores[0], scores[1]);
+}
+
+/// What counts as a typing mistake, and what does not. One cut each: two for a swap of neighbours;
+/// one letter more or less for each length, and one byte; no check for a digit, or for an everyday
+/// word, in what is typed or in what is stored; words that are further away, too; other endings of
+/// a guess left out; a guess that counts as much as the word; no guess at all.
+#[retcd_test]
+fn a_typed_search_forgives_typing_mistakes() {
+    const CHINESE: &str = "漢字仮名交文章検索誤字多少";
+    let mut index = new_index();
+    let long = "q".repeat(41);
+    let chinese = format!("{CHINESE}長");
+    let batch = [
+        ("receipt", "a receipt from john smith"),
+        ("garden", "garden"),
+        ("apartment", "apartment"),
+        ("bicycle", "bicycle"),
+        ("sink", "sink"),
+        ("ticket", "ticket4"),
+        ("pork", "pork and what else"),
+        ("carpenter", "carpenter"),
+        ("carpentry", "carpentry"),
+        ("repair", "repair"),
+        ("repaired", "repaired"),
+        ("long", &long),
+        ("chinese", &chinese),
+    ];
+    let batch = batch.map(|(id, said)| text(id, 1, said));
+    index.apply(&[], batch.into()).expect("a batch");
+    let fits = |query: &str| fits(&index, query, &Filter::default());
+    for (query, want) in [
+        ("recipt john smith", "receipt Guessed"),
+        // One more, one less, another one, and two that changed places.
+        ("gardden", "garden Guessed"),
+        ("gardn", "garden Guessed"),
+        ("gurden", "garden Guessed"),
+        ("gadren", "garden Guessed"),
+        // Four letters, and three.
+        ("sikn", "sink Guessed"),
+        ("snk", ""),
+        // Two mistakes, in eight letters and in seven.
+        ("apartmxt", "apartment Guessed"),
+        ("bycicle", ""),
+        // `carpentry` is two away.
+        ("carpentet", "carpenter Guessed"),
+        // `repaired` is three away, and another ending of what is one away.
+        ("repairt", "repair Guessed, repaired Guessed"),
+        ("s1nk", ""),
+        ("ticketx", ""),
+        // `Work` is a name here, and `what` an everyday word.
+        ("the Work", ""),
+        ("whaat", ""),
+        // 40 bytes, and 41. Then 39, and 42.
+        (&long[1..], "long Guessed"),
+        (&format!("{}x", &long[1..]), ""),
+        (CHINESE, "chinese Guessed"),
+        (&format!("{CHINESE}短"), ""),
+    ] {
+        let (hits, _, cut) = fits(query);
+        assert_eq!((&hits[..], cut), (want, false), "{query:?}");
+    }
+    let [guess, word] = ["gardn", "garden"].map(|query| fits(query).1[0]);
+    assert!(guess < word, "{guess} for a guess, {word} for the word");
+    let scores = fits("repairt").1;
+    assert!(scores[0] > scores[1], "{scores:?}");
+    assert!(recalled(&index, "gardn").is_empty(), "a recall guesses not");
+}
+
+/// Which documents a guess shows, and as what. A word that is stored is tried as a mistake only in
+/// a short query, and only for a document that then holds all the words and held no fewer than
+/// others before. A stored word stands for one typed word. A guess for a short word alone shows
+/// nothing. What holds as many words as typed as the best one shown stays below it, and nothing
+/// that holds fewer, was removed or is outside the filter.
+/// One cut each: no limit to the length of the query, and one word less; all documents of the
+/// second try; no look at what they held before, or only at the typed words; the ones found twice;
+/// no end at a full match; words outside the filter counted as held; a stored word for two typed
+/// ones, either way; the limit for weak ones one letter more and less; a guess before a full match,
+/// and after one that holds most words. What stays below: nothing; what holds one typed word, or
+/// none; only what holds more; counted with the guesses.
+#[retcd_test]
+fn a_guess_shows_only_what_fits_better_by_it() {
+    let mut index = new_index();
+    let sand = "sand ".repeat(40);
+    let full = format!("copper zinc nickel iron silver {sand}");
+    let batch = [
+        ("full", &full[..]),
+        ("two", "copper zinc"),
+        ("one", "nickel copper"),
+        ("mary", "Mary signed the contact form"),
+        ("mark", "Mark called about the contract"),
+        ("lena", "lena"),
+        ("lina", "lina"),
+        ("luna", "luna"),
+        ("hall", "a town hall"),
+        ("wire", "a wire fence"),
+        ("garden", "garden"),
+        ("gate", "gate mends"),
+        ("apartment", "apartment"),
+        ("hanna", "Hanna moved to Berlin"),
+        ("anna", "Anna called on Monday"),
+        ("soap", "the soap has a fair price"),
+        ("ruth", "Ruth is allergic to nuts"),
+        ("right", "the warranty of the kettle, and a manual"),
+        ("wrong", "a kettel manual"),
+    ];
+    let mut batch = Vec::from(batch.map(|(id, said)| tagged(id, said, b"ws:a")));
+    batch.push(tagged("slip", "nikcel", b"ws:b"));
+    batch.push(tagged("slip 2", "irno", b"ws:b"));
+    batch.push(tagged("other ruth", "Ruth", b"ws:b"));
+    batch.push(tagged("gone", "Ruth", b"ws:a"));
+    index.apply(&[], batch).expect("a batch");
+    let gone = [Bytes::from("gone")];
+    assert_eq!(index.apply(&gone, Vec::new()).expect("a removal"), 1);
+    let all = Filter::default();
+    for (query, filter, want) in [
+        ("copper zinc nikcel", &all, "full Guessed, two Most"),
+        ("zinc nikcel", &all, "full Guessed, slip Weak, two Weak"),
+        ("anna berlin", &all, "hanna Guessed, anna Weak"),
+        ("ruth soup rice", &of_a(), "soap Most, ruth Weak"),
+        ("nikcel", &all, "slip All"),
+        ("copper zinc nikcel irno", &all, "full Guessed, two Weak"),
+        ("warrnty kettel manual", &all, "right Guessed, wrong Most"),
+        ("copper zinc iron nikcel", &all, "full Guessed"),
+        ("copper zinc iron silver nikcel", &all, "full Most"),
+        ("copper zinc iron silver nikcel", &of_a(), "full Guessed"),
+        ("mark signed contract", &all, "mark Most"),
+        ("lena lina", &all, "lena Weak, lina Weak"),
+        ("moscow wall fall", &all, ""),
+        ("fire safety workshop", &all, ""),
+        ("gaten xylophone", &all, ""),
+        ("gardem xylophone", &all, "garden Weak"),
+        ("gaten mends quartz xylophone", &all, "gate Weak"),
+        (
+            "who sent the apartmnet inspection papers",
+            &all,
+            "apartment Weak",
+        ),
+    ] {
+        let (hits, _, cut) = fits(&index, query, filter);
+        assert_eq!((&hits[..], cut), (want, false), "{query:?}");
+    }
+    let scores = fits(&index, "copper zinc nikcel", &all).1;
+    assert!(scores[0] < scores[1], "by fit, not by score: {scores:?}");
+}
+
+/// Which words are tried depends on the query and on the living documents that pass the filter: not
+/// on what was removed, nor on how the documents were put in, to the last bit of a score. Of the
+/// words close to one, 20: those in most documents, equal ones by the alphabet. Of the words nobody
+/// stored, four: the longest, then by the alphabet.
+/// One cut each: removed documents counted, and those outside the filter; what one segment holds;
+/// no order of the close words; another limit, either way; no word of a limit that left something
+/// out; the order and the number of the words tried; going on with a word that nothing comes near.
+#[retcd_test]
+fn the_guesses_tried_depend_on_living_texts_alone() {
+    let texts = || {
+        let mut texts = Vec::new();
+        for letter in "abcdfghjklmnopqrtuvwxz".chars() {
+            let tag: &[u8] = if "wx".contains(letter) {
+                b"ws:b"
+            } else {
+                b"ws:a"
+            };
+            texts.push(tagged(&letter.to_string(), &format!("zork{letter}"), tag));
+        }
+        texts.push(tagged("more", "zorkz lamp", b"ws:a"));
+        texts.push(tagged("carpenter", "carpenter", b"ws:b"));
+        texts.push(tagged("carpentry", "carpentry", b"ws:a"));
+        texts
+    };
+    let mut at_once = new_index();
+    let all = texts().into_iter().rev().collect();
+    at_once.apply(&[], all).expect("one batch");
+
+    let mut in_steps = new_index();
+    let gone = ["bork", "cork", "dork"];
+    let mut first = Vec::from(gone.map(|word| tagged(word, word, b"ws:a")));
+    first.extend(texts());
+    let steps = first.split_off(18);
+    in_steps.apply(&[], first).expect("a batch");
+    for one in steps {
+        in_steps.apply(&[], vec![one]).expect("a step");
+    }
+    let removed = gone.map(Bytes::from);
+    assert_eq!(in_steps.apply(&removed, Vec::new()).expect("a remove"), 3);
+    assert_eq!(held(&in_steps, "bork"), 1, "still in its segment");
+    assert!(segments(&in_steps).len() > 1);
+
+    let twenty = "a b c d f g h j k l m more n o p q r t u v z";
+    let all = Filter::default();
+    for (query, filter, want, cut) in [
+        ("zork", &all, twenty, true),
+        ("zork", &of_a(), twenty, false),
+        // Nothing is close to one of the two words, so the other one is right.
+        ("zorka xylophone", &all, "a", false),
+        ("carpentet", &all, "carpenter", false),
+        ("carpentet", &of_a(), "carpentry", false),
+        ("aaqq abqq acqq adqq carpentet", &all, "carpenter", true),
+        ("abqq acqq adqq carpentet", &all, "carpenter", false),
+        (
+            "aaqqxxqqx abqqxxqqx acqqxxqqx adqqxxqqx carpentet",
+            &all,
+            "",
+            true,
+        ),
+    ] {
+        let found = fits(&in_steps, query, filter);
+        assert_eq!(found, fits(&at_once, query, filter), "{query:?}");
+        let mut ids: Vec<_> = found.0.split(", ").collect();
+        ids.iter_mut()
+            .for_each(|hit| *hit = hit.split(' ').next().expect("an id"));
+        ids.sort_unstable();
+        assert_eq!((&ids.join(" ")[..], found.2), (want, cut), "{query:?}");
+    }
 }
 
 /// Nothing typed: the newest first, and those without a date last. Equal ones keep their order,

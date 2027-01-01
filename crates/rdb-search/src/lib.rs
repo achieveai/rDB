@@ -119,10 +119,16 @@ pub struct Hit {
 pub enum Fit {
     /// It holds every word that counts, or another English ending of it.
     All,
-    /// It holds at least 60% of them, rounded up: 2 of 3, 3 of 4, 3 of 5.
+    /// As `All`, but at least one of the words may be misspelled, and it holds one that is close:
+    /// `recipt` finds `receipt`. Show it as a guess. One or two letters may be wrong, see
+    /// [`Search::query`]. Only when no document that passes the filter is `All`.
+    Guessed,
+    /// It holds at least 60% of them, rounded up: 2 of 3, 3 of 4, 3 of 5. Some may be guesses.
     Most,
-    /// It holds at least one of them. Only when no document that passes the filter is `All` or
-    /// `Most`: so when one hit is weak, all are. Show it as such: `nothing fits, this comes near`.
+    /// It holds at least one of them, or a guess for one of 6 letters or more. Only when no
+    /// document that passes the filter is better: show it as such, `nothing fits, this comes near`.
+    /// Or below better ones that hold a guess, when it holds at least one word as typed, and no
+    /// fewer than the best of them. So when the first hit is weak, all are.
     Weak,
 }
 
@@ -146,14 +152,19 @@ pub struct Answer {
     /// The best document of each group that fits, at most the call's `limit`. By `fit`, then by
     /// `score`, then the newest first; those without a date last.
     pub hits: Vec<Match>,
-    /// The documents that fit, those of `hits` with them: weak ones only when `hits` are weak.
-    ///
-    /// This and [`Self::groups`] are counted once, in the index as it was when it had caught up.
-    /// Then the store is asked about each hit. So with [`Self::behind`] both may be off.
+    /// The documents that fit, those of `hits` with them: weak ones only as [`Fit::Weak`] says.
+    /// Below a guess those can be many, when only one word was typed right.
+    /// This and [`Self::groups`] are counted once, in the index as it was when it had caught up,
+    /// before the store is asked about each hit. So with [`Self::behind`] both may be off.
     pub matched: usize,
     /// The groups of these documents. More than `hits` means that the limit cut them, unless
     /// [`Self::behind`].
     pub groups: usize,
+    /// More than 4 of the words are in no document, or a word is close to more than 20 stored
+    /// ones. The rest was not tried, so more documents may fit. **Not** set when a long query
+    /// has a word that is stored but may be a mistake: that one is never tried, see
+    /// [`Search::query`].
+    pub guesses_cut: bool,
     /// Something was pushed, moved or removed **during the call**. So a text may be missing from
     /// `hits`, one that was pushed again too, and what was removed may still be counted.
     ///
@@ -755,7 +766,19 @@ impl Search {
     /// only add to the score of those that hold all the others.
     ///
     /// Only whole words match: `bicy` does not find `bicycle`. There is no query syntax: quotes,
-    /// `AND` and the `-` of `-word` have no meaning. A spelling mistake is not forgiven.
+    /// `AND` and the `-` of `-word` have no meaning.
+    ///
+    /// **Mistakes.** When no document holds all the words, those that none holds are taken for
+    /// misspelled, at most 4, the longest first. When that does not help, the others too, but only
+    /// in a query of at most 4 words that count: so in a longer one a mistake that is itself stored
+    /// somewhere is not forgiven. And only for documents that then hold all the words, unless
+    /// another one held more of them before that. A word may have one letter too many, missing,
+    /// wrong or changed places with the next, and one of 8 letters or more two such mistakes when
+    /// no stored word is closer. Not a word under 4 letters, over 40 bytes, or with a digit. An
+    /// everyday word is never taken for a mistake, nor guessed: `tommorow` does not find
+    /// `tomorrow`. Only words of documents that pass `filter` are tried, and each stands for one
+    /// word of the query. What was found so is [`Fit::Guessed`], and the answer does not say by
+    /// which word.
     ///
     /// **Nothing typed** (`words` is empty or blank) and a filter: every document that passes, the
     /// newest first. Words without a letter or digit, such as `?!`, are refused, with a filter too:
@@ -811,6 +834,7 @@ impl Search {
                 unreadable = answer.unreadable,
                 matched = answer.matched,
                 groups = answer.groups,
+                guesses_cut = answer.guesses_cut,
                 hits = answer.hits.len(),
                 behind = answer.behind,
                 "search_answered"
@@ -1206,6 +1230,7 @@ impl Search {
             hits: hits.collect(),
             matched: found.matched,
             groups: found.groups,
+            guesses_cut: found.guesses_cut,
             behind: checked.behind,
             documents: ready.view.documents,
             fetched: ready.fetched,

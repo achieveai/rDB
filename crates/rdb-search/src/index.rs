@@ -1,5 +1,6 @@
 //! [`WorkspaceIndex`]: one workspace's words, in memory. The only file that names Tantivy types.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use rdb_api::OwnerToken;
 use tantivy::columnar::Column;
 use tantivy::indexer::LogMergePolicy;
 use tantivy::postings::{Postings as _, SegmentPostings, TermInfo};
+use tantivy::query::FuzzyTermQuery;
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value as _, FAST, INDEXED,
     STORED,
@@ -59,6 +61,23 @@ const B: f32 = 0.75;
 /// What a word counts that a text holds with another ending than the message. The word as typed is
 /// the better evidence.
 const OTHER_ENDING: f32 = 0.5;
+
+/// What a stored word counts that the typed one may be a misspelling of, and so each of its forms.
+const GUESSED: f32 = 0.5;
+/// The most words of one question that are taken for misspelled, and the most stored words tried
+/// for each. With more words that count, those that are stored are taken as typed.
+const GUESSED_WORDS: usize = 4;
+const CLOSE_WORDS: usize = 20;
+/// How many letters a word has at least that is taken for misspelled: a shorter one is close to too
+/// many others.
+const MISSPELLED: usize = 4;
+/// And how many bytes at most. The memory for one try grows with their square: 120 bytes of
+/// Chinese, 40 letters, took 79 MB.
+const MISSPELLED_BYTES: usize = 40;
+/// From this many letters on, two mistakes are forgiven when no stored word is one away.
+const TWO_MISTAKES: usize = 8;
+/// From this many letters on, a guess alone makes a document [`Fit::Weak`]: `boil` finds `oil`.
+const WEAK_GUESS: usize = 6;
 
 /// Split at anything that is not a letter or a digit; without accents, lower case. In this order, or
 /// `İ` keeps a loose dot. The same for text and query.
@@ -132,6 +151,8 @@ pub(crate) fn words_of(message: &str) -> Vec<Word> {
 struct Telling {
     stem: String,
     words: BTreeSet<String>,
+    /// The stored words it may be a misspelling of.
+    close: Vec<Telling>,
 }
 
 impl Telling {
@@ -143,7 +164,12 @@ impl Telling {
             forms.insert(word.text.clone());
         }
         let telling = telling.into_iter();
-        telling.map(|(stem, words)| Self { stem, words }).collect()
+        let telling = telling.map(|(stem, words)| Self {
+            stem,
+            words,
+            close: Vec::new(),
+        });
+        telling.collect()
     }
 
     /// `words`, each only once, and only as typed.
@@ -152,6 +178,7 @@ impl Telling {
         let typed = words.into_iter().map(|word| Self {
             stem: String::new(),
             words: BTreeSet::from([word]),
+            close: Vec::new(),
         });
         typed.collect()
     }
@@ -167,6 +194,15 @@ impl Telling {
         let cut = cut.filter(|cut| cut.chars().count() >= 2);
         let beginning = cut.unwrap_or(&self.stem);
         (plain && beginning.chars().count() >= 2).then_some(beginning)
+    }
+
+    /// The word as typed, when it may be misspelled: not when it has a digit, and not a common one.
+    fn misspelled(&self) -> Option<&String> {
+        self.words.iter().find(|word| {
+            let digit = word.contains(char::is_numeric);
+            let length = word.chars().count() >= MISSPELLED && word.len() <= MISSPELLED_BYTES;
+            length && !digit && !is_common(word)
+        })
     }
 }
 
@@ -352,18 +388,32 @@ pub(crate) struct Typed {
     pub matched: usize,
     /// Their groups.
     pub groups: usize,
+    /// As [`crate::Answer::guesses_cut`].
+    pub guesses_cut: bool,
 }
+
+/// How a document fits a query, its score, and where it is.
+type Fitting = (Fit, f32, DocAddress);
 
 /// How the documents hold some words.
 struct Tally {
     /// How many of the words any document holds, and what these weigh.
     words: usize,
     weight: f32,
-    /// Per segment, per document: how many of the words it holds, their weight, its score.
+    /// How many documents hold each of the words.
+    holding: Vec<usize>,
+    /// Per segment, per document: how many of the words it holds, their weight, its score. A guess
+    /// for a word under [`WEAK_GUESS`] has no weight here.
     held: Vec<Vec<(u16, f32, f32)>>,
 }
 
 impl Tally {
+    /// Whether a document holds all the words.
+    fn full(&self) -> bool {
+        let mut documents = self.documents();
+        documents.any(|(_, count, ..)| usize::from(count) == self.holding.len())
+    }
+
     /// Each document, how many of the words it holds, their weight, and its score.
     fn documents(&self) -> impl Iterator<Item = (DocAddress, u16, f32, f32)> + '_ {
         let segments = (0..).zip(&self.held);
@@ -643,7 +693,8 @@ impl View {
         let dates = self.dates()?;
         // All ids: they tell the groups, and keep the order of equal documents the same.
         let mut found = Vec::new();
-        for (fit, score, address) in self.fits(words, &self.passing(filter)?)? {
+        let (fits, guesses_cut) = self.fits(words, &self.passing(filter)?)?;
+        for (fit, score, address) in fits {
             let id = self.hit(score, address)?.id;
             found.push((fit, score, date_of(&dates, address), id, address));
         }
@@ -659,51 +710,83 @@ impl View {
             ranking: self.ranking(found.collect()),
             matched,
             groups,
+            guesses_cut,
         })
     }
 
-    /// The documents of `passing` that fit `words`, and their scores. Common words count only when
-    /// there is no other, and then as typed. Otherwise they only move the full matches: letting
-    /// them score everywhere puts `What was the name of the song` above the plumber when somebody
-    /// asks for the name of the plumber.
+    /// The documents of `passing` that fit `words`, and whether a limit left out a guess. Common
+    /// words count only when there is no other, and then as typed. Otherwise they only move the
+    /// full matches: letting them score everywhere puts `What was the name of the song` above the
+    /// plumber when somebody asks for the name of the plumber.
     fn fits(
         &self,
         words: &[Word],
         passing: &[Vec<bool>],
-    ) -> Result<Vec<(Fit, f32, DocAddress)>, SearchError> {
+    ) -> Result<(Vec<Fitting>, bool), SearchError> {
         let mut endings = Endings::new();
         let telling = Telling::of(words.iter().filter(|word| word.tells()), &mut endings);
         let common = Telling::as_typed(words.iter().filter(|word| !word.tells()));
         let only_common = telling.is_empty();
-        let (counted, common) = if only_common {
+        let (mut counted, common) = if only_common {
             (common, telling)
         } else {
             (telling, common)
         };
-        let tally = self.tally(&counted, counted.len(), passing, &mut endings)?;
+        let mut tally = self.tally(&counted, counted.len(), passing, &mut endings)?;
+        let (mut wider, mut guesses_cut) = (None, false);
+        let counts = |held: &Vec<(u16, _, _)>| held.iter().map(|(count, ..)| *count).collect();
+        let as_typed: Vec<Vec<u16>> = tally.held.iter().map(counts).collect();
+        if !only_common && !tally.full() {
+            (wider, guesses_cut) = self.guess(&mut counted, &mut tally, passing, &mut endings)?;
+        }
+        let guessed = counted.iter().any(|word| !word.close.is_empty());
         let holding = |least: usize| -> Vec<_> {
             let documents = tally.documents().zip(passing.iter().flatten());
             let holding =
                 documents.filter(|((_, count, ..), pass)| **pass && usize::from(*count) >= least);
             holding.map(|(document, _)| document).collect()
         };
-        // 60%, rounded up.
-        let mut found = holding((3 * counted.len()).div_ceil(5));
-        let weak = found.is_empty() && !only_common;
-        if weak {
-            found = holding(1);
-        }
         let all = |count| usize::from(count) == counted.len();
         let mut full: Vec<_> = passing
             .iter()
             .map(|segment| vec![false; segment.len()])
             .collect();
-        for (address, count, ..) in &found {
+        // Those that hold every word. No other one does. But none that held fewer before the stored
+        // words were tried than another one: words that are right must not lose to guesses.
+        let before = |at: &DocAddress| tally.held[at.segment_ord as usize][at.doc_id as usize].0;
+        let most = tally.documents().map(|(_, count, ..)| count).max();
+        let wider = wider.iter().flat_map(Tally::documents);
+        let wider = wider.filter(|(at, count, ..)| all(*count) && Some(before(at)) == most);
+        let wider: Vec<_> = wider.collect();
+        // 60%, rounded up.
+        let least = (3 * counted.len()).div_ceil(5);
+        let mut found = holding(least);
+        let weak = found.is_empty() && wider.is_empty() && !only_common;
+        if weak {
+            found = holding(1);
+            found.retain(|(_, _, weight, _)| *weight > 0.0);
+        }
+        for (address, count, ..) in found.iter().chain(&wider) {
             full[address.segment_ord as usize][address.doc_id as usize] = all(*count);
         }
+        if !wider.is_empty() {
+            found.retain(|(at, ..)| !full[at.segment_ord as usize][at.doc_id as usize]);
+            found.extend(wider);
+        }
+        // A guess removes no document that holds as many words as typed as the best one shown.
+        let typed = |at: &DocAddress| as_typed[at.segment_ord as usize][at.doc_id as usize];
+        let best = found.iter().map(|(at, ..)| typed(at)).max();
+        let best = best.filter(|_| guessed && !weak).map(|best| best.max(1));
+        let beside = tally.documents().filter(|(at, count, ..)| {
+            let shown =
+                usize::from(*count) >= least || full[at.segment_ord as usize][at.doc_id as usize];
+            best.is_some_and(|best| typed(at) >= best) && !shown
+        });
+        let beside = beside.map(|(address, _, _, score)| (Fit::Weak, score, address));
         let more = self.tally(&common, common.len(), &full, &mut endings)?;
         let found = found.into_iter().map(|(address, count, _, score)| {
             let fit = match all(count) {
+                true if guessed => Fit::Guessed,
                 true => Fit::All,
                 false if weak => Fit::Weak,
                 false => Fit::Most,
@@ -711,7 +794,118 @@ impl View {
             let (_, _, more) = more.held[address.segment_ord as usize][address.doc_id as usize];
             (fit, score + more, address)
         });
-        Ok(found.collect())
+        Ok((found.chain(beside).collect(), guesses_cut))
+    }
+
+    /// No document holds all of `counted`, as `tally` says. So take for misspelled the words that
+    /// no document holds, and count them in `tally` by the stored words they are close to. When
+    /// still no document holds all, and the words are few, the others too, as a mistake may itself
+    /// be stored somewhere. That is the first part of the answer, and only its documents that hold
+    /// all the words count. The second part: a limit left something out.
+    fn guess(
+        &self,
+        counted: &mut [Telling],
+        tally: &mut Tally,
+        passing: &[Vec<bool>],
+        endings: &mut Endings,
+    ) -> Result<(Option<Tally>, bool), SearchError> {
+        let may_be = (0..counted.len()).filter(|at| counted[*at].misspelled().is_some());
+        let (known, mut unknown): (Vec<_>, Vec<_>) = may_be.partition(|at| tally.holding[*at] > 0);
+        // The longest first, then as in `counted`: the limit below depends on the query alone.
+        unknown
+            .sort_by_key(|at| Reverse(counted[*at].misspelled().map(|word| word.chars().count())));
+        let mut cut = unknown.len() > GUESSED_WORDS;
+        // What a word may not be a mistake for: the other words, and what one of them is taken for.
+        let mut taken: Vec<_> = counted.iter().map(|word| word.stem.clone()).collect();
+        for at in unknown.into_iter().take(GUESSED_WORDS) {
+            let more;
+            (counted[at].close, more) =
+                self.close_to(&counted[at], &mut taken, passing, endings)?;
+            cut |= more;
+        }
+        if counted.iter().any(|word| !word.close.is_empty()) {
+            *tally = self.tally(counted, counted.len(), passing, endings)?;
+        }
+        // With a word that nothing comes near, no document holds all. And a long question seldom
+        // has all its words in one document, typed right or not: that costs more than it finds.
+        let long = counted.len() > GUESSED_WORDS;
+        if long || tally.full() || tally.holding.contains(&0) {
+            return Ok((None, cut));
+        }
+        for at in known {
+            let more;
+            (counted[at].close, more) =
+                self.close_to(&counted[at], &mut taken, passing, endings)?;
+            cut |= more;
+        }
+        let wider = self.tally(counted, counted.len(), passing, endings)?;
+        Ok((Some(wider), cut))
+    }
+
+    /// The stored words that `word` may be a misspelling of, those with one stem as one. None whose
+    /// stem is `taken`, and these are then too: a stored word stands for one word of a query. And
+    /// whether there are more than [`CLOSE_WORDS`]. **Only words that a document of `passing`
+    /// holds**: what was removed, or is outside the filter, must not show, not even in an order.
+    ///
+    /// One letter more, less or other is one mistake, and so are two neighbours that changed
+    /// places. The closest words, then those in most documents. Never a common one or a digit.
+    fn close_to(
+        &self,
+        word: &Telling,
+        taken: &mut Vec<String>,
+        passing: &[Vec<bool>],
+        endings: &mut Endings,
+    ) -> Result<(Vec<Telling>, bool), SearchError> {
+        let Some(typed) = word.misspelled() else {
+            return Ok((Vec::new(), false));
+        };
+        let mut close = BTreeMap::<String, usize>::new();
+        for mistakes in 1..=2 {
+            if mistakes == 2 && typed.chars().count() < TWO_MISTAKES {
+                break;
+            }
+            let term = Term::from_field_text(self.fields.text, typed);
+            let near = FuzzyTermQuery::new(term, mistakes, true).automaton()?;
+            for (inverted, passing) in self.inverted()?.iter().zip(passing) {
+                let io = tantivy::TantivyError::from;
+                let mut stored = inverted.terms().search(&near).into_stream().map_err(io)?;
+                while stored.advance() {
+                    let form = std::str::from_utf8(stored.key()).unwrap_or_default();
+                    if is_common(form) || form.contains(char::is_numeric) {
+                        continue;
+                    }
+                    let postings = inverted
+                        .read_postings_from_terminfo(stored.value(), IndexRecordOption::Basic);
+                    let holding = documents(postings.map_err(io)?);
+                    let holding = holding.filter(|(doc, _)| passing[*doc as usize]).count();
+                    if holding > 0 {
+                        *close.entry(form.to_owned()).or_default() += holding;
+                    }
+                }
+            }
+            if !close.is_empty() {
+                break;
+            }
+        }
+        close.retain(|form, _| !taken.contains(&endings.cut(form)));
+        let cut = close.len() > CLOSE_WORDS;
+        let mut close: Vec<_> = close.into_iter().collect();
+        close.sort_by(|(a, in_a), (b, in_b)| in_b.cmp(in_a).then(a.cmp(b)));
+        close.truncate(CLOSE_WORDS);
+        let close = close
+            .into_iter()
+            .map(|(text, _)| Word { text, name: false });
+        let close: Vec<_> = close.collect();
+        let close = Telling::of(close.iter(), endings);
+        taken.extend(close.iter().map(|word| word.stem.clone()));
+        Ok((close, cut))
+    }
+
+    /// The words of each segment.
+    fn inverted(&self) -> Result<Vec<Arc<InvertedIndexReader>>, SearchError> {
+        let segments = self.searcher.segment_readers().iter();
+        let inverted = segments.map(|segment| segment.inverted_index(self.fields.text));
+        Ok(inverted.collect::<tantivy::Result<_>>()?)
     }
 
     fn ranking<F>(self: Arc<Self>, found: Vec<(f32, DocAddress, F)>) -> Ranking<F> {
@@ -880,15 +1074,12 @@ impl View {
         endings: &mut Endings,
     ) -> Result<Tally, SearchError> {
         let segments = self.searcher.segment_readers();
-        let inverted = segments
-            .iter()
-            .map(|segment| segment.inverted_index(self.fields.text))
-            .collect::<tantivy::Result<Vec<_>>>()?;
+        let inverted = self.inverted()?;
 
         // Rarest first. This count also has documents that do not pass, so it only orders the words.
         // It has no deleted ones: when these leave the index depends on how the texts were loaded.
         let mut rarest = Vec::new();
-        for word in telling {
+        for (place, word) in telling.iter().enumerate() {
             let mut forms = Vec::new();
             for (at, inverted) in inverted.iter().enumerate() {
                 let found = forms_of(word, inverted, endings);
@@ -906,10 +1097,10 @@ impl View {
                 };
             }
             if documents > 0 {
-                rarest.push((documents, forms));
+                rarest.push((documents, place, forms));
             }
         }
-        rarest.sort_by_key(|(documents, _)| *documents);
+        rarest.sort_by_key(|(documents, ..)| *documents);
 
         let norms = segments
             .iter()
@@ -929,9 +1120,10 @@ impl View {
         let mut tally = Tally {
             words: 0,
             weight: 0.0,
+            holding: vec![0; telling.len()],
             held: held.map(|all| vec![(0, 0.0, 0.0); all.len()]).collect(),
         };
-        for (_, forms) in rarest {
+        for (_, place, forms) in rarest {
             if tally.words == most {
                 break;
             }
@@ -958,14 +1150,22 @@ impl View {
                 same
             });
             tally.words += 1;
+            tally.holding[place] = holding.len();
             let documents = holding.len() as f32;
             let weight = (1.0 + (total - documents + 0.5) / (documents + 0.5)).ln();
             tally.weight += weight;
+            let (typed, close) = (telling[place].misspelled(), &telling[place].close);
+            let short = typed.is_some_and(|typed| typed.chars().count() < WEAK_GUESS);
+            let shown = if short && !close.is_empty() {
+                0.0
+            } else {
+                weight
+            };
             for ((at, doc), times) in holding {
                 let length = norms[at].fieldnorm(doc) as f32;
                 let (count, held, score) = &mut tally.held[at][doc as usize];
                 *count += 1;
-                *held += weight;
+                *held += shown;
                 *score +=
                     weight * times * (K1 + 1.0) / (times + K1 * (1.0 - B + B * length / mean));
             }
@@ -975,13 +1175,19 @@ impl View {
     }
 }
 
-/// The words in one segment that are `word` with some ending, and what each counts.
+/// The words in one segment that are `word` with some ending, or that it may be a misspelling of,
+/// and what each counts.
 fn forms_of(
     word: &Telling,
     inverted: &InvertedIndexReader,
     endings: &mut Endings,
 ) -> std::io::Result<Vec<(TermInfo, f32)>> {
     let mut forms = Vec::new();
+    // Each has another stem, so none of their forms is met twice.
+    for close in &word.close {
+        let guessed = forms_of(close, inverted, endings)?.into_iter();
+        forms.extend(guessed.map(|(form, counts)| (form, counts * GUESSED)));
+    }
     // As typed.
     for word in &word.words {
         forms.extend(inverted.terms().get(word)?.map(|form| (form, 1.0)));

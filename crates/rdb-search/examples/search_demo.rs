@@ -41,7 +41,7 @@
 //! | `warm` | load the index of the workspace, without a wait |
 //! | `open` | how many indexes are loaded, and the memory of this process in MiB |
 //! | `idle` | `Search::unload_idle`, then hand the memory back. An index goes 20 minutes after its last search, or 1 minute after its load when it was only warmed |
-//! | `search [WORDS]` | `Search::query`, what a person types into a search box: of each group the best document, as `ID@VERSION FIT score=`. FIT is `All`, `Most` or `Weak`. `matched` counts the documents that fit, `groups` their groups. `behind=true`: something was pushed or removed during the search, so a text may be missing or counted wrong; search again. No WORDS, and a `filter`: every document that passes, newest first |
+//! | `search [WORDS]` | `Search::query`, what a person types into a search box: of each group the best document, as `ID@VERSION FIT score=`. FIT is `All`, `Guessed` (a word may be misspelled), `Most` or `Weak`. `matched` counts the documents that fit, `groups` their groups. `guesses_cut=true`: more than 4 words are in no text, or more than 20 stored words are close to one, and the rest was not tried. `behind=true`: something was pushed or removed during the search, so a text may be missing or counted wrong; search again. No WORDS, and a `filter`: every document that passes, newest first |
 //! | `limit N` | the most groups a later `search` answers, 1 to 100. 100 at the start |
 //! | `list` | the groups and texts stored, read past `Search`, with their tags, dates and marks. `life=` is which life of the group this is: the version of the facts that its last delete or restore replaced. It shows the first 100 of each, and says so when there are more |
 //! | `put ID VALUE` | one plain put, past the helpers. `\xFFfts1\g{G}R` is a text, `\xFFfts2\g{G}` the facts of `G` |
@@ -130,11 +130,14 @@ What to look for: is the right text first? Does it stay quiet when nothing fits?
 
 What search says of each text
   All                it has every word that counts, or another ending of it: sinks finds sink.
+  Guessed            it has every word, if you made a typing mistake: recipt finds receipt.
   Most               it has more than half of them: 2 of 3, 3 of 4, 3 of 5.
-  Weak               it has one or two of them, and nothing has more. It may be something else.
+  Weak               it has one or two of them, and nothing has more, or only by a guess. It may be
+                     something else.
   About 400 everyday words, such as the, work and new, do not count, unless you type nothing else.
   It looks for whole words: bicy does not find bicycle. Quotes, AND and the - of -word mean
-  nothing. A typing mistake is not forgiven yet.
+  nothing. One wrong letter in a word is forgiven, and two in a word of 8 letters or more, when
+  nothing has all the words as you typed them. Not in words under 4 letters, nor with a digit.
   Of each group, such as one conversation, it shows only the best text. The last line counts all
   texts that fit (matched), and their groups.
 
@@ -1027,11 +1030,16 @@ impl Session {
             })
             .collect();
         Ok(format!(
-            "hits=[{}] matched={} groups={}{} documents={} fetched={} removed={} rebuilt={} \
+            "hits=[{}] matched={} groups={}{}{} documents={} fetched={} removed={} rebuilt={} \
              unreadable={} recovery={}",
             hits.join(", "),
             answer.matched,
             answer.groups,
+            if answer.guesses_cut {
+                " guesses_cut=true"
+            } else {
+                ""
+            },
             if answer.behind { " behind=true" } else { "" },
             answer.documents,
             answer.fetched,

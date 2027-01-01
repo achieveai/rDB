@@ -1,9 +1,9 @@
 # ADR-rdb-0030: Pushed-text search — the app stores text in rDB, a throwaway index beside it answers with ids
 
-**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 5 and the faster load are built.
-Typing errors are planned. Whether a saved copy is still needed is open.
+**Status:** Proposed. The plan was approved on 2026-12-29. Slices 1 to 5, the faster load and typing
+mistakes are built. An unfinished last word is planned. The saved copy of the index was dropped.
 **Date:** 2026-12-28; rewritten 2026-12-29 for conversation memory; slices 2 and 3 added 2026-12-31, slices 4,
-5 and the faster load 2027-01-01
+5, the faster load and typing mistakes 2027-01-01
 **Spec:** `docs/rdb/design-specification.md` §3.1 (only the owner serves), §4.3.3 (object namespace),
 §5.1–§5.3 (transactions, visibility), §8.1 and §8.4 (generations, read-only recovery). It amends none.
 
@@ -31,8 +31,8 @@ Typing errors are planned. Whether a saved copy is still needed is open.
 | Slice 4 | remove one document, move a group, restore a group | BUILT |
 | Slice 5 | a typed search box that forgives a missing word, with the same filters | BUILT |
 | Faster load | a returning user's texts are read in bulk, off the owner's thread | BUILT |
-| After that | typing errors | PLANNED |
-| Perhaps | the saved copy of the index (section 10) | OPEN |
+| Typing mistakes | a typed search guesses a word that is close, and says so | BUILT |
+| After that | a typed search finds a last word that is not finished yet | PLANNED |
 
 ## Context
 
@@ -207,8 +207,9 @@ the marker nor the facts. The hit check drops a text deleted that way.
 | `fit` | The document holds |
 |---|---|
 | `All` | every word that counts, or another ending of it |
-| `Most` | at least 60% of them, rounded up: 2 of 3, 3 of 4, 3 of 5 |
-| `Weak` | at least one. Only when nothing better passes the filter: so when one hit is weak, all are |
+| `Guessed` | every word that counts, at least one of them only by a close word |
+| `Most` | at least 60% of them, rounded up: 2 of 3, 3 of 4, 3 of 5. Some may be guesses |
+| `Weak` | at least one, or a guess for a word of 6 letters or more. Only when nothing better passes the filter, or below a guess, see there |
 
 - A question of only common words: every word counts, as typed, and there are no weak answers.
 - **The filter comes first.** `fit`, `Weak` and the counts see only living documents that pass it.
@@ -220,7 +221,23 @@ the marker nor the facts. The hit check drops a text deleted that way.
 - `behind`: something was pushed, moved or removed **during** the call. A text may be missing, and the two numbers
   may be off. **A whole group can be missing**, also one with a text that nobody touched: when the group was moved,
   or when its better text went. Searching again shows it. There is no second try inside the call.
-- Only whole words match: `bicy` does not find `bicycle`.
+- Only whole words match: `bicy` does not find `bicycle`. Planned: the last word may be unfinished.
+- **Typing mistakes.** Only when no document that passes the filter holds every word that counts:
+  1. Words that none of them holds are taken for misspelled: at most 4, the longest first.
+  2. If that does not help, the stored ones too, as a mistake may itself be stored somewhere. Only in a question of at
+     most 4 words that count, and only for documents that then hold every word, unless another one held more of them
+     before this step.
+- **How close:** one letter too many, missing, wrong, or changed places with the next. From 8 letters on two such
+  mistakes, when no stored word is closer. No guess under 4 letters, over 40 bytes, with a digit, or for and to an
+  everyday word: `tommorow` does not find `tomorrow`.
+- At most 20 close words, those in most documents first. `guesses_cut` says that a limit left some out.
+- A stored word stands for one typed word only. Else `Lena Lina` shows a text about Luna as holding both.
+- **A guess never removes a text that holds as many typed words as the best one shown.** That one stays below, as
+  `Weak`. Else `Mark contract` shows what Mary signed, and no longer what Mark said.
+- **A guess never uses a word that is held only by removed texts or outside the filter,** and the answer does not tell
+  which word was guessed.
+- **A correct word that nobody stored can bring up a similar one:** `goat` finds `boat`. So the app must show
+  `Guessed` as a guess, and `Weak` as "nothing fits".
 
 **Recall, `Search::recall` (BUILT):**
 
@@ -381,9 +398,9 @@ past the memory limit of section 8 the least recently used go by themselves.
 
 A mark holds no text. It stays for good, or until a restore.
 
-### 10. The saved copy (OPEN)
+### 10. The saved copy (NOT BUILT)
 
-- **The question:** the index could be saved as rows in the user's own space when it is unloaded. Then a returning
+- **The idea:** the index could be saved as rows in the user's own space when it is unloaded. Then a returning
   user would not wait for it to be built again. It was the second step of the approved plan.
 - **Why it was planned:** after a restart 300 users took 106 to 110 s, 2.8 loads a second. Each active user comes back
   within a minute, so that was enough for about 170 active users (arithmetic). Earlier texts said 700. The 40 to 62 s
@@ -391,9 +408,9 @@ A mark holds no text. It stays for good, or until a restore.
 - **What changed:** most of a load was reading texts one at a time. They are now read in bulk (section 6), and the
   same 300 users take 13 to 16 s. 17 users a second were tested, which is the rate of 1,000 active users, and the queue
   did not grow. What limits it now is the processor.
-- **Recommended:** no copy for now. It would add a stored form and rules for when it is stale, to save about a second.
-  The owner of this project decides.
-- If it is built, two fences belong to it. A save lands only under the owner token the index was built with. And the
+- **Decided on 2027-01-01: no copy.** It would add a stored form and rules for when it is stale, to save about a second
+  for users with much text. It can still be added later.
+- If it is ever built, two fences belong to it. A save lands only under the owner token the index was built with. And the
   copy names its partition, so a split makes it invalid.
 
 ## Options rejected
@@ -587,6 +604,44 @@ their own build, and the whole once more.
 - The costliest question of 1,024 bytes took 336 ms on 99,000 texts in one group. The deadline does not stop that
   part. Beside 128 large searches at once a small recall still took 3.3 ms.
 
+**Typing mistakes.** 89 made-up texts. The searches were written before the build, by someone who had not seen the code.
+
+| What | Line | Slice 5 | Now |
+|---|---|---|---|
+| 57 searches with a mistake, right text on top | 52 | 33 | 55 |
+| Removed words or words outside the filter that show, count or block a guess | 0 | - | 0 |
+| A wrong text as `All` or `Most` in 26 searches where no guess fits | 0 | 0 | 0 |
+| 14 correct words close to a stored one: a wrong text shows | 5 | 0 | **9, missed** |
+| 40 plain questions whose answer nobody stored: an unfitting text shows | none | 9 | 9 |
+| Recall against slice 5, raw scores | 0 differ | | 0 of 240,000 |
+
+- The fourth line cannot be met without a dictionary, and is accepted: the answer says `Guessed`.
+- **It grows with the memory.** Of 1,000 correct English words that are not stored, 155 bring up a guess among
+  10,000 texts.
+- The first rule allowed two mistakes from 6 letters on. On paper, 29% of 132 everyday words then got a guess, against
+  9% from 8 letters on. The price: `bycicle` does not find `bicycle`.
+
+| p99 in ms, 10,000 texts of 2 KB | Line | Slice 5 | Now |
+|---|---|---|---|
+| A sentence of 8 to 12 words, no mistake | 10 | 7.2 to 8.5 | 9.4 to 11.2 |
+| One mistake | 20 | 5.9 to 8.1 | 7.8 to 9.2 |
+| Four mistakes | 40 | 5.6 to 10.5 | 9.6 to 14.6 |
+| Nothing found | 40 | 1.2 | 12.1 to 21.8 |
+| Typed, 300 users as above | 100 | 37.5 | 37.1 to 41.5 |
+
+- **The sentence is over its line in some runs, accepted:** 2 to 4 ms more than in slice 5.
+- 99,000 texts of 2 KB: four mistakes 94 ms. The costliest question of 1,024 bytes that was found takes 836 ms at p99,
+  about twice as long as in slice 5. The deadline does not stop it. Small recalls beside 12 of these still took 3.0 ms.
+- **Below a guess there can be many weak texts,** when only one word was typed right: 9 conversations on average in a
+  store made for it, 49 at most. The right text was among the first ten in 300 of 300 such searches, in slice 5 in 237.
+  `matched` counts them too: with 10,000 texts its median went from 3 to 141. So an app should not show it as "141
+  results" there. Such a search took 28 ms at p99 with 33 MB of text.
+- **Memory:** to find close words, a table is built for each word, and it grows with the square of its bytes. A word of
+  40 Chinese letters took 79 MB for a moment, so the limit is 40 bytes. The worst 32 questions at once now ask for
+  135 MB, before 1.3 GB.
+- **Known limit:** when two typed words are close to the same two stored ones, the first takes both. So `kettle wall fall
+  lampp gardn` shows `lamp garden hall`, and `kettle hall tall` only below it, as `Weak`.
+
 **The faster load.** 300 users, 889,000 made-up texts, a real restart before each run. "Old folder": restarted 14 times
 without a flatten. Before: slice 5. "Before" is on the fresh folder. Two people ran it; the worse is shown.
 
@@ -626,7 +681,7 @@ rEtcd or with several partitions.
 
 Approved on 2026-12-29 with the plan:
 
-1. One index per user in process memory. The saved copy comes second.
+1. One index per user in process memory. The saved copy was to come second; dropped on 2027-01-01 (section 10).
 2. Design size: about 1,000 active users on one machine.
 3. Users never share a space.
 4. Recall may miss the last few seconds. Typed search may not.
@@ -636,7 +691,6 @@ Still open:
 1. **Is "remove is not erase" acceptable?** Recommended for now, said plainly to users. A legal erase promise
    needs ADR-rdb-0010 O4 first.
 2. When a user passes the size cap: a refusal, or a partial answer that says so. To decide before real data.
-3. **Is the saved copy still needed?** Recommended: not now (section 10).
 
 ## References
 
