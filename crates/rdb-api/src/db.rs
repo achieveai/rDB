@@ -32,7 +32,7 @@ use rdb_core::contracts::ids::{
     RequestId, RequestIdentity, Seq, TenantId,
 };
 use rdb_core::contracts::trace::ReadServiceOutcome;
-use rdb_core::contracts::txn::{Condition, Durability, Outcome, TxnRequest, TxnStatus};
+use rdb_core::contracts::txn::{Condition, Durability, Mutation, Outcome, TxnRequest, TxnStatus};
 use rdb_core::partition_map::{affinity_hash, partition_of, RoutesRoot, MAX_PARTITIONS};
 use rdb_core::transaction::{Limits, RETENTION_CAP_ENTRIES};
 use rdb_storage::RocksEngine;
@@ -41,7 +41,7 @@ pub use rdb_storage::StorageOptions;
 use rdb_value::collection::ElemOp;
 use rdb_value::delta::{Delta, Op};
 use rdb_value::envelope::Kind as ObjectKind;
-use rdb_value::keys::Listed;
+use rdb_value::keys::{Listed, RootValue};
 use rdb_value::value::Value;
 use rdb_value::{Document, Expected};
 use tokio::runtime::Handle;
@@ -164,7 +164,7 @@ pub use async_db::{AsyncDb, TxnWrite};
 mod restart;
 mod scoped;
 pub use restart::RestartReason;
-pub use scoped::{ScopedDb, ScopedOk, ScopedPutError, ScopedSent, ScopedWrite};
+pub use scoped::{ScopedDb, ScopedDelete, ScopedOk, ScopedPutError, ScopedSent, ScopedWrite};
 
 // `AsyncDb` hands an `Arc<Db>` to the blocking pool, so `Db` must be `Send + Sync` (#146).
 const _: () = {
@@ -450,6 +450,19 @@ pub struct TxnPut<'a> {
     pub if_version: Option<u64>,
 }
 
+/// One delete of a [`Db::txn_with_deletes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxnDelete<'a> {
+    /// The affinity group the object lives in: the one every put and delete of the transaction
+    /// shares.
+    pub group: AffinityId,
+    /// The object id.
+    pub object: &'a [u8],
+    /// Delete only if the object is at this version. `None` deletes the version the compile
+    /// sees, and is satisfied by an object that is already gone.
+    pub if_version: Option<u64>,
+}
+
 /// A published write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PutOk {
@@ -480,8 +493,9 @@ pub struct GetOk {
     pub value: Option<(u64, Bytes)>,
     /// The storage generation of the view it was read from. Right after a cutoff, at seq 0,
     /// it can still be the predecessor generation: the new generation has written nothing
-    /// yet, so both views hold identical contents. Never fence on it; a write fences with the
-    /// generation the node adopted, not with this one.
+    /// yet, so both views hold identical contents. Never fence on it, except as `read_in` of
+    /// [`ScopedDb::txn_with_deletes`], where an old name only causes a refusal; a write fences
+    /// with the generation the node adopted, not with this one.
     pub generation: Generation,
     /// The position of that view.
     pub at: Seq,
@@ -529,6 +543,43 @@ pub struct ObjectPage {
     /// The objects.
     pub entries: Vec<ObjectEntry>,
     /// The page is full: ask again with this as `after`. `None` when the range ended.
+    pub next: Option<Bytes>,
+    /// The storage generation of the view.
+    pub generation: Generation,
+    /// The position of the view.
+    pub at: Seq,
+}
+
+/// A page of [`Db::list_versions_in`]: objects with a root, in id order, from one view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionPage {
+    /// The id, whole, and the root's version of each object.
+    pub entries: Vec<(Bytes, u64)>,
+    /// As [`ObjectPage::next`].
+    pub next: Option<Bytes>,
+    /// The storage generation of the view.
+    pub generation: Generation,
+    /// The position of the view.
+    pub at: Seq,
+}
+
+/// What [`Db::list_values_in`] found in an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListedValue {
+    /// A byte string.
+    Bytes(Bytes),
+    /// Another document, or a map, set, list or blob.
+    Other,
+    /// It does not open. Reading the object says why: it is damaged, or a newer build wrote it.
+    Damaged,
+}
+
+/// A page of [`Db::list_values_in`]: objects with a root, in id order, from one view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValuePage {
+    /// The id, whole, the root's version and the value of each object.
+    pub entries: Vec<(Bytes, u64, ListedValue)>,
+    /// As [`ObjectPage::next`].
     pub next: Option<Bytes>,
     /// The storage generation of the view.
     pub generation: Generation,
@@ -843,7 +894,8 @@ struct Opened {
     restart_holds: Mutex<Vec<RestartHold>>,
 }
 
-/// Where a crate test may hold a restart ([`Db::hold_restart`], #170 review r7).
+/// Where a crate test may hold a restart, or a call beside one ([`Db::hold_restart`], #170 review
+/// r7).
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestartStage {
@@ -852,6 +904,8 @@ pub(crate) enum RestartStage {
     /// The new handle is in place under the node lock, and the restart has not yet dropped
     /// its mark.
     Published,
+    /// A [`Db::list_values_in`] has its view, and has not walked it.
+    Lent,
 }
 
 /// One held restart stage: where it holds, the sender that says it got there, and the
@@ -4396,6 +4450,8 @@ impl Db {
             // record names now (#80 S3 R1s). It moves the route only: the answer is still
             // `None`, so each caller reports its own timeout outcome as before.
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A late answer may be a view, which must not wait here: [`host::LentView`].
+                drop(answer);
                 self.refresh_owner(partition);
                 None
             }
@@ -4989,6 +5045,234 @@ impl Db {
             .and_then(written)
     }
 
+    /// Write every put in `puts` and delete every object in `deletes` as one transaction, or
+    /// none of them, with a kernel deadline of `deadline`. Every one must name the same group,
+    /// as in [`Self::txn`].
+    ///
+    /// Each delete must fit one record: a byte value or another document. A map, set, list or
+    /// blob, or a document with upload chunks under it, is refused; delete it with
+    /// [`Change::Delete`].
+    /// An object with no root, only the chunks of an unpublished upload, reads as gone: it is
+    /// refused too, except while other writes are in flight, when it may count as already gone.
+    ///
+    /// `Ok(None)`: there were no puts, and nothing was stored at any of `deletes`, none of which
+    /// named a version. Nothing was sent, so deleting twice is safe. A delete with no version of
+    /// an object that is already gone does not stop the others; the transaction then needs that
+    /// object to still be absent, so a racing create is `CONDITION_FAILED`.
+    ///
+    /// A put or a delete with no version can also be `CONDITION_FAILED`, when another write to the
+    /// same object races it. Nothing is written then, so call again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::txn`]. Also, each with nothing sent and no request:
+    /// - `INVALID_ARGUMENT` when `puts` and `deletes` are both empty, one object is named twice,
+    ///   or a delete does not fit one record;
+    /// - `TOO_LARGE` for more than [`MAX_OPS`] puts and deletes, or over [`MAX_WRITE`], where a
+    ///   delete counts as a put of an empty value;
+    /// - `CONDITION_FAILED` for a delete with a version whose object is at another, or is gone;
+    /// - `UNAVAILABLE` with `no_mutation` when the owner could not confirm by `deadline` that an
+    ///   object is gone, because the write before it was not published yet. Call again.
+    pub fn txn_with_deletes(
+        &self,
+        puts: &[TxnPut<'_>],
+        deletes: &[TxnDelete<'_>],
+        deadline: Duration,
+    ) -> Result<Option<PutOk>, PutError> {
+        self.txn_with_deletes_in(None, puts, deletes, deadline)
+    }
+
+    /// [`Self::txn_with_deletes`], only in the generation `read_in` when it is given: see
+    /// [`ScopedDb::txn_with_deletes`].
+    fn txn_with_deletes_in(
+        &self,
+        read_in: Option<Generation>,
+        puts: &[TxnPut<'_>],
+        deletes: &[TxnDelete<'_>],
+        deadline: Duration,
+    ) -> Result<Option<PutOk>, PutError> {
+        if let Some(error) =
+            deadline_refusal(deadline).or_else(|| txn_objects_refusal(puts, deletes))
+        {
+            return Err(PutError {
+                error,
+                request: None,
+            });
+        }
+        let identity = self.write_identity()?;
+        let answer = self.txn_with_deletes_identified(identity, read_in, puts, deletes, deadline);
+        self.finished(identity.request, answer)
+    }
+
+    fn txn_with_deletes_identified(
+        &self,
+        identity: RequestIdentity,
+        read_in: Option<Generation>,
+        puts: &[TxnPut<'_>],
+        deletes: &[TxnDelete<'_>],
+        deadline: Duration,
+    ) -> Result<Option<PutOk>, PutError> {
+        self.removed_write_refusal()?;
+        let unsent = |error| PutError {
+            error,
+            request: None,
+        };
+        // Counted before any value is copied (M9 S5).
+        let ops = puts.len() + deletes.len();
+        if ops > MAX_OPS {
+            return Err(unsent(limit_refused(
+                identity,
+                "puts",
+                Limit::Ops,
+                ops,
+                MAX_OPS,
+                format!(
+                    "{ops} puts and deletes, over the {MAX_OPS}-op limit; request {} not sent",
+                    identity.request.0
+                ),
+            )));
+        }
+        let bytes: Vec<_> = puts
+            .iter()
+            .map(|put| (put.object, put.value))
+            .chain(deletes.iter().map(|delete| (delete.object, &b""[..])))
+            .collect();
+        if let Some(error) = byte_write_refusal(&bytes, identity) {
+            return Err(unsent(error));
+        }
+        let compiled = self.compile_confirmed(identity, puts, deletes, deadline)?;
+        match checked_deletes(compiled, deletes).map_err(unsent)? {
+            Some(request) => {
+                // The last compile counts: the kernel refuses the request once another one rules.
+                if let Some(error) = generation_refusal(read_in, request.expected_generation) {
+                    return Err(unsent(error));
+                }
+                #[cfg(test)]
+                for delete in deletes {
+                    let root = rdb_value::keys::root_key(TENANT, delete.group, delete.object);
+                    before_send(self, &root.to_bytes());
+                }
+                self.send_compiled(identity, request, send_wait(deadline))
+                    .map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Compile `puts` and `deletes`, by `deadline`. "Nothing to delete" is a read, and the owner's
+    /// compile gives it only while no write of the partition is in flight: on a busy partition
+    /// that may be never. On its `UNKNOWN_OUTCOME` each delete's object is read instead, which
+    /// waits only for the writes before it, and the compile goes again without those that are
+    /// gone. A compile and a read send nothing, so asking again under the same identity is safe.
+    fn compile_confirmed(
+        &self,
+        identity: RequestIdentity,
+        puts: &[TxnPut<'_>],
+        deletes: &[TxnDelete<'_>],
+        deadline: Duration,
+    ) -> Result<Option<TxnRequest>, PutError> {
+        let started = Instant::now();
+        let left = || deadline.saturating_sub(started.elapsed());
+        let mut present: Vec<_> = deletes.iter().enumerate().collect();
+        loop {
+            // A compile does not look at this, and to `is_stored` its refusal reads as "stored".
+            self.removed_write_refusal()?;
+            let ops: Vec<_> = puts
+                .iter()
+                .map(|put| PutOp {
+                    group: put.group,
+                    object: Bytes::copy_from_slice(put.object),
+                    change: byte_doc(put.value),
+                    expect: put.if_version.map(Expected::Version),
+                })
+                .chain(present.iter().map(|(_, delete)| PutOp {
+                    group: delete.group,
+                    object: Bytes::copy_from_slice(delete.object),
+                    change: Change::Delete,
+                    expect: delete.if_version.map(Expected::Version),
+                }))
+                .collect();
+            if ops.is_empty() {
+                return Ok(None);
+            }
+            match self.compile(identity, ops, left()) {
+                Err(refused) if refused.error.kind == ErrorKind::UnknownOutcome => {}
+                Err(mut refused) => {
+                    let named = |at: usize| match at.checked_sub(puts.len()) {
+                        Some(at) => present.get(at).map(|(index, _)| puts.len() + index),
+                        None => Some(at),
+                    };
+                    refused.error.detail = renumbered(refused.error.detail, named);
+                    return Err(refused);
+                }
+                compiled => return compiled,
+            }
+            let mut stored = Vec::new();
+            for (index, delete) in present {
+                if self.is_stored(delete, left())? {
+                    stored.push((index, delete));
+                }
+            }
+            present = stored;
+            tracing::debug!(
+                target: "rdb_api::txn_deletes",
+                request = identity.request.0,
+                present = present.len(),
+                gone = deletes.len() - present.len(),
+                left_ms = millis(left()),
+                "txn_deletes_compiled_again"
+            );
+        }
+    }
+
+    /// Whether anything is stored at `delete`'s object, read at the publication barrier within
+    /// `left`. Every refusal says that nothing was sent. With no time left it is always refused,
+    /// which ends [`Self::compile_confirmed`]'s loop.
+    fn is_stored(&self, delete: &TxnDelete<'_>, left: Duration) -> Result<bool, PutError> {
+        let call = ClientCall::Get {
+            identity: self.identity(),
+            group: delete.group,
+            object: Bytes::copy_from_slice(delete.object),
+            look: Look::Doc,
+        };
+        let read = if left.is_zero() {
+            Err(ApiError::new(ErrorKind::Unavailable, "no time is left"))
+        } else {
+            self.read_within(call, left)
+        };
+        match read {
+            Ok(read) => Ok(read.seen != Seen::Absent),
+            // Another kind than a document is stored, a damaged one, or a newer build's: the
+            // compile says what to do about it.
+            Err(refused)
+                if matches!(
+                    refused.kind,
+                    ErrorKind::InvalidArgument
+                        | ErrorKind::CorruptHistory
+                        | ErrorKind::IncompatibleVersion
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(mut refused) => {
+                // The write before the read has no known outcome; this transaction was not sent.
+                if refused.kind == ErrorKind::UnknownOutcome {
+                    refused = ApiError::new(ErrorKind::Unavailable, refused.detail);
+                }
+                refused.no_mutation = true;
+                refused.detail = format!(
+                    "whether an object to delete is already gone was not confirmed: {}; nothing \
+                     was sent, call again",
+                    refused.detail
+                );
+                Err(PutError {
+                    error: refused,
+                    request: None,
+                })
+            }
+        }
+    }
+
     /// Apply `change` to `object`, as one transaction. `expect` says when it may happen:
     /// `None` at the version the owner's compile sees (absent included), `Some(Absent)` only
     /// as a create, `Some(Version(v))` only at version `v`. A `Chunk`, a `Gc` or a `Clear`
@@ -5505,7 +5789,9 @@ impl Db {
     /// `INVALID_ARGUMENT` (`KindMismatch`) when `look` does not fit the object's kind.
     /// `INCOMPATIBLE_VERSION` (retry `Quarantine`) when a record the read meets was written by a
     /// newer build, named before anything else about that record (M9 S7); a page that stops
-    /// before that record answers as usual.
+    /// before that record answers as usual. `INVALID_ARGUMENT` for a [`Look::Versions`], a
+    /// [`Look::Values`] or a [`Look::VersionsOf`]: use [`Self::list_versions_in`],
+    /// [`Self::list_values_in`] or [`Self::versions_of_in`].
     pub fn read(&self, object: &[u8], look: Look) -> Result<ReadOk, ApiError> {
         if let Some(error) = self.refuse_groupless("read", "use read_in") {
             return Err(error);
@@ -5525,6 +5811,15 @@ impl Db {
         object: &[u8],
         look: Look,
     ) -> Result<ReadOk, ApiError> {
+        if matches!(
+            look,
+            Look::Versions { .. } | Look::Values { .. } | Look::VersionsOf { .. }
+        ) {
+            return Err(ApiError::invalid(
+                "a read takes no versions or values look; use list_versions_in, list_values_in or \
+                 versions_of_in",
+            ));
+        }
         self.read_call(ClientCall::Get {
             identity: self.identity(),
             group,
@@ -5534,6 +5829,35 @@ impl Db {
     }
 
     fn read_call(&self, call: ClientCall) -> Result<ReadOk, ApiError> {
+        self.read_within(call, self.timeouts.read)
+    }
+
+    fn read_within(&self, call: ClientCall, wait: Duration) -> Result<ReadOk, ApiError> {
+        match self.read_answer(call, wait)? {
+            Answer::Read {
+                outcome,
+                seen,
+                generation,
+                at,
+                recovery_mode,
+            } => Ok(ReadOk {
+                seen,
+                generation,
+                at,
+                waited: outcome == ReadServiceOutcome::WaitedAtBarrier,
+                recovery_mode,
+            }),
+            other => {
+                let error = ApiError::host(&format!("a read was answered with {other:?}"));
+                // It may be a view: [`host::LentView`].
+                drop(other);
+                Err(self.explained(error))
+            }
+        }
+    }
+
+    /// What the owner answers a read `call` with, unless it refuses it.
+    fn read_answer(&self, call: ClientCall, wait: Duration) -> Result<Answer, ApiError> {
         if let Some(error) = self.removed_refusal() {
             return Err(error);
         }
@@ -5545,31 +5869,16 @@ impl Db {
             ClientCall::Get { group, .. } => self.partition_for(*group),
             _ => PARTITION,
         };
-        let answered = match self.call(partition, call, self.timeouts.read) {
+        let answered = match self.call(partition, call, wait) {
             Some(Answer::Read {
                 outcome: ReadServiceOutcome::Rejected(kind),
                 ..
             }) => Err(refused_read(kind)),
-            Some(Answer::Read {
-                outcome,
-                seen,
-                generation,
-                at,
-                recovery_mode,
-            }) => Ok(ReadOk {
-                seen,
-                generation,
-                at,
-                waited: outcome == ReadServiceOutcome::WaitedAtBarrier,
-                recovery_mode,
-            }),
             Some(Answer::Error { error, .. }) => Err(error),
-            Some(other) => Err(ApiError::host(&format!(
-                "a read was answered with {other:?}"
-            ))),
+            Some(answer) => Ok(answer),
             None => Err(ApiError::new(
                 ErrorKind::Unavailable,
-                format!("no read answer in {:?}", self.timeouts.read),
+                format!("no read answer in {wait:?}"),
             )),
         };
         answered.map_err(|error| self.explained(error))
@@ -5666,6 +5975,145 @@ impl Db {
             generation,
             at,
         })
+    }
+
+    /// The id and version of each object [`Self::list_in`] lists, in the same order, pages and
+    /// limits, without its kind. **It does not notice a damaged value**, because it never opens
+    /// one; reading that object still does. Only a process that runs the partition's owner can
+    /// ask: the look has no wire form.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_in`], but `CORRUPT_HISTORY` only for a damaged key or a value with no
+    /// version. `NOT_PRIMARY`, with nothing read, when the owner runs in another process.
+    pub fn list_versions_in(
+        &self,
+        group: AffinityId,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<VersionPage, ApiError> {
+        let read = self.read_call(ClientCall::Get {
+            identity: self.identity(),
+            group,
+            object: Bytes::copy_from_slice(prefix),
+            look: Look::Versions {
+                after: after.map(Bytes::copy_from_slice),
+                limit,
+            },
+        })?;
+        let Seen::Versions { objects, full } = read.seen else {
+            return Err(ApiError::host(&format!(
+                "a list of versions was answered with {:?}",
+                read.seen
+            )));
+        };
+        let entries: Vec<_> = objects
+            .into_iter()
+            .map(|(id, version)| (Bytes::from(id), version))
+            .collect();
+        Ok(VersionPage {
+            next: entries.last().filter(|_| full).map(|(id, _)| id.clone()),
+            entries,
+            generation: read.generation,
+            at: read.at,
+        })
+    }
+
+    /// The id, version and value of each object [`Self::list_in`] lists, in the same order. A page
+    /// ends after `limit` of them, and once its values are over 256 KiB together; it holds one at
+    /// least, when there is one. A value that does not open does not refuse the page: the entry
+    /// says [`ListedValue::Damaged`].
+    ///
+    /// The owner's thread only hands over the view. **This thread walks it**, and reads, checks and
+    /// decodes each value, so call it where that may block. Only a process that runs the
+    /// partition's owner can ask: the look has no wire form.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_versions_in`].
+    pub fn list_values_in(
+        &self,
+        group: AffinityId,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ValuePage, ApiError> {
+        let call = ClientCall::Get {
+            identity: self.identity(),
+            group,
+            object: Bytes::copy_from_slice(prefix),
+            look: Look::Values {
+                after: after.map(Bytes::copy_from_slice),
+                limit,
+            },
+        };
+        let view = match self.read_answer(call, self.timeouts.read)? {
+            Answer::View(view) => view,
+            other => {
+                return Err(ApiError::host(&format!(
+                    "a list of values was answered with {other:?}"
+                )))
+            }
+        };
+        #[cfg(test)]
+        self.restart_held(OWNER, RestartStage::Lent);
+        let (generation, at) = view.place();
+        let listed = view.values(group, prefix, after, limit);
+        // Before anything that can wait: [`host::LentView`].
+        drop(view);
+        let (objects, full) = match listed {
+            Ok(listed) => listed,
+            Err(error) => {
+                // The owner looks for itself: after a write it has another view, which knows
+                // nothing of a fault met in this one, and a damaged owner must not go on.
+                self.list_versions_in(group, prefix, after, limit)?;
+                return Err(self.explained(error));
+            }
+        };
+        let entries = objects.into_iter().map(|(id, version, value)| {
+            let value = match value {
+                RootValue::Bytes(bytes) => ListedValue::Bytes(bytes.into()),
+                RootValue::Other => ListedValue::Other,
+                RootValue::Damaged => ListedValue::Damaged,
+            };
+            (Bytes::from(id), version, value)
+        });
+        let entries: Vec<_> = entries.collect();
+        Ok(ValuePage {
+            next: entries.last().filter(|_| full).map(|(id, ..)| id.clone()),
+            entries,
+            generation,
+            at,
+        })
+    }
+
+    /// The version of each of `ids`, at most [`MAX_PAGE`], from one view and in their order.
+    /// `None`: no such object, or one with no root. As [`Self::list_versions_in`] it opens no
+    /// value, and only a process that runs the partition's owner can ask.
+    ///
+    /// # Errors
+    ///
+    /// A §5.4 refusal, or `UNAVAILABLE` when no answer came in time. `INVALID_ARGUMENT` for too
+    /// many ids, and `TOO_LARGE` for one over [`MAX_OBJECT_ID`]. `NOT_PRIMARY`, with nothing read,
+    /// when the owner runs in another process.
+    pub fn versions_of_in(
+        &self,
+        group: AffinityId,
+        ids: Vec<Bytes>,
+    ) -> Result<Vec<Option<u64>>, ApiError> {
+        let read = self.read_call(ClientCall::Get {
+            identity: self.identity(),
+            group,
+            object: Bytes::new(),
+            look: Look::VersionsOf { ids },
+        })?;
+        match read.seen {
+            Seen::VersionsOf(versions) => Ok(versions),
+            seen => Err(ApiError::host(&format!(
+                "a read of versions was answered with {seen:?}"
+            ))),
+        }
     }
 
     fn list_page(
@@ -8940,7 +9388,9 @@ fn byte_string(read: ReadOk) -> Result<GetOk, ApiError> {
         | Seen::Members(_)
         | Seen::Items(_)
         | Seen::Range { .. }
-        | Seen::Objects { .. } => {
+        | Seen::Objects { .. }
+        | Seen::Versions { .. }
+        | Seen::VersionsOf(_) => {
             return Err(ApiError::invalid(
                 "the object is not a byte string; read it with Db::read",
             ))
@@ -10232,6 +10682,108 @@ fn deadline_refusal(deadline: Duration) -> Option<ApiError> {
     })
 }
 
+/// `detail`, a compile's refusal, with the `op <n>` it starts with counted as `named` says.
+fn renumbered(detail: String, named: impl FnOnce(usize) -> Option<usize>) -> String {
+    let op = detail.strip_prefix("op ").and_then(|op| op.split_once(':'));
+    let index = op.and_then(|(index, _)| named(index.parse().ok()?));
+    match (op, index) {
+        (Some((_, why)), Some(index)) => format!("op {index}:{why}"),
+        _ => detail,
+    }
+}
+
+/// The refusal of a [`Db::txn_with_deletes`] that names no object, one object twice, or two
+/// groups. The owner refuses two groups too, but not once the only object of one group is gone.
+fn txn_objects_refusal(puts: &[TxnPut<'_>], deletes: &[TxnDelete<'_>]) -> Option<ApiError> {
+    if puts.is_empty() && deletes.is_empty() {
+        return Some(ApiError::invalid(
+            "a transaction with no puts and no deletes; nothing was sent",
+        ));
+    }
+    let mut named = BTreeSet::new();
+    let mut objects = puts
+        .iter()
+        .map(|put| (put.group, put.object))
+        .chain(deletes.iter().map(|delete| (delete.group, delete.object)))
+        .enumerate();
+    objects.find_map(|(index, (group, object))| {
+        let first = named.first().map_or(group, |(first, _)| *first);
+        if group != first {
+            let mut refused = ApiError::from_kernel(&RdbError::CrossAffinity {
+                expected: first,
+                found: group,
+            });
+            refused.detail = format!("op {index}: {}; nothing was sent", refused.detail);
+            return Some(refused);
+        }
+        (!named.insert((group, object))).then(|| {
+            ApiError::invalid(format!(
+                "op {index}: its object is named twice in one transaction; nothing was sent"
+            ))
+        })
+    })
+}
+
+/// The refusal of a request compiled in the generation `compiled`, when its versions were read in
+/// another one, `read_in`.
+fn generation_refusal(
+    read_in: Option<Generation>,
+    compiled: Option<Generation>,
+) -> Option<ApiError> {
+    let expected = read_in?;
+    (compiled != Some(expected)).then(|| {
+        let current = compiled.unwrap_or(Generation(0));
+        let mut refused = ApiError::from_kernel(&RdbError::GenerationChanged { expected, current });
+        refused.detail = format!("{}; nothing was sent", refused.detail);
+        refused
+    })
+}
+
+/// `compiled`, a [`Db::txn_with_deletes`] request, once each of `deletes` is proven to be what
+/// it asked: the delete of its root and nothing else, or, with no version, an object that is
+/// already gone, which the request then needs to stay absent. `Ok(None)` when it changes nothing.
+fn checked_deletes(
+    compiled: Option<TxnRequest>,
+    deletes: &[TxnDelete<'_>],
+) -> Result<Option<TxnRequest>, ApiError> {
+    let mut absent = Vec::new();
+    for (index, delete) in deletes.iter().enumerate() {
+        let root = rdb_value::keys::root_key(TENANT, delete.group, delete.object);
+        let mut under = compiled
+            .iter()
+            .flat_map(|request| &request.mutations)
+            .filter(|mutation| mutation.key().starts_with(root.object_prefix()));
+        match (under.next(), under.next(), delete.if_version) {
+            (Some(Mutation::Delete { key, .. }), None, _) if *key == root.to_bytes() => {}
+            (None, _, None) => absent.push(Condition::Absent {
+                key: root.to_bytes(),
+            }),
+            // `delete_object` finds nothing stored before it looks at the version, and compiles
+            // to nothing.
+            (None, _, Some(version)) => {
+                return Err(ApiError::new(
+                    ErrorKind::ConditionFailed,
+                    format!(
+                        "delete {index}: expected version {version}, and nothing is stored; \
+                         nothing was sent"
+                    ),
+                ))
+            }
+            _ => {
+                return Err(ApiError::invalid(format!(
+                    "delete {index}: the object is not one record (a map, set, list or blob, or \
+                     upload chunks), so it cannot be deleted in a transaction; delete it with \
+                     Change::Delete; nothing was sent"
+                )))
+            }
+        }
+    }
+    Ok(compiled.map(|mut request| {
+        request.conditions.extend(absent);
+        request
+    }))
+}
+
 /// The first limit `puts` breaks, as `TOO_LARGE` naming the put as `op <index>`, or
 /// `None` when every put is within every limit. `identity` is the one the refused request used up.
 fn write_refusal(puts: &[PutOp], identity: RequestIdentity) -> Option<ApiError> {
@@ -10479,8 +11031,11 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
             Look::Members { limit, .. }
             | Look::Items { limit, .. }
             | Look::ItemsAfter { limit, .. }
-            | Look::List { limit, .. },
+            | Look::List { limit, .. }
+            | Look::Versions { limit, .. }
+            | Look::Values { limit, .. },
         ) => *limit,
+        Some(Look::VersionsOf { ids }) => ids.len(),
         Some(Look::Doc | Look::Range { .. }) | None => 0,
     };
     if page > MAX_PAGE {
@@ -10495,9 +11050,17 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
         Some(Look::Members {
             after: Some(after), ..
         }) => key_refusal(after, *identity, None, "read"),
-        Some(Look::List {
-            after: Some(after), ..
-        }) if after.len() > MAX_OBJECT_ID => Some(limit_refused(
+        Some(
+            Look::List {
+                after: Some(after), ..
+            }
+            | Look::Versions {
+                after: Some(after), ..
+            }
+            | Look::Values {
+                after: Some(after), ..
+            },
+        ) if after.len() > MAX_OBJECT_ID => Some(limit_refused(
             *identity,
             "object_id",
             Limit::ObjectId,
@@ -10510,7 +11073,23 @@ fn read_refusal(call: &ClientCall) -> Option<ApiError> {
                 request.0
             ),
         )),
-        Some(Look::List { .. }) => None,
+        Some(Look::VersionsOf { ids }) => {
+            let long = ids.iter().find(|id| id.len() > MAX_OBJECT_ID)?;
+            Some(limit_refused(
+                *identity,
+                "object_id",
+                Limit::ObjectId,
+                long.len(),
+                MAX_OBJECT_ID,
+                format!(
+                    "the version of an id of {} bytes, over the {MAX_OBJECT_ID}-byte limit; \
+                     request {} not read",
+                    long.len(),
+                    request.0
+                ),
+            ))
+        }
+        Some(Look::List { .. } | Look::Versions { .. } | Look::Values { .. }) => None,
         Some(
             Look::Members { after: None, .. }
             | Look::Doc
@@ -10598,7 +11177,8 @@ fn after_page(db: &Db, prefix: &[u8]) {
 }
 
 /// Test-only (PR #178 review r5): steps run in a rootless drain between a batch's compile and
-/// its send, each with the batches still to pass before it runs.
+/// its send, each with the batches still to pass before it runs. A [`Db::txn_with_deletes`]
+/// counts as one batch of each object it deletes.
 #[cfg(test)]
 static BEFORE_SEND: Mutex<Vec<(Bytes, usize, PageStep)>> = Mutex::new(Vec::new());
 
@@ -10736,6 +11316,11 @@ mod feed_tests;
 
 #[cfg(test)]
 mod s80s4_tests;
+
+#[cfg(all(test, debug_assertions))]
+mod list_values_tests;
+#[cfg(test)]
+mod txn_deletes_tests;
 
 #[cfg(test)]
 mod tests {
@@ -13304,7 +13889,9 @@ mod tests {
 
     /// A `Db` whose owner has no thread: what is sent queues in the returned mailbox, never
     /// answered. Unit rows only.
-    fn unanswered(put: Duration) -> (Db, std::sync::mpsc::Receiver<Msg>, tokio::runtime::Runtime) {
+    pub(super) fn unanswered(
+        put: Duration,
+    ) -> (Db, std::sync::mpsc::Receiver<Msg>, tokio::runtime::Runtime) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");

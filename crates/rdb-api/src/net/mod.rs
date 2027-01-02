@@ -65,6 +65,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use rdb_core::contracts::errors::RdbError;
 use rdb_core::contracts::ids::{BootId, NodeId, PartitionId};
 use rdb_core::contracts::time::Tick;
 use rdb_core::contracts::transport::LinkFault;
@@ -912,10 +913,32 @@ impl Net {
     /// # Errors
     ///
     /// [`LinkFault::Unreachable`] for a node that is not a peer, a local-only message, or a
-    /// call with no link up.
+    /// call with no link up. A client call with a local-only part is answered `NOT_PRIMARY`.
     pub fn send(&self, to: NodeId, msg: Msg) -> Result<(), LinkFault> {
         let outbound = match wire::outbound(to, msg).map_err(|refused| *refused) {
             Ok(outbound) => outbound,
+            // A call the wire has no form for. The caller hears that it asked in the wrong
+            // process, not that the link is down, and reads who the owner is again.
+            Err((error @ wire::WireError::LocalOnly(_), Msg::Client(client))) => {
+                tracing::debug!(to = to.0, %error, "net_call_local_only");
+                let mut refused = ApiError::from_kernel(&RdbError::NotPrimary {
+                    partition: client.partition,
+                    hint: Some(to),
+                });
+                refused.no_mutation = true;
+                refused.detail = format!(
+                    "{error}: only the process of node {}, the owner of partition {}, serves it; \
+                     nothing was read; {}",
+                    to.0,
+                    client.partition.0,
+                    crate::db::error::ASK_THERE_STEP
+                );
+                let _ = client.reply.send(Answer::Error {
+                    error: refused,
+                    request: None,
+                });
+                return Ok(());
+            }
             Err((error @ wire::WireError::LocalOnly(_), _)) => {
                 tracing::error!(to = to.0, %error, "net_send_refused");
                 return Err(LinkFault::Unreachable);

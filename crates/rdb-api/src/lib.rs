@@ -52,11 +52,12 @@ pub mod transport;
 mod test_store;
 
 pub use db::{
-    app_request_id, ApiError, AsyncDb, Db, DbConfig, GetOk, Limit, NodeAddresses, NotReady,
-    ObjectEntry, ObjectPage, OpenError, PartitionReady, PrefixDeleteError, PutError, PutOk, ReadOk,
-    RestartReason, ScopedDb, ScopedOk, ScopedPutError, ScopedSent, ScopedWrite, Source,
-    StorageOptions, Timeouts, TooLarge, TxnPut, TxnWrite, MAX_KEY, MAX_OBJECT_ID, MAX_OPS,
-    MAX_PAGE, MAX_SCOPED_ID, MAX_TXN_DEADLINE, MAX_VALUE, MAX_WRITE, TENANT,
+    app_request_id, ApiError, AsyncDb, Db, DbConfig, GetOk, Limit, ListedValue, NodeAddresses,
+    NotReady, ObjectEntry, ObjectPage, OpenError, PartitionReady, PrefixDeleteError, PutError,
+    PutOk, ReadOk, RestartReason, ScopedDb, ScopedDelete, ScopedOk, ScopedPutError, ScopedSent,
+    ScopedWrite, Source, StorageOptions, Timeouts, TooLarge, TxnDelete, TxnPut, TxnWrite,
+    ValuePage, VersionPage, MAX_KEY, MAX_OBJECT_ID, MAX_OPS, MAX_PAGE, MAX_SCOPED_ID,
+    MAX_TXN_DEADLINE, MAX_VALUE, MAX_WRITE, TENANT,
 };
 pub use feed::{FeedCursor, FeedPage, FeedRecord, FeedWrite};
 pub use host::{Change, ListEdit, Look, PossibleLoss, PossibleLossReason, Seen};
@@ -79,6 +80,8 @@ pub use rdb_core::contracts::ids::{
 pub use rdb_core::contracts::txn::{Durability, Outcome, TxnRequest, TxnResult, TxnStatus};
 // The value types an app builds a change from, by name only (S4 A-8): no `rdb_value` internals.
 pub use rdb_value::blob::{Blob, Manifest, Upload};
+// For a crate that stores records of its own as byte strings (ADR-rdb-0030).
+pub use rdb_value::cbor;
 pub use rdb_value::collection::{Collection, CollectionKind, ElemOp, Member, Members};
 pub use rdb_value::delta::{Delta, Op};
 pub use rdb_value::list::{Item, Items, List, Token};

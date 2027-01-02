@@ -150,6 +150,11 @@ pub(crate) const PROMOTE_UNCONFIGURED_STEP: &str =
     "promote a node that has not restarted since that node stopped";
 pub(crate) const PROMOTE_NO_STORE_STEP: &str = "open it with Db::open, which connects it to one";
 
+/// The tail of the `NOT_PRIMARY` a read with no wire form gets where the owner runs in another
+/// process ([`crate::net::Net::send`]). Nobody wrote, so no step of a refused write fits.
+pub(crate) const ASK_THERE_STEP: &str =
+    "ask in that process; `Db::route` names the owner again after a move";
+
 /// The tails of a `RECOVERY_READ_ONLY` refusal whose repair is held on a copy's tail (#79 S4d).
 /// "Writes return when the lost copies are back" is false there: the copy is back, and its tail
 /// is why it cannot rejoin. One per way the refused send can be sent again, and (issue #105
@@ -568,6 +573,7 @@ impl ApiError {
             || self.detail.ends_with(PROMOTE_SUPERSEDED_STEP)
             || self.detail.ends_with(PROMOTE_UNCONFIGURED_STEP)
             || self.detail.ends_with(PROMOTE_NO_STORE_STEP)
+            || self.detail.ends_with(ASK_THERE_STEP)
             || self.detail.ends_with(ROUTE_NEWER_RECORD_STEP)
             || self.detail.ends_with(TAIL_HELD_NEW_WRITE)
             || self.detail.ends_with(TAIL_HELD_RESEND)

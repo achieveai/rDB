@@ -411,6 +411,76 @@ fn a_full_mailbox_runs_the_due_duties_after_the_cap_before_reading_on() {
     );
 }
 
+/// A mailbox that fills again while slow letters are carried out holds the due duties back for a
+/// time, not for `MAIL_BEFORE_DUTIES` letters. Reads of 1 MB for two callers did that, at 14 ms
+/// each, until the grant ran out. Here each ask brings a timer whose offers sleep, 0.1 s in all, and
+/// the caller asks again 20 ms after its ask was taken, so the next one waits before this one is
+/// done. `Stop` comes after 8 asks, under the cap, with the flush duty due from the start. One ask
+/// takes longer than `MAIL_TURN`, so the turn is that old after the first, and reads twice more. Cut:
+/// `MAIL_TURN` not looked at, and the node stops with no flush line, red; only one more read, and
+/// the duty runs after 2 asks, red. Unit, about 1.5 s.
+#[config_log::retcd_test]
+fn slow_mail_that_never_stops_lets_the_due_duties_run_in_time() {
+    const METHOD: &str = "slow_mail_that_never_stops_lets_the_due_duties_run_in_time";
+    const ASKS: usize = 8;
+    let rt = current_thread();
+    let dir = config_testkit::fs::temp_dir();
+    let mut host = host_over(&dir.path().join("node"), &rt);
+    host.engine
+        .commit(rdb_core::contracts::storage::Batch {
+            id: rdb_core::contracts::ids::BatchId(1),
+            partition: PartitionId(2),
+            generation: Generation(1),
+            seq: Seq(1),
+            writes: Vec::new(),
+        })
+        .expect("commit");
+    host.step_pause = Duration::from_millis(20);
+    host.next_flush = host.clock.now();
+    let at = host.clock.now();
+    let (tx, rx) = mpsc::channel();
+    let (asking, asked) = mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        for _ in 0..ASKS {
+            tx.send(Msg::Inject {
+                partition: PartitionId(2),
+                correlation: CorrelationId::default(),
+                kind: EventKind::Timer(TimerFired {
+                    id: HEALTH_EVAL_TIMER,
+                    version: TimerVersion(0),
+                    scheduled_at: at,
+                }),
+            })
+            .expect("send");
+            let (reply, taken) = mpsc::channel();
+            tx.send(Msg::Inspect {
+                partition: PartitionId(2),
+                reply,
+            })
+            .expect("send");
+            let _ = asking.send(());
+            taken.recv().expect("taken");
+            // The read that took this ask is over before the next one comes.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        tx.send(Msg::Stop).expect("send");
+    });
+    asked.recv().expect("the first ask waits");
+    host.run(&rx);
+    caller.join().expect("caller");
+
+    let lines = config_testkit::logs::lines_for_current_test(module_path!(), METHOD);
+    let flush = lines
+        .iter()
+        .position(|line| line["@m"] == "host_duty" && line["kind"] == "flush")
+        .expect("the flush duty ran before Stop");
+    let asked = lines[..flush]
+        .iter()
+        .filter(|line| line["@m"] == "inject")
+        .count();
+    assert_eq!(asked, 3, "the asks done before the due duty");
+}
+
 /// PR #60 review F4: a queued event that faults the node ends its turn. The mailbox holds
 /// `MAIL_BEFORE_DUTIES` letters, then `Stop`, with the flush duty due: first an injected
 /// timer whose offer faults (`fail_step_view`), then stale-boot letters that change nothing.
@@ -5368,6 +5438,62 @@ fn newer_build_document() -> Bytes {
     Bytes::from(bytes)
 }
 
+/// A list of versions never opens a value, so a damaged document and a newer build's are listed
+/// at their versions, where the objects list refuses the page. Reading either still refuses it.
+/// Cut: answer `Look::Versions` from `list_objects`, red: the versions are refused too.
+/// Integration (~1 s): Trio, a write and two raw damage writes.
+#[config_log::retcd_test]
+fn a_list_of_versions_lists_damaged_documents_that_a_read_refuses() {
+    let dir = config_testkit::fs::temp_dir();
+    let mut trio = Trio::new(dir.path(), Trio::fast);
+    trio.bootstrap();
+    trio.ready();
+    let doc = Change::Doc(Delta(vec![Op::Replace(int(1))]));
+    let good = trio
+        .write(compile_change(1, b"a", doc, Some(Expected::Absent)))
+        .expect("a sound document");
+    let mut damaged = rdb_value::envelope::seal(rdb_value::envelope::Kind::Document, &[0xf6])
+        .expect("a null fits")
+        .to_vec();
+    *damaged.last_mut().expect("a payload") ^= 1;
+    let mut versions = vec![(b"a".to_vec(), good)];
+    for (request, object, value, kind) in [
+        (2, b"b", Bytes::from(damaged), ErrorKind::CorruptHistory),
+        (
+            3,
+            b"c",
+            newer_build_document(),
+            ErrorKind::IncompatibleVersion,
+        ),
+    ] {
+        let version = trio
+            .sent(damage_write(request, object, value))
+            .expect("stored as it is");
+        versions.push((object.to_vec(), version));
+        let read = trio.look(request + 10, object, Look::Doc);
+        assert_eq!(read.map_err(|error| error.kind).err(), Some(kind));
+    }
+
+    let look = Look::Versions {
+        after: None,
+        limit: 10,
+    };
+    match trio.look(20, b"", look) {
+        Ok(Seen::Versions { objects, full }) => assert_eq!((objects, full), (versions, false)),
+        other => panic!("not a page of versions: {other:?}"),
+    }
+    let look = Look::List {
+        after: None,
+        limit: 10,
+        rootless: false,
+    };
+    let list = trio.look(21, b"", look);
+    assert_eq!(
+        list.map_err(|error| error.kind).err(),
+        Some(ErrorKind::CorruptHistory)
+    );
+}
+
 fn clear_call(request: u64, object: &'static [u8]) -> ClientCall {
     compile_change(request, object, Change::Clear, None)
 }
@@ -8025,4 +8151,98 @@ fn f87_2_a_feed_storage_fault_is_typed_only_when_it_is_damage() {
             "{fault:?}: {error:?}"
         );
     }
+}
+
+/// Listing ids costs one seek per chain level for the page, not one per id and level: every
+/// reopen adds a level, so the old walk made each list slower than the last (full-text search
+/// lists every id after any write). 8 levels, 200 documents spread over them. Counted by
+/// RocksDB itself: memtable seeks, one per iterator seek, and the bytes point reads returned.
+/// Red if the list arm hands `list_objects` the plain view: 1,600 seeks.
+/// Unit (~100 ms): one engine, no thread.
+#[config_log::retcd_test]
+fn a_list_page_seeks_once_per_level_not_once_per_id() {
+    use rdb_core::contracts::ids::AffinityId;
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+
+    const LEVELS: u64 = 8;
+    const IDS: u64 = 200;
+    let id = |n: u64| format!("{n:04}").into_bytes();
+    let key = |n: u64| rdb_value::keys::root_key(TenantId(1), AffinityId(1), &id(n));
+
+    let dir = config_testkit::fs::temp_dir();
+    let path = dir.path().join("node");
+    reopened_with_marks(&path, LEVELS, &[]);
+    {
+        let raw = rocksdb::DB::open_cf(
+            &rocksdb::Options::default(),
+            &path,
+            rdb_storage::keys::COLUMN_FAMILIES,
+        )
+        .expect("raw open");
+        let cf = raw
+            .cf_handle(rdb_storage::keys::cf_for(Namespace::User))
+            .expect("cf");
+        let sealed = rdb_value::envelope::seal(rdb_value::envelope::Kind::Document, b"x")
+            .expect("a small payload");
+        for n in 0..IDS {
+            // Frame: kind 0 (value) | version u64 BE | bytes.
+            let mut framed = vec![0];
+            framed.extend_from_slice(&(n + 1).to_be_bytes());
+            framed.extend_from_slice(&sealed);
+            let level = Generation(1 + n % LEVELS);
+            let stored = rdb_storage::keys::encode_key(
+                PartitionId(1),
+                level,
+                Namespace::User,
+                key(n).as_bytes(),
+            );
+            raw.put_cf(cf, stored, framed).expect("raw put");
+        }
+    }
+    let engine = RocksEngine::open(&path).expect("reopen");
+    let view = engine
+        .snapshot(PartitionId(1), Generation(LEVELS), STEP_VIEW)
+        .expect("view");
+    assert_eq!(view.depth() as u64, LEVELS);
+
+    let root = rdb_value::keys::root_key(TenantId(1), AffinityId(1), b"0");
+    let mut perf = PerfContext::default();
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    perf.reset();
+    let answer = list_answer(
+        NodeId(1),
+        &view,
+        &root,
+        &Look::List {
+            after: None,
+            limit: 1_000,
+            rootless: false,
+        },
+        ReadServiceOutcome::Served,
+    );
+    let seeks = perf.metric(PerfMetric::SeekOnMemtableCount);
+    let read_by_key = perf.metric(PerfMetric::GetReadBytes);
+    set_perf_stats(PerfStatsLevel::Disable);
+
+    let Ok(Answer::Read {
+        seen: Seen::Objects { objects, full },
+        ..
+    }) = answer
+    else {
+        panic!("not a page: {answer:?}");
+    };
+    assert!(!full);
+    let listed: Vec<_> = objects
+        .iter()
+        .map(|o| (o.id.clone(), o.root.expect("a root").0))
+        .collect();
+    let want: Vec<_> = (0..IDS).map(|n| (id(n), n + 1)).collect();
+    assert_eq!(listed, want);
+    // The counter works: a page that read nothing would count nothing.
+    assert!(seeks >= LEVELS, "{seeks} seeks: the counter is off");
+    assert_eq!(
+        (seeks, read_by_key),
+        (LEVELS, 0),
+        "seeks, and bytes read by key, for one page"
+    );
 }

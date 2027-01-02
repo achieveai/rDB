@@ -12,7 +12,8 @@
 //! [`RocksEngine::get`] or [`RocksEngine::history_at`].
 //!
 //! Cost: a `get` or `version` is one RocksDB point read per level until a hit, so a missing key
-//! reads every level. A scan holds one iterator per level. Chain depth is therefore the axis to
+//! reads every level. A scan starts one iterator per level; a reader that scans forward in many
+//! small steps keeps them open with [`RocksSnapshot::cursor`]. Chain depth is therefore the axis to
 //! watch (S1-7, critic C-6).
 //!
 //! **Read faults (lead ruling A-R164).** [`SnapshotRead`] has no error path, and the view never
@@ -27,6 +28,7 @@
 //! **Lifetime.** A view holds the database open: the RocksDB `LOCK` is released only when the
 //! engine **and** every view taken from it have been dropped.
 
+use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
@@ -34,7 +36,7 @@ use rdb_core::contracts::ids::{Generation, PartitionId, Seq, SnapshotHandle};
 use rdb_core::contracts::storage::{Namespace, SnapshotRead, StorageFault};
 use rdb_core::contracts::trace::Version;
 use rdb_core::replication::append::PROGRESS_KEY;
-use rocksdb::ReadOptions;
+use rocksdb::{DBRawIterator, ReadOptions};
 
 use crate::engine::{RocksEngine, LOG_TARGET};
 use crate::keys::{encode_key, unframe, Frame, PREFIX_LEN};
@@ -341,54 +343,47 @@ impl RocksSnapshot {
         if ns == Namespace::History {
             return Ok(());
         }
-        let cf = self.pinned.cf(ns);
-        let mut cursors = Vec::with_capacity(self.levels.len());
-        for &level in &self.levels {
-            let prefix = encode_key(self.partition, level, ns, &[]);
-            let mut opts = ReadOptions::default();
-            opts.set_iterate_upper_bound(prefix_end(&prefix));
-            let mut it = self.pinned.snap().raw_iterator_cf_opt(cf, opts);
-            it.seek(encode_key(self.partition, level, ns, from));
-            cursors.push((level, it));
+        let mut walk = self.walk(ns, from);
+        while let Some(entry) = walk.next()? {
+            if !visit(entry) {
+                break;
+            }
         }
-        loop {
-            // The smallest key any level is at; ties go to the newest level, which is first.
-            let mut least: Option<(usize, Vec<u8>)> = None;
-            for (i, (_, it)) in cursors.iter().enumerate() {
-                if !it.valid() {
-                    it.status().map_err(|e| read_failed(e.as_ref()))?;
-                    continue;
-                }
-                let key = it.key().map(|raw| &raw[PREFIX_LEN..]).unwrap_or_default();
-                if least.as_ref().is_none_or(|(_, held)| key < held.as_slice()) {
-                    least = Some((i, key.to_vec()));
-                }
-            }
-            let Some((winner, key)) = least else {
-                return Ok(());
-            };
-            let (level, it) = &cursors[winner];
-            let frame = it.value().unwrap_or_default();
-            let entry = match unframe(frame) {
-                Some(Frame::Value(version, value)) => {
-                    Some((Bytes::copy_from_slice(value), version, *level))
-                }
-                Some(Frame::Tombstone(_)) => None,
-                None => {
-                    let raw = it.key().unwrap_or_default();
-                    return Err(unframe_failed(&hex(raw)));
-                }
-            };
-            for (_, it) in &mut cursors {
-                if it.valid() && it.key().is_some_and(|raw| raw[PREFIX_LEN..] == key[..]) {
-                    it.next();
-                }
-            }
-            if let Some((value, version, from)) = entry {
-                if !visit((Bytes::from(key), value, version, from)) {
-                    return Ok(());
-                }
-            }
+        Ok(())
+    }
+
+    /// One iterator per level over `ns`, each at its first key at or after `from`.
+    fn walk(&self, ns: Namespace, from: &[u8]) -> Walk<'_> {
+        let cf = self.pinned.cf(ns);
+        let levels = self
+            .levels
+            .iter()
+            .map(|&level| {
+                let prefix = encode_key(self.partition, level, ns, &[]);
+                let mut opts = ReadOptions::default();
+                opts.set_iterate_upper_bound(prefix_end(&prefix));
+                let mut it = self.pinned.snap().raw_iterator_cf_opt(cf, opts);
+                it.seek(encode_key(self.partition, level, ns, from));
+                (level, it)
+            })
+            .collect();
+        Walk {
+            partition: self.partition,
+            ns,
+            levels,
+        }
+    }
+
+    /// This view for a reader that moves forward through it in many small scans, such as
+    /// `rdb_value::keys::list_objects`: the same answers, with a read fault recorded in this
+    /// view. It keeps the level iterators of its last scan open, so a scan that starts after the
+    /// last record returned moves them on instead of starting new ones, and it answers
+    /// [`SnapshotRead::version`] for that record from memory.
+    #[must_use]
+    pub fn cursor(&self) -> impl SnapshotRead + '_ {
+        SnapshotCursor {
+            view: self,
+            held: RefCell::new(None),
         }
     }
 
@@ -454,6 +449,138 @@ impl SnapshotRead for RocksSnapshot {
             Err(fault) => {
                 self.record(ns, fault);
                 Vec::new()
+            }
+        }
+    }
+}
+
+/// The merged walk of one namespace: an iterator per level, newest level first.
+struct Walk<'a> {
+    partition: PartitionId,
+    ns: Namespace,
+    levels: Vec<(Generation, DBRawIterator<'a>)>,
+}
+
+impl Walk<'_> {
+    /// The next record in key order, or `None` past the last. The newest level holding a key
+    /// wins, and a tombstone hides it. Every iterator is left past the record's key.
+    fn next(&mut self) -> Result<Option<(Bytes, Bytes, Version, Generation)>, StorageFault> {
+        loop {
+            // The smallest key any level is at; ties go to the newest level, which is first.
+            let mut least: Option<(usize, Vec<u8>)> = None;
+            for (i, (_, it)) in self.levels.iter().enumerate() {
+                if !it.valid() {
+                    it.status().map_err(|e| read_failed(e.as_ref()))?;
+                    continue;
+                }
+                let key = it.key().map(|raw| &raw[PREFIX_LEN..]).unwrap_or_default();
+                if least.as_ref().is_none_or(|(_, held)| key < held.as_slice()) {
+                    least = Some((i, key.to_vec()));
+                }
+            }
+            let Some((winner, key)) = least else {
+                return Ok(None);
+            };
+            let (level, it) = &self.levels[winner];
+            let frame = it.value().unwrap_or_default();
+            let entry = match unframe(frame) {
+                Some(Frame::Value(version, value)) => {
+                    Some((Bytes::copy_from_slice(value), version, *level))
+                }
+                Some(Frame::Tombstone(_)) => None,
+                None => {
+                    let raw = it.key().unwrap_or_default();
+                    return Err(unframe_failed(&hex(raw)));
+                }
+            };
+            for (_, it) in &mut self.levels {
+                if it.valid() && it.key().is_some_and(|raw| raw[PREFIX_LEN..] == key[..]) {
+                    it.next();
+                }
+            }
+            if let Some((value, version, from)) = entry {
+                return Ok(Some((Bytes::from(key), value, version, from)));
+            }
+        }
+    }
+
+    /// Seek every iterator that is before `from` to its first key at or after it. One already
+    /// there stays: [`Self::next`] left it past the last record, which is where the next object
+    /// starts when an object is one record. One at its end has nothing left. So `from` must be
+    /// after the last record [`Self::next`] returned.
+    fn forward(&mut self, from: &[u8]) {
+        for (level, it) in &mut self.levels {
+            if it.valid() && it.key().is_some_and(|raw| &raw[PREFIX_LEN..] < from) {
+                it.seek(encode_key(self.partition, *level, self.ns, from));
+            }
+        }
+    }
+}
+
+/// What [`RocksSnapshot::cursor`] returns.
+struct SnapshotCursor<'a> {
+    view: &'a RocksSnapshot,
+    held: RefCell<Option<Held<'a>>>,
+}
+
+/// The open walk of a [`SnapshotCursor`] and the record it returned last.
+struct Held<'a> {
+    walk: Walk<'a>,
+    key: Bytes,
+    version: Version,
+}
+
+impl SnapshotRead for SnapshotCursor<'_> {
+    fn handle(&self) -> SnapshotHandle {
+        self.view.handle()
+    }
+
+    fn at(&self) -> Seq {
+        self.view.at()
+    }
+
+    fn generation(&self) -> Generation {
+        self.view.generation()
+    }
+
+    fn get(&self, ns: Namespace, key: &[u8]) -> Option<Bytes> {
+        self.view.get(ns, key)
+    }
+
+    fn version(&self, ns: Namespace, key: &[u8]) -> Option<Version> {
+        match &*self.held.borrow() {
+            Some(held) if held.walk.ns == ns && held.key == key => Some(held.version),
+            _ => self.view.version(ns, key),
+        }
+    }
+
+    fn scan(&self, ns: Namespace, from: &[u8], limit: usize) -> Vec<(Bytes, Bytes)> {
+        let mut out = Vec::new();
+        if limit == 0 || ns == Namespace::History {
+            return out;
+        }
+        // Taken out: a walk that ends or faults is not put back, so the next scan starts anew.
+        let mut walk = match self.held.take() {
+            Some(mut held) if held.walk.ns == ns && *from > *held.key => {
+                held.walk.forward(from);
+                held.walk
+            }
+            _ => self.view.walk(ns, from),
+        };
+        loop {
+            match walk.next() {
+                Ok(Some((key, value, version, _))) => {
+                    out.push((key.clone(), value));
+                    if out.len() == limit {
+                        self.held.replace(Some(Held { walk, key, version }));
+                        return out;
+                    }
+                }
+                Ok(None) => return out,
+                Err(fault) => {
+                    self.view.record(ns, fault);
+                    return Vec::new();
+                }
             }
         }
     }

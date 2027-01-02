@@ -14,8 +14,8 @@ use rdb_value::collection::{compile_collection, CollectionKind, ElemOp};
 use rdb_value::delta::{ApplyError, Delta, Op};
 use rdb_value::envelope::Kind;
 use rdb_value::keys::{
-    list_objects, root_key, scope_affinity, scoped_request, Listed, RootKey, Scope, ScopeError,
-    MAX_SCOPE_PART,
+    list_objects, list_versions, root_key, scope_affinity, scoped_request, ListError, Listed,
+    RootKey, Scope, ScopeError, MAX_SCOPE_PART,
 };
 use rdb_value::list::{create_list, ListOp, DEFAULT_BLOCK_MAX};
 use rdb_value::repair::delete_object;
@@ -314,6 +314,60 @@ fn list_roots_walks_roots_only_and_stops_at_the_range_end() {
     assert!(none.is_empty(), "{none:?}");
     let (empty_prefix, _) = list_objects(&snap, T, A, &s1, None, 1_000, true).unwrap();
     assert!(empty_prefix.iter().all(|l| l.id.starts_with(&s1)));
+}
+
+/// The versions list is the objects list without its kinds: the same ids, order and pages, an
+/// object with no root neither listed nor counted. It never opens a value, so a damaged one is
+/// listed at its version, which the objects list refuses.
+/// Cut: count an object with no root, and a page is short; open the value, and the damaged one
+/// refuses the page.
+#[test]
+fn a_list_of_versions_pages_as_the_objects_do_and_opens_no_value() {
+    let mut k = Kernel::new();
+    let s = scope(b"a", None).prefix(5);
+    let at = |tail: &[u8]| root_key(T, A, &id(&s, tail));
+    // The chunks with no root sort first, in the middle and last.
+    for (n, tail) in [b"a" as &[u8], b"c", b"z"].into_iter().enumerate() {
+        chunks(&mut k, &at(tail), &[n as u8; 16]);
+    }
+    doc(&mut k, &at(b"b"), "b");
+    map(&mut k, &at(b"d"), 3);
+    list(&mut k, &at(b"e"));
+    blob(&mut k, &at(b"f"));
+    doc(
+        &mut k,
+        &root_key(T, A, &scope(b"b", None).prefix(5)),
+        "other",
+    );
+    let mut snap = k.snapshot();
+
+    let mut starts = vec![None];
+    starts.extend([b"" as &[u8], b"a", b"b", b"c", b"d", b"dd", b"f", b"z"].map(Some));
+    for start in starts {
+        let after = start.map(|tail| id(&s, tail));
+        for limit in [1, 2, 3, 4, 1_000] {
+            let (want, want_full) =
+                list_objects(&snap, T, A, &s, after.as_deref(), limit, false).unwrap();
+            let want: Vec<_> = want
+                .into_iter()
+                .map(|l| (l.id, l.root.expect("a root").0))
+                .collect();
+            let got = list_versions(&snap, T, A, &s, after.as_deref(), limit).unwrap();
+            assert_eq!(got, (want, want_full), "after {start:?} limit {limit}");
+        }
+    }
+    let (all, _) = list_versions(&snap, T, A, &s, None, 1_000).unwrap();
+    assert_eq!(all.len(), 4);
+
+    let version = snap.at().0 + 1;
+    let damaged = Bytes::from_static(b"no envelope");
+    snap.insert(at(b"b").to_bytes(), version, damaged);
+    let refused = list_objects(&snap, T, A, &s, None, 1_000, false).unwrap_err();
+    assert!(matches!(refused, ListError::Root { .. }), "{refused}");
+    let (listed, full) = list_versions(&snap, T, A, &s, None, 1_000).unwrap();
+    assert_eq!((listed.len(), full), (4, false));
+    assert_eq!(listed[0], (id(&s, b"b"), version));
+    assert_eq!(listed[1..], all[1..]);
 }
 
 /// Cut: drop the group from `S || group`, and the two workspaces share one key.

@@ -26,7 +26,8 @@ use rdb_value::Expected;
 use super::async_db::{blocking, put_answer, read_answer, reused_answer};
 use super::{
     app_request_id, ApiError, AsyncDb, Db, GetOk, Limit, ObjectEntry, ObjectPage,
-    PrefixDeleteError, PutError, PutOk, ReadOk, TooLarge, TxnPut, MAX_SCOPED_ID,
+    PrefixDeleteError, PutError, PutOk, ReadOk, TooLarge, TxnDelete, TxnPut, ValuePage,
+    VersionPage, MAX_SCOPED_ID,
 };
 use crate::host::{Change, Look};
 
@@ -102,6 +103,15 @@ pub struct ScopedWrite {
     pub if_version: Option<u64>,
 }
 
+/// One delete of [`ScopedDb::txn_with_deletes`]: an id in the transaction's workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedDelete {
+    /// The object id, inside the scope and workspace.
+    pub id: Bytes,
+    /// Delete only if the object is at this version; as [`TxnDelete::if_version`].
+    pub if_version: Option<u64>,
+}
+
 /// One tenant scope of a [`Db`], async (#147). Every call takes a workspace `group` and an
 /// object `id` inside the scope, and none takes a scope, a key, an affinity group or a raw
 /// request id. Made by [`AsyncDb::scoped`]. Cloning is cheap.
@@ -125,6 +135,18 @@ impl AsyncDb {
             scope,
             pinned: None,
         }
+    }
+}
+
+/// The app's own id of an object a scoped list answered; an id that does not start with the
+/// scope's `head` is a fault, never an answer.
+fn stripped(head: &[u8], id: Bytes) -> Result<Bytes, ApiError> {
+    if id.starts_with(head) {
+        Ok(id.slice(head.len()..))
+    } else {
+        Err(ApiError::host(&format!(
+            "a scoped list answered id {id:02x?}, outside its scope"
+        )))
     }
 }
 
@@ -170,6 +192,20 @@ impl ScopedDb {
     #[must_use]
     pub const fn scope(&self) -> &Scope {
         &self.scope
+    }
+
+    /// Whether `db` made this handle, or shares the `Db` of the one that did. A version read
+    /// through one database says nothing about another's.
+    #[must_use]
+    pub fn is_of(&self, db: &AsyncDb) -> bool {
+        Arc::ptr_eq(&self.db, db.shared())
+    }
+
+    /// Whether this process's declared node was removed; as [`Db::removed`]. Every call is then
+    /// refused `INVALID_ARGUMENT`.
+    #[must_use]
+    pub fn removed(&self) -> bool {
+        self.db.removed()
     }
 
     /// The affinity group workspace `group` is placed on: [`scope_affinity`].
@@ -254,16 +290,24 @@ impl ScopedDb {
     }
 
     /// Read `look` of `id` in workspace `group`; as [`Db::read_in`]. A [`Look::List`] is
-    /// refused: use [`Self::list`].
+    /// refused: use [`Self::list`]. So are a [`Look::Versions`] and a [`Look::VersionsOf`]: use
+    /// [`Self::list_versions`] and [`Self::versions_of`].
     ///
     /// # Errors
     ///
     /// As [`Db::read_in`], `TOO_LARGE` for an id over [`MAX_SCOPED_ID`], and `INVALID_ARGUMENT`
     /// for a list look.
     pub async fn read(&self, group: u64, id: Bytes, look: Look) -> Result<ReadOk, ApiError> {
-        if matches!(look, Look::List { .. }) {
+        if matches!(
+            look,
+            Look::List { .. }
+                | Look::Versions { .. }
+                | Look::Values { .. }
+                | Look::VersionsOf { .. }
+        ) {
             return Err(ApiError::invalid(
-                "a scoped read takes no list look; use list",
+                "a scoped read takes no list look; use list, list_versions, list_values or \
+                 versions_of",
             ));
         }
         let object = scoped_id(&self.scope, group, &id)?;
@@ -332,12 +376,60 @@ impl ScopedDb {
         puts: Vec<ScopedWrite>,
         deadline: Duration,
     ) -> Result<ScopedOk, ScopedPutError> {
-        let objects = self.objects(group, &puts).map_err(refused)?;
+        let objects = self
+            .objects(group, puts.iter().map(|put| &put.id))
+            .map_err(refused)?;
         let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
         let answer = put_answer(
             blocking(move || db.txn(&txn_puts(affinity, &objects, &puts), deadline)).await,
         );
         self.sealed(group, answer)
+    }
+
+    /// One transaction of `puts` and `deletes` in workspace `group`; as
+    /// [`Db::txn_with_deletes`]. `Ok(None)`: no puts, and nothing was there to delete.
+    ///
+    /// `read_in` is the generation its versions were read in, as the read or the write that gave
+    /// them names it. A recovery that loses acknowledged writes gives their versions out again, so
+    /// in a later generation the same number may stand for another write. `None`: it does not
+    /// matter.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::txn_with_deletes`], and `TOO_LARGE` for an id over [`MAX_SCOPED_ID`].
+    /// `GENERATION_CHANGED` with `no_mutation` when another generation than `read_in` rules: read
+    /// again. Right after a recovery a read can still name the one before it, until something is
+    /// written ([`ReadOk::generation`]): so write something without `read_in` first.
+    pub async fn txn_with_deletes(
+        &self,
+        group: u64,
+        read_in: Option<Generation>,
+        puts: Vec<ScopedWrite>,
+        deletes: Vec<ScopedDelete>,
+        deadline: Duration,
+    ) -> Result<Option<ScopedOk>, ScopedPutError> {
+        let put_objects = self
+            .objects(group, puts.iter().map(|put| &put.id))
+            .map_err(refused)?;
+        let delete_objects = self
+            .objects(group, deletes.iter().map(|delete| &delete.id))
+            .map_err(refused)?;
+        let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
+        let answer = blocking(move || {
+            let deletes: Vec<_> = delete_objects
+                .iter()
+                .zip(&deletes)
+                .map(|(object, delete)| TxnDelete {
+                    group: affinity,
+                    object,
+                    if_version: delete.if_version,
+                })
+                .collect();
+            let puts = txn_puts(affinity, &put_objects, &puts);
+            db.txn_with_deletes_in(read_in, &puts, &deletes, deadline)
+        })
+        .await;
+        self.sealed_change(group, put_answer(answer))
     }
 
     /// [`Self::txn`] under the app's request number `n`, as [`Db::txn_as`].
@@ -352,7 +444,9 @@ impl ScopedDb {
         puts: Vec<ScopedWrite>,
         deadline: Duration,
     ) -> Result<ScopedOk, ScopedPutError> {
-        let objects = self.objects(group, &puts).map_err(refused)?;
+        let objects = self
+            .objects(group, puts.iter().map(|put| &put.id))
+            .map_err(refused)?;
         let (db, affinity, request) = (
             Arc::clone(&self.db),
             self.affinity(group),
@@ -366,10 +460,12 @@ impl ScopedDb {
         self.sealed(group, answer)
     }
 
-    fn objects(&self, group: u64, puts: &[ScopedWrite]) -> Result<Vec<Bytes>, ApiError> {
-        puts.iter()
-            .map(|put| scoped_id(&self.scope, group, &put.id))
-            .collect()
+    fn objects<'a>(
+        &self,
+        group: u64,
+        ids: impl Iterator<Item = &'a Bytes>,
+    ) -> Result<Vec<Bytes>, ApiError> {
+        ids.map(|id| scoped_id(&self.scope, group, id)).collect()
     }
 
     /// What became of the app's request `n` in workspace `group`; as [`Db::status_in`], asked
@@ -464,15 +560,7 @@ impl ScopedDb {
         let page = read_answer(
             blocking(move || db.list_in(affinity, &prefix, after.as_deref(), limit)).await,
         )?;
-        let strip = |id: Bytes| {
-            if id.starts_with(&head) {
-                Ok(id.slice(head.len()..))
-            } else {
-                Err(ApiError::host(&format!(
-                    "a scoped list answered id {id:02x?}, outside its scope"
-                )))
-            }
-        };
+        let strip = |id| stripped(&head, id);
         Ok(ObjectPage {
             entries: page
                 .entries
@@ -488,6 +576,90 @@ impl ScopedDb {
             generation: page.generation,
             at: page.at,
         })
+    }
+
+    /// The id and version of each object [`Self::list`] lists; as [`Db::list_versions_in`]. The
+    /// ids returned are the app's own. **It does not notice a damaged value**; reading that
+    /// object still does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::list_versions_in`], and `TOO_LARGE` for a `prefix` or `after` over
+    /// [`MAX_SCOPED_ID`].
+    pub async fn list_versions(
+        &self,
+        group: u64,
+        prefix: Bytes,
+        after: Option<Bytes>,
+        limit: usize,
+    ) -> Result<VersionPage, ApiError> {
+        let head = self.scope.prefix(group);
+        let prefix = scoped_id(&self.scope, group, &prefix)?;
+        let after = after
+            .map(|after| scoped_id(&self.scope, group, &after))
+            .transpose()?;
+        let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
+        let page = read_answer(
+            blocking(move || db.list_versions_in(affinity, &prefix, after.as_deref(), limit)).await,
+        )?;
+        Ok(VersionPage {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|(id, version)| Ok((stripped(&head, id)?, version)))
+                .collect::<Result<_, ApiError>>()?,
+            next: page.next.map(|id| stripped(&head, id)).transpose()?,
+            ..page
+        })
+    }
+
+    /// The id, version and value of each object [`Self::list`] lists; as [`Db::list_values_in`].
+    /// The ids returned are the app's own. It walks on the blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_versions`].
+    pub async fn list_values(
+        &self,
+        group: u64,
+        prefix: Bytes,
+        after: Option<Bytes>,
+        limit: usize,
+    ) -> Result<ValuePage, ApiError> {
+        let head = self.scope.prefix(group);
+        let prefix = scoped_id(&self.scope, group, &prefix)?;
+        let after = after
+            .map(|after| scoped_id(&self.scope, group, &after))
+            .transpose()?;
+        let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
+        let page = read_answer(
+            blocking(move || db.list_values_in(affinity, &prefix, after.as_deref(), limit)).await,
+        )?;
+        Ok(ValuePage {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|(id, version, value)| Ok((stripped(&head, id)?, version, value)))
+                .collect::<Result<_, ApiError>>()?,
+            next: page.next.map(|id| stripped(&head, id)).transpose()?,
+            ..page
+        })
+    }
+
+    /// The version of each of `ids` in workspace `group`, from one view and in their order; as
+    /// [`Db::versions_of_in`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::versions_of_in`], and `TOO_LARGE` for an id over [`MAX_SCOPED_ID`].
+    pub async fn versions_of(
+        &self,
+        group: u64,
+        ids: &[Bytes],
+    ) -> Result<Vec<Option<u64>>, ApiError> {
+        let ids = self.objects(group, ids.iter())?;
+        let (db, affinity) = (Arc::clone(&self.db), self.affinity(group));
+        read_answer(blocking(move || db.versions_of_in(affinity, ids)).await)
     }
 
     /// Delete every object of workspace `group` whose id starts with `prefix`; as
