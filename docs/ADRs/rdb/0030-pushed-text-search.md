@@ -33,6 +33,7 @@ mistakes and the unfinished last word are built. The saved copy of the index was
 | Faster load | a returning user's texts are read in bulk, off the owner's thread | BUILT |
 | Typing mistakes | a typed search guesses a word that is close, and says so | BUILT |
 | Unfinished word | a call of its own for somebody who still types finds `bicycle` by `bicy` | BUILT |
+| Real cluster | three rEtcd and three rDB processes, stopped while people search | TESTED |
 
 ## Context
 
@@ -478,6 +479,10 @@ The harsh text misses the recall line in every form, the chosen one by 0.7 ms. T
 - **Recall slows down with rDB's generation chain.** The numbers of slice 2 below hold for a short chain only.
 - **Marks add up.** Each removed document leaves one, and it counts among the 100,000. They go with their group.
 - Search needs the owner's process. Forwarding, the gateway and C# need their own design.
+- **A program that forwards these calls gives each one an expiry time, and the receiver refuses it when that has
+  passed.** Else an old push can replace a newer one. Seen on a real cluster: a push waited in the socket of a frozen
+  node, the app gave up and pushed a newer text through another node, the first node woke up, and the old text won.
+  With an expiry the newer one stayed. A deadline inside the call does not help: it starts when the call does.
 
 **Changed since the first version of this ADR:** text had been pushed in the row's transaction with `text_put`
 and `text_delete`. Both are gone, and so is the plain value without a head.
@@ -728,9 +733,42 @@ without a flatten. Before: slice 5. "Before" is on the fresh folder. Two people 
     most used words 91 ms, before 42. To be right, the count of each word now leaves out the removed texts. A usual
     message takes 9 ms there. Measured in an optimised test build.
 
+**A real cluster, servers stopped while people search.** Three rEtcd processes and three rDB processes on one
+machine, `scripts/local-rdb.sh`, 4 partitions, `--failover`, `Search` inside each rDB process. 24 users, each with one
+writer and one reader without a pause, and each reader checks its answers against what the writer knows. The node
+program and the checker are throwaway and not in the repository.
+
+- More than 60 failures: kills, clean stops, frozen processes, cut links, lost rEtcd servers, alone and two at a time.
+  About 406,000 answered searches and 360,000 writes.
+- **No wrong answer:** 190,000 times a text had to be there, and it was. Nothing removed, replaced or of another user
+  was shown. 14,000 pushes to deleted groups were all refused. Each text was looked up again after each step: none lost.
+- The checker was tried on a server that lies, by old answers or by a missing hit: found within 5 s.
+- Three frozen owners were asked 39,000 times in the first seconds after they woke up: `NotOwner` each time.
+
+| What stops | Longest time without an answer |
+|---|---|
+| Nothing: 500 searches and 430 writes a second | p50 9 ms, p99 22 ms |
+| One rEtcd server, also the leader; or two of them for 2 s | none seen over 1 s |
+| Two rEtcd servers for 30 s | 27 s: 5 s go on, back within 2 s |
+| The owner, stopped or killed | 7 s; 7.4 s when each user has 5,000 texts to load |
+| The owner, frozen | about 7 s for a caller that gives up on it soon. With 7 s of patience for each call, up to 21 s |
+| All three rDB processes, started again after 2 s | 6.5 s; 7.7 s with 5,000 texts |
+| The owner's way to rEtcd for 30 s | 25 s: nobody takes over, by rDB's rule (`planner.rs`) |
+| The owner's way to the other nodes for 30 s | 14 s |
+
+- **Two failures close together can close a partition until somebody restarts a node.** Seen twice. The owner froze
+  while the third copy was not back yet, so nobody may take over. When it woke up, it was still the owner, but its
+  grant was frozen for good at that boot, and `Db::restart_wanted` says nothing while a node still owns a partition.
+  Once it stayed so for 5 minutes. A restart brought it back in 2 s, with every text. That is rDB's known limit ("The
+  freeze is the whole node's" in `docs/rdb/embed.md`, issue 168), not the search's. Until it is closed: watch for a
+  partition that has no ready owner, and restart the node that the record names.
+- After some failovers one node owned all partitions. rDB does not spread them again, so all indexes are then there.
+- `unreadable` was above 0 in four answers with `behind`: a group was new since the load began. The next catch-up had it
+  right. `Answer::unreadable` says so now.
+
 **Not measured:** the crash of section 9 with a remove, a delete or a restore, real conversations, languages other
-than English, a power cut, a real removal of a node beside a load, owner moves between machines, and load on a real
-rEtcd or with several partitions.
+than English, a power cut, a real removal of a node beside a load, owner moves between machines, and the
+large loads above on a real rEtcd or with several partitions.
 
 ## Decisions
 

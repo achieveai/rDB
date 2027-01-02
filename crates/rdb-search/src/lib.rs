@@ -182,7 +182,9 @@ pub struct Answer {
     /// This call started from an empty index.
     pub rebuilt: bool,
     /// The stored texts that this program cannot read, or whose group has no facts it can read.
-    /// They match nothing. A removed one is not counted.
+    /// They match nothing. A removed one is not counted. **With [`Self::behind`] it may be no fault:**
+    /// a group that was pushed for the first time while the index was loading is counted too, until
+    /// the next catch-up.
     pub unreadable: usize,
     /// Read from a recovery read-only copy, which may lack the newest writes: as
     /// [`rdb_api::ReadOk::recovery_mode`].
